@@ -94,7 +94,7 @@ const QUEUED: u32 = 5;
 /// sane place, because [`script_cars`] stands at its limit of 100.
 /// CREATE_VEHICLE asks the same question, so it is refused then as well.
 const REFUSED: u32 = 2;
-const VEHICLES_OF_SCRIPTS: usize = 0x4A92_2F10;
+const VEHICLES_OF_SCRIPTS: usize = 0xA92_2F10;
 
 /// How many cars the title counts against its limit of 100 for scripts.
 pub(crate) fn script_cars() -> Option<u32> {
