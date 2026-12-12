@@ -543,7 +543,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     });
     // With copies waiting for room, the gap they leave is not the game's to
     // fill: its own people would take that room.
-    let foot = foot || (leader.is_some() && crate::crashfix::people_short());
+    let short = leader.is_some() && crate::crashfix::people_short();
+    let foot = foot || short;
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
@@ -673,7 +674,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     } else { RealizedPopulation::default() };
     let (expected, ready) = traffic_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
     let next = with(|s| Coverage::next(s.coverage.as_ref(), now, here, leader, expected, ready));
-    let new_lanes = [next.foot(now), lanes[MOVING], lanes[PARKED]];
+    let new_lanes = [next.foot(now) || short, lanes[MOVING], lanes[PARKED]];
     if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
         let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b}",
