@@ -541,6 +541,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let foot = s.coverage.as_ref().is_some_and(|c| c.usable(now, here, leader) && c.foot(now));
         (s.vehicle_source, old_source, foot)
     });
+    // With copies waiting for room, the gap they leave is not the game's to
+    // fill: its own people would take that room.
+    let foot = foot || (leader.is_some() && crate::crashfix::people_short());
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }

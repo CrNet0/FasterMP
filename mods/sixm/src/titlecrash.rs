@@ -167,6 +167,7 @@ pub fn watch_native_faults() {
             let Some(log) = newest_run(&logs, started) else { return };
             let mut last_health = None;
             let mut last_why = None;
+            let mut last_movement_why = None;
             let mut at = 0u64;
             let mut rest = String::new();
             loop {
@@ -177,8 +178,13 @@ pub fn watch_native_faults() {
                     // Catch-up reads can loop immediately; sample independently of log volume.
                     if last_health.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() >= 15) {
                         last_health = Some(std::time::Instant::now());
-                        if let Ok(line) = crate::crashfix::movement_sample() {
-                            crate::stats::event(line);
+                        match crate::crashfix::movement_sample() {
+                            Ok(line) => crate::stats::event(line),
+                            Err(why) if last_movement_why.as_ref() != Some(&why) => {
+                                crate::stats::event(format!("ev=movement_unknown {why}"));
+                                last_movement_why = Some(why);
+                            }
+                            Err(_) => {}
                         }
                         match crate::crashfix::drawable_sample() {
                             Ok(line) => crate::stats::event(line),

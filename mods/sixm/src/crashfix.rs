@@ -18,6 +18,7 @@ mod drawable_health;
 pub(crate) fn admits_drawable(player: bool) -> bool { drawable_health::admits(player) }
 /// The same for a person, who takes movements too.
 pub(crate) fn admits_person(player: bool) -> bool { drawable_health::admits_person(player) }
+pub(crate) fn people_short() -> bool { drawable_health::people_short() }
 pub(super) fn movement_sample() -> Result<String, String> { drawable_health::movement_sample() }
 pub(super) fn drawable_sample() -> Result<String, String> { drawable_health::sample() }
 

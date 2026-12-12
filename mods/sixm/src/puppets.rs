@@ -1675,6 +1675,21 @@ fn ambient_replica_rank(continuing: bool, distance: Option<f32>, driving: bool, 
     distance.filter(|d| (0.0..=reach).contains(d) && age <= Duration::from_secs(2))
 }
 
+/// Whether the copy of a walker is so far off that it gives its room to
+/// nearer ones while there is little. Well past where one is made (120 m),
+/// so that none is made and removed in turn.
+fn gives_way(distance: f32, driving: bool) -> bool {
+    !driving && distance > 200.0
+}
+
+#[test]
+fn only_walkers_out_of_reach_give_way() {
+    assert!(gives_way(500.0, false));
+    assert!(!gives_way(500.0, true) && !gives_way(200.0, false) && !gives_way(f32::NAN, false));
+    // One that gave way is not asked for again where it stands.
+    assert_eq!(ambient_replica_rank(false, Some(200.1), false, Duration::ZERO), None);
+}
+
 #[test]
 fn ambient_admission_prioritizes_fresh_nearby_replicas_without_abandoning_pending() {
     let fresh = Duration::from_millis(200);
@@ -1729,11 +1744,20 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         let ids: Vec<u32> = p.by_object.keys().copied().filter(|id| !theirs(id) && !handed(id)).collect();
         ids.iter().filter_map(|id| p.by_object.remove(id)).collect()
     };
+    let now = Instant::now();
+    let here = game::player_ped(m).and_then(|g| game::coords(m, g));
+    if let Some(here) = here && crate::crashfix::people_short() {
+        let mut p = puppets();
+        let far: Vec<u32> = p.by_object.iter().filter(|(id, p)| {
+            let latest = view.object_history.get(id).and_then(|h| h.back());
+            matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None)
+                && latest.is_some_and(|(s, _)| gives_way(here.distance(v3(s.pos)), s.vehicle != 0))
+        }).map(|(id, _)| *id).collect();
+        gone.extend(far.iter().filter_map(|id| p.by_object.remove(id)));
+    }
     for p in &mut gone {
         remove_object(m, p);
     }
-    let now = Instant::now();
-    let here = game::player_ped(m).and_then(|g| game::coords(m, g));
     let motion = crate::arrival::observer(here, now);
     let mut candidates = Vec::new();
     // Bound the extra streaming ring without taking slots from close traffic.

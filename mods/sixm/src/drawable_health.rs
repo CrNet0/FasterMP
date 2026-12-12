@@ -132,7 +132,7 @@ pub(super) fn sample() -> Result<String, String> {
 /// How full the movements are.
 pub(super) fn movement_sample() -> Result<String, String> {
     let s = read_slots(&MOVEMENTS)?;
-    let state = match MOVEMENT_STATE.lock().unwrap_or_else(|e| e.into_inner()).1 {
+    let state = match look(&MOVEMENTS, &MOVEMENT_STATE) {
         Pressure::Normal => "open",
         Pressure::PlayersOnly => "players_only",
         Pressure::Hold => "hold",
@@ -152,7 +152,8 @@ fn pressure(pool: &Pool, last: Pressure, free: u32) -> Pressure {
 type Cached = std::sync::Mutex<(Option<std::time::Instant>, Pressure)>;
 static MOVEMENT_STATE: Cached = Cached::new((None, Pressure::Normal));
 
-fn room(pool: &Pool, cache: &Cached, player: bool) -> bool {
+/// How short a pool is, looked at again when the last look is old.
+fn look(pool: &Pool, cache: &Cached) -> Pressure {
     use std::time::{Duration, Instant};
     let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     if c.0.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
@@ -161,7 +162,19 @@ fn room(pool: &Pool, cache: &Cached, player: bool) -> bool {
         // previously pressured pool on a transient inconsistent read.
         if let Ok(s) = read_slots(pool) { c.1 = pressure(pool, c.1, s.capacity - s.used); }
     }
-    c.1 == Pressure::Normal || (player && c.1 == Pressure::PlayersOnly)
+    c.1
+}
+
+fn room(pool: &Pool, cache: &Cached, player: bool) -> bool {
+    let now = look(pool, cache);
+    now == Pressure::Normal || (player && now == Pressure::PlayersOnly)
+}
+
+/// Whether copies of traffic people have to wait for movements. The game's
+/// own people take them too, so those are held off meanwhile where another
+/// player's are shown, and copies far away give theirs back.
+pub(super) fn people_short() -> bool {
+    look(&MOVEMENTS, &MOVEMENT_STATE) != Pressure::Normal
 }
 
 /// Whether there is room for one more copy of a car.
