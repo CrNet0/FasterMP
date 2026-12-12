@@ -576,11 +576,19 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 world::block_events(m, guid, false);
                 world::end_tasks(m, guid);
                 match world::vehicle_of(m, guid) {
-                    Some(car) => drive_on(m, guid, car),
+                    Some(car) => {
+                        drive_on(m, guid, car);
+                        // The game's own again, as its other traffic, which
+                        // it takes away itself. Kept a script's, they stayed
+                        // for good once nobody was near: 100 such cars, and
+                        // no other player's car could be made here any more.
+                        world::release(m, car);
+                    }
                     None => {
                         m.call(n::TASK_WANDER_STANDARD, &Args::new().guid(guid).float(10.0).int(10));
                     }
                 }
+                world::release(m, guid);
                 with(|s| {
                     s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
                     s.taken += 1;

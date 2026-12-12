@@ -414,8 +414,9 @@ fn workload(index:usize){WORK[index].fetch_add(1,std::sync::atomic::Ordering::Re
 /// request for the spot, over the request budget, no pool read, refused.
 /// `site` is a car read on the spot; `site_noread` no answer to the search,
 /// `site_nocoords` a car found whose place could not be read.
-const GATES:[&str;10]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords"];
-static GATE:[std::sync::atomic::AtomicU32;10]=[const {std::sync::atomic::AtomicU32::new(0)};10];
+/// `full`: the places left are kept for players' cars.
+const GATES:[&str;11]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full"];
+static GATE:[std::sync::atomic::AtomicU32;11]=[const {std::sync::atomic::AtomicU32::new(0)};11];
 fn gate(i:usize){GATE[i].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
 
 /// The shared car-request budget: (last request, last background one, a
@@ -450,6 +451,9 @@ fn drawable_priority_survives_boarding_and_does_not_promote_npc_drivers() {
 /// once took 550 ms a tick, 1 fps for 25 s (2026-12-12).
 pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
     if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) { return false; }
+    // The title makes at most 100 cars for scripts. Copies of the street's
+    // once took them all, and no player's car could appear any more.
+    if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() { gate(10); return false; }
     let pending = blocking_pending(&awaited(), crate::direct_car::available());
     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
