@@ -1942,7 +1942,8 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
 fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool){
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
-    if !can_service(*slot, || crate::crashfix::admits_drawable(player_drawable(key, background))) { return; }
+    let admits = if vehicle { crate::crashfix::admits_drawable } else { crate::crashfix::admits_person };
+    if !can_service(*slot, || admits(player_drawable(key, background))) { return; }
     let closest = |m: &Mod, at: Vector3| world::closest_ped(m, at, FIND_RADIUS);
     match *slot {
         Slot::VerifyVehicle {guid,model:had,next} if vehicle => {
@@ -2231,7 +2232,7 @@ fn npc_probe_due(sampled: Instant, submitted: Instant, checked: Option<Instant>)
 }
 
 fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32) {
-    if !can_service(p.ped, || crate::crashfix::admits_drawable(false)) { return; }
+    if !can_service(p.ped, || crate::crashfix::admits_person(false)) { return; }
     match p.ped {
         Slot::Have { guid, model: had } => {
             match world::existence(m, guid) {

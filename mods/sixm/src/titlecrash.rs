@@ -177,6 +177,9 @@ pub fn watch_native_faults() {
                     // Catch-up reads can loop immediately; sample independently of log volume.
                     if last_health.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() >= 15) {
                         last_health = Some(std::time::Instant::now());
+                        if let Ok(line) = crate::crashfix::movement_sample() {
+                            crate::stats::event(line);
+                        }
                         match crate::crashfix::drawable_sample() {
                             Ok(line) => crate::stats::event(line),
                             // Once a reason: it is the same every 15 s.
