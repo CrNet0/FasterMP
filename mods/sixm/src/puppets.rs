@@ -374,8 +374,31 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
 fn awaited()->std::sync::MutexGuard<'static,Vec<Awaited>> {
     let mut a=AWAITED.lock().unwrap_or_else(|e|e.into_inner());
-    for w in a.iter_mut(){if w.since.elapsed()>=w.key.bind_window() { w.before=None; }}
+    a.retain_mut(|w| {
+        if w.since.elapsed()<w.key.bind_window() { return true; }
+        // Asked for directly: a car that still comes is known by its id and
+        // taken away (`direct_car::tick`), so it may be asked for again.
+        if let Some(id)=w.direct { crate::direct_car::abandon(id); return false; }
+        w.before=None;
+        true
+    });
     a
+}
+/// Whether the title still owes `key` its `model`. Not after it answered a
+/// direct request with no car, nor once one ran out of time.
+fn asked_for(key:VehicleKey,model:u64)->bool{awaited().iter().any(|w|w.key==key && w.model==model)}
+
+#[test]
+fn a_direct_request_without_a_car_is_asked_for_again() {
+    let old=Instant::now()-Duration::from_secs(30);
+    let wait=|key,direct|Awaited{probe:vehicle_binding::ProbeState::new(old),key,model:77,at:Vector3::default(),since:old,before:Some(Default::default()),direct};
+    let (direct,search)=(VehicleKey::Manual(900_001),VehicleKey::Manual(900_002));
+    AWAITED.lock().unwrap_or_else(|e|e.into_inner()).extend([wait(direct,Some(5)),wait(search,None)]);
+    assert!(!asked_for(direct,77));
+    // One searched for may have been made unseen: never asked for twice.
+    assert!(asked_for(search,77) && awaited().iter().any(|w|w.key==search && w.before.is_none()));
+    forget_held(search,77);
+    assert!(!asked_for(search,77));
 }
 pub fn on_its_way(model:u64, at:Vector3)->bool {
     awaited().iter().any(|w|w.model==model && w.since.elapsed()<w.key.bind_window() && w.at.distance(at)<MADE_WITHIN)
@@ -482,8 +505,7 @@ fn made_car(m:&Mod,key:VehicleKey,model:u64,at:Vector3)->Choice<Guid>{
         return match crate::direct_car::take(id) {
             None => Choice::Wait,
             Some(Some(g)) => Choice::Unique(g),
-            // No car: the request goes, and the slot's wait runs out into a
-            // fresh request as after any unanswered one.
+            // No car: the request goes, and the slot asks again.
             Some(None) => { awaited().retain(|w|w.direct!=Some(id)); Choice::Wait }
         };
     }
@@ -2095,11 +2117,13 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 // Asked directly, the car comes back by its request id: no
                 // pool snapshot to tell it from the cars already there.
                 let direct = if vehicle { crate::direct_car::submit(model, [at.x, at.y, at.z], heading) } else { None };
-                // Refused directly while others are on their way: try again
-                // later rather than search beside them.
-                if vehicle && direct.is_none() && crate::direct_car::available()
-                    && awaited().iter().any(|w| w.before.is_some()) {
-                    gate(5); *slot=Slot::Failed{since:Instant::now()}; return;
+                // Refused: the title makes no car now, for CREATE_VEHICLE
+                // neither. Asked again shortly. Searched for instead, it was
+                // never found, held back every other car for up to 18 s and
+                // was then given up for good: a car its owner drove and one
+                // in seven others never saw (builds 167-183).
+                if vehicle && direct.is_none() && crate::direct_car::available() {
+                    gate(7); *slot=Slot::Failed{since:Instant::now()}; return;
                 }
                 let there = if direct.is_some() { std::collections::HashSet::new() } else {
                     let Some(pool)=crate::pool::vehicle_snapshot() else {
@@ -2196,12 +2220,14 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     m.log("puppet: settled");
                     *slot = Slot::Have { guid, model: asked_model };
                 }
+                None if key.is_some_and(|k| !asked_for(k, asked_model)) => *slot = Slot::Failed { since: Instant::now() },
                 None if key.is_some_and(|k| since.elapsed() >= k.bind_window()) => { if let Some(key)=key{workload(3);hold_vehicle(key,model);key.diag(m,3);} *slot=Slot::HeldVehicle{model}; }
                 None if !vehicle && proof.is_none() && since.elapsed() > SPAWN_WAIT => { ped_admission::timeout(); *slot = Slot::Failed { since: Instant::now() }; }
                 None => {}
             }
         }
-        Slot::HeldVehicle { model: held } => {if model!=held {*slot=Slot::None}}
+        // Held only while its request is: a direct one runs out and is asked again.
+        Slot::HeldVehicle { model: held } => {if model!=held || key.is_some_and(|k| !asked_for(k, held)) {*slot=Slot::None}}
         Slot::Failed { since } => {
             if since.elapsed() > Duration::from_secs(3) {
                 *slot = Slot::None;
