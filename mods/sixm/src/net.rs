@@ -83,7 +83,10 @@ pub(crate) fn rising_seq(prev: u32) -> u32 {
 }
 
 pub fn name(m: &Mod) -> String {
-    std::fs::read_to_string(m.data_dir().join("name.txt")).ok().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty())
+    std::fs::read_to_string(m.data_dir().join("name.txt")).ok()
+        // No more of it than a server reads.
+        .map(|n| n.trim().chars().filter(|c| !c.is_control()).take(32).collect::<String>())
+        .filter(|n| !n.is_empty())
         // One saved before swearing was blanked out, or written by hand.
         .map(|n| larp_net::names::softened(&n).unwrap_or(n))
         .unwrap_or_else(|| "player".into())
