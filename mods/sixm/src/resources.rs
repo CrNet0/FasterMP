@@ -19,7 +19,7 @@
 //!   "rule"|"head", spans = {{col, text, color}}}`, a colour `{r, g, b}`
 //!   or "text", "heading", "dim", "value", "good", "warn", "accent";
 //! - `input.capture(on)` (the game gets no keys), `input.text(on)` (keys
-//!   type), `input.typed()` (what was typed since: text, "\r" Enter, "\b"
+//!   type and request capture), `input.typed()` (what was typed: text, "\r" Enter, "\b"
 //!   Backspace, "\27" Escape), `input.pressed(key)`, `input.down(key)`
 //!   (keys: a letter or digit, "enter", "escape", "tab", "space",
 //!   "backspace", "up", "down", "left", "right", "pageup", "pagedown",
@@ -82,6 +82,19 @@ struct Shared {
     view: Option<View>,
     me: Option<(u32, String)>,
     player_blips: bool,
+}
+
+impl Shared {
+    /// Asking the host for characters does not consume the keys that made
+    /// them. A text box holds input even without a separate capture request.
+    fn holds_input(&self) -> bool {
+        !self.capture.is_empty() || !self.text.is_empty()
+    }
+
+    fn release_input(&mut self, owner: &str) {
+        self.capture.remove(owner);
+        self.text.remove(owner);
+    }
 }
 
 enum Out {
@@ -555,8 +568,7 @@ impl Runtime {
             s.player_blips = false;
             self.player_blips.retire(m);
         }
-        s.capture.remove(name);
-        s.text.remove(name);
+        s.release_input(name);
         let shown: Vec<u32> = s.surfaces.iter().filter(|(_, owner)| *owner == name).map(|(k, _)| *k).collect();
         for k in shown {
             s.surfaces.remove(&k);
@@ -648,6 +660,9 @@ impl Runtime {
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
             }
             Err(e) => {
+                // A script can ask for input before a later load fails.
+                // No running VM means stop() will never release its claims.
+                self.shared.borrow_mut().release_input(&name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -658,7 +673,7 @@ impl Runtime {
 
     fn capture_requested(&self) -> bool {
         console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input()
-            || !self.shared.borrow().capture.is_empty()
+            || self.shared.borrow().holds_input()
     }
 
     fn capture(&mut self, m: &Mod, keep: bool) {
@@ -697,8 +712,10 @@ impl Runtime {
         let nui_capture = crate::nui::captures_game_input();
         let (capture, text) = {
             let s = self.shared.borrow();
-            // The browser accepts typing only in its first-join name field.
-            (console_open || menu_open || nui_capture || !s.capture.is_empty(), console_open || menu_text || (!menu_open && !nui_capture && !s.text.is_empty()))
+            (
+                console_open || menu_open || nui_capture || s.holds_input(),
+                console_open || menu_text || (!menu_open && !nui_capture && !s.text.is_empty()),
+            )
         };
         // The hold ends only once every key is up: the Enter or Esc that
         // closed a box is still down that frame, and the title would take
@@ -1055,5 +1072,36 @@ impl Runtime {
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
         vm.set("CLIENT", true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::Shared;
+
+    #[test]
+    fn text_alone_holds_the_keys_until_typing_ends() {
+        let mut s = Shared::default();
+        assert!(!s.holds_input());
+        s.text.insert("editor".into());
+        assert!(s.holds_input());
+        s.capture.insert("editor".into());
+        s.capture.remove("editor");
+        assert!(s.holds_input(), "ending explicit capture does not end text");
+        s.text.remove("editor");
+        assert!(!s.holds_input());
+    }
+
+    #[test]
+    fn failed_or_stopped_owner_releases_only_its_own_claims() {
+        let mut s = Shared::default();
+        s.capture.insert("menu".into());
+        s.capture.insert("editor".into());
+        s.text.insert("editor".into());
+        s.release_input("editor");
+        assert!(s.text.is_empty());
+        assert!(s.holds_input(), "the other menu still holds the keys");
+        s.release_input("menu");
+        assert!(!s.holds_input());
     }
 }
