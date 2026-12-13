@@ -1,6 +1,6 @@
 # Hosting a sixm server
 
-Reference: [server.toml](../../docs/hosting/server-toml.md) · [Console and admins](../../docs/hosting/admin.md) · [Updating](../../docs/hosting/updates.md)
+Reference: [server.toml](https://github.com/traidy2222/sixm/blob/main/docs/hosting/server-toml.md) · [Console and admins](https://github.com/traidy2222/sixm/blob/main/docs/hosting/admin.md) · [Updating](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md)
 
 A sixm server is one program, `sixm-server.exe`. It needs no game, no GPU
 and no account: a spare PC or a small Windows VPS will do. Players join it
@@ -8,7 +8,8 @@ from their game with sixm.
 
 ## 1. Start it
 
-Download `sixm-server-p<N>.zip` from the repository's Releases page, unzip it into
+Download `sixm-server-p<N>.zip` from the
+[releases](https://github.com/traidy2222/sixm/releases/latest), unzip it into
 a folder of its own and double-click `start.bat`. The first start asks two
 things:
 
@@ -75,7 +76,8 @@ The code stays the same for as long as you keep the server's `.cert` file, also
 when your internet address changes, and it holds no address. Anyone who has it
 can join, so send it to people you want there.
 
-**Everyone:** the public list appears under F8. It gives players the address your server is
+**Everyone:** the public list appears under F8 and at
+<https://sixm-servers.vercel.app>. It gives players the address your server is
 reached at. How it looks there is in `server.toml`:
 
 ```toml
@@ -99,7 +101,8 @@ in two ways, by itself, and either is enough:
    game connects to your server **directly**; the public one carries none of the
    play, and can't stand in for yours (games check your certificate).
 
-When discovering its public address, the server can query STUN and advertise
+When discovering its public address, the server asks a STUN server
+(Cloudflare's, then Google's) which address it has outside, and can advertise
 the result through the listing service. `who home` doesn't publish a listing
 or advertise a friends invite.
 
@@ -110,13 +113,13 @@ or advertise a friends invite.
   in your router's settings, or forward **UDP** (not TCP) port 30120 to this PC
   there. If your provider puts several homes behind one address, ask them for a
   public IPv4 address.
-- **If neither helps,** a tunnel that supports UDP can forward to
+- **If neither helps,** a tunnel that supports UDP, such as playit.gg's, can forward to
   `localhost:30120`. Put the endpoint it supplies under `[list]` in
   `server.toml`, for example `public = "example.com:12345"`.
 - **Still no connection:** check the firewall for the profile and UDP port
   you intend to serve.
 - **Only some friends can't:** check their exact refusal against the
-  [player troubleshooting guide](../../docs/players/troubleshooting.md).
+  [player troubleshooting guide](https://github.com/traidy2222/sixm/blob/main/docs/players/troubleshooting.md).
 
 On a rented server (a VPS) there is no router to ask: set `open_port = false`
 and let UDP 30120 through its firewall.
@@ -209,7 +212,7 @@ To turn one off for good, set `autostart = false` in its `resource.toml`.
 Deleting its folder works too, but `sixm-server init` (which Docker runs at
 each start) puts a missing default one back.
 
-See the [script reference](../../docs/modding/reference.md) for exposed APIs
+See the [script reference](https://github.com/traidy2222/sixm/blob/main/docs/modding/reference.md) for exposed APIs
 and resource limits. Script sandboxing limits access; it is not a safety
 guarantee. Only join hosts and run resources you trust.
 
@@ -235,7 +238,7 @@ self-reported, not proof of who is joining.
 Building a release? Raise `larp_net::BUILD` with the mod's `update::BUILD`.
 The mod tests fail if the numbers differ.
 
-Follow [Updating a server](../../docs/hosting/updates.md) for the stop, backup,
+Follow [Updating a server](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md) for the stop, backup,
 resource update and restart order.
 
 ## 9. On Linux, in Docker
@@ -245,6 +248,7 @@ container: for a rented server or a box that is always on. From the
 repository's root, on the machine that will run it:
 
 ```
+git clone https://github.com/traidy2222/sixm.git && cd sixm
 mkdir -p apps/sixm-server/docker/data
 sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
 docker compose -f apps/sixm-server/docker/compose.yml up -d --build
