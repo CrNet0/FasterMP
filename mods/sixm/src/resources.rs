@@ -63,7 +63,7 @@ pub fn holding_input() -> bool {
 
 #[derive(Default)]
 struct Claim {
-    /// Native editor (None), or the page generation that asked.
+    /// Native editor (None), or the input generation of the page that asked.
     page: Option<u64>,
     /// Distinguishes a fresh request from a handler repeating an old one.
     epoch: u64,
@@ -136,10 +136,12 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             if on {
                 // Idempotent: a later handler cannot change an existing
                 // native claim into a page claim (or vice versa).
-                claims.entry(owner.clone()).or_insert_with(|| {
-                    let page = callback.or_else(|| crate::nui::focused_generation(&owner));
-                    Claim { page, epoch }
-                });
+                let page = callback.or_else(|| crate::nui::focused_input_generation(&owner));
+                let claim = claims.entry(owner.clone()).or_insert(Claim { page, epoch });
+                // A callback can reclaim before the next frame sweeps stale claims.
+                if page.is_some() && claim.page.is_some() && page != claim.page {
+                    *claim = Claim { page, epoch };
+                }
             } else {
                 claims.remove(&owner);
             }
@@ -369,7 +371,7 @@ pub fn press(resource: &str, route: &str, data: &str) -> Result<String, String> 
     let mut sent = Err(format!("{resource} isn't running"));
     with_rt(|rt| {
         if let Some(r) = rt.running.get(resource) {
-            sent = from_page(&rt.shared, resource, crate::nui::page_generation(resource), || {
+            sent = from_page(&rt.shared, resource, crate::nui::input_generation(resource), || {
                 r.vm.dispatch_nui(route, &data, move |v| *a.borrow_mut() = Some(v))
             }).map_err(|e| format!("{e:?}"));
         }
@@ -747,7 +749,7 @@ impl Runtime {
     }
 
     fn capture_requested(&self) -> bool {
-        self.shared.borrow_mut().expire_pages(crate::nui::page_generation);
+        self.shared.borrow_mut().expire_pages(crate::nui::input_generation);
         console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input()
             || self.shared.borrow().holds_input()
     }
@@ -787,10 +789,10 @@ impl Runtime {
         crate::nui::set_suspended(console_open || (menu_open && !directory_ready));
         let nui_capture = crate::nui::captures_game_input();
         let (capture, text) = {
-            // Error, exit, unmount and replacement all retire the generation.
+            // Forced release retires input even if the page is still mounted.
             // The ordinary held-control grace below still applies.
             let mut s = self.shared.borrow_mut();
-            s.expire_pages(crate::nui::page_generation);
+            s.expire_pages(crate::nui::input_generation);
             (
                 console_open || menu_open || nui_capture || s.holds_input(),
                 console_open || menu_text || (!menu_open && !nui_capture && !s.text.is_empty()),
@@ -1222,6 +1224,44 @@ mod input_tests {
         s.expire_pages(|_| None);
         assert!(s.text.is_empty() && s.typed.is_empty());
         assert_eq!(s.capture["editor"].page, None);
+    }
+
+    #[test]
+    fn forced_release_needs_no_close_callback_or_unmount() {
+        let (vm, shared) = editor();
+        from_page(&shared, vm.name(), Some(1), || {
+            vm.load("open", "input.text(true); input.capture(true)").unwrap();
+        });
+        let mut s = shared.borrow_mut();
+        s.typed.push('a');
+        s.capture.insert("native".into(), Default::default());
+        s.text.insert("other".into(), super::Claim { page: Some(2), epoch: 0 });
+        let mounted = |owner: &str| Some(if owner == "editor" { 3 } else { 2 });
+        s.expire_pages(mounted);
+        assert!(!s.capture.contains_key("editor") && !s.text.contains_key("editor"));
+        assert!(s.capture.contains_key("native") && s.text.contains_key("other"));
+        s.release_input("native");
+        s.release_input("other");
+        s.expire_pages(mounted);
+        assert!(!s.holds_input());
+        drop(s);
+        from_page(&shared, vm.name(), Some(3), || {
+            vm.load("reopen", "input.text(true)").unwrap();
+        });
+        assert_eq!(shared.borrow().text["editor"].page, Some(3));
+    }
+
+    #[test]
+    fn a_new_page_claim_can_arrive_before_the_release_sweep() {
+        let (vm, shared) = editor();
+        for generation in [1, 3] {
+            from_page(&shared, vm.name(), Some(generation), || {
+                vm.load("edit", "input.text(true)").unwrap();
+            });
+        }
+        let mut s = shared.borrow_mut();
+        s.expire_pages(|_| Some(3));
+        assert_eq!(s.text["editor"].page, Some(3));
     }
 
     #[test]
