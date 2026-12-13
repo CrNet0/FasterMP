@@ -598,6 +598,8 @@ struct PlayerSpawnProof {
     attempt: u8,
     observations: Option<(bool, Duration, Duration)>,
     legacy: bool,
+    /// Given up: what it knew may never match anybody again.
+    over: bool,
     empty_probe: bool,
     busy_issue: bool,
     waiting_reported: bool,
@@ -619,6 +621,16 @@ fn ped_spawn_distance(origin: Vector3, actual: Vector3) -> Option<(f32, bool)> {
 fn ped_spawn_sites_overlap(a: Vector3, b: Vector3) -> bool {
     (a.x - b.x).hypot(a.y - b.y) < 2.0 * FIND_RADIUS
         && (a.z - b.z).abs() < 8.0 + FIND_RADIUS
+}
+
+/// The count after a round: a free one gives back itself, never earlier ones.
+fn tries_after(before: u8, after: u8, free: bool) -> u8 {
+    if free { after.min(before) } else { after }
+}
+
+/// Whether none of these new people can be one of `model`; unreadable ones can.
+fn unmade(mut new: impl Iterator<Item=Option<u64>>, model: u64) -> bool {
+    !new.any(|v| v.is_none_or(|v| v == 0 || v == model))
 }
 
 fn is_script_spawn(m: &Mod, g: Guid) -> Option<bool> {
@@ -658,6 +670,12 @@ impl PlayerSpawnProof {
             }
             return Ok(None);
         }
+        if self.over {
+            if !moved { return Ok(None); }
+            self.attempt = 0;
+            self.retried_here = false;
+            return Err(());
+        }
         let clear = drained == Some(true);
         let start = match self.observations {
             Some((same,start,last)) if same == clear && age >= last &&
@@ -667,7 +685,7 @@ impl PlayerSpawnProof {
         self.observations = Some((clear,start,age));
         let window = age-start;
         let spent = !moved && self.spent();
-        if clear && spent && window >= PLAYER_LATEST { return Ok(None); }
+        if clear && spent && window >= PLAYER_LATEST { self.over = true; return Ok(None); }
         let due = if clear {
             let turn = if moved { 0 } else { u64::from(self.attempt.min(2)) };
             !spent && window >= Duration::from_secs(1) && age >= Duration::from_secs(14+8*turn)
@@ -687,6 +705,11 @@ impl PlayerSpawnProof {
     }
     fn busy_ready()->bool {
         crate::pool::request_room().is_some_and(|r|r>=2) && ped_admission::progressing()
+    }
+    /// Whether nobody of this character appeared since the request, anywhere.
+    fn nobody_new(&self,m:&Mod,model:u64)->bool {
+        crate::pool::ped_snapshot().is_some_and(|all|
+            unmade(ped_identity::new_handles(&self.before,all.into_iter()).map(|g|world::model_of(m,g)),model))
     }
     /// `late`: past the first wait, only a script-made ped can be ours.
     fn claim(&mut self,m:&Mod,model:u64,at:Vector3,late:bool)->Option<Guid>{
@@ -805,13 +828,28 @@ mod player_spawn_recovery_tests {
             }
             assert_eq!(tries,most);
             // Long over: whoever turns up there now is somebody else.
-            p.ambiguous=false; p.attempt=PLAYER_TRIES;
-            assert_eq!(p.poll(tick(401),false,Some(true),||true,|_|Some(g)),Ok(None));
-            // Moving on starts over, as before.
-            p.observations=None;
-            for n in 28..=30 {assert_eq!(p.poll(tick(n),true,Some(true),||false,empty).is_err(),n==30);}
+            assert!(p.over);
+            // Neither a busy queue nor an empty one brings it back.
+            for drained in [true,false,true] {
+                assert_eq!(p.poll(tick(401),false,Some(drained),||true,|_|Some(g)),Ok(None));
+            }
+            // Moving on starts over, without matching by the old one first.
+            assert_eq!(p.poll(tick(402),true,Some(true),||false,|_|Some(g)),Err(()));
             assert_eq!((p.attempt,p.retried_here),(0,false));
         }
+    }
+    #[test] fn only_tries_that_made_nobody_are_free(){
+        assert!(unmade([].into_iter(),7));
+        assert!(unmade([Some(8),Some(9)].into_iter(),7));
+        assert!(!unmade([Some(8),Some(7)].into_iter(),7));
+        assert!(!unmade([None].into_iter(),7));
+        assert!(!unmade([Some(0)].into_iter(),7));
+        // Charged and free rounds in turn: the charged ones add up.
+        let mut n=0;
+        for round in 0..2*PLAYER_TRIES { n=tries_after(n,n+1,round%2==1); }
+        assert_eq!(n,PLAYER_TRIES);
+        // Moving on cleared the count: a free round doesn't bring it back.
+        assert_eq!(tries_after(3,0,true),0);
     }
     #[test] fn a_spot_is_kept_only_while_the_request_can_still_come_true(){
         let hold=|legacy,ambiguous,attempt|PlayerSpawnProof{legacy,ambiguous,attempt,..Default::default()}.site_hold();
@@ -2299,6 +2337,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 state.before=full.into_iter().collect();
                 state.observations=None;
                 state.legacy=false;
+                state.over=false;
                 state.next_probe=None;
                 state.ambiguous=false;
                 state.waiting_reported=false;
@@ -2417,6 +2456,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 if age>=PLAYER_SPAWN_PROOF && drained.is_some() && !state.legacy && pending_ped_at(asked_model,asked_at) {
                     state.ambiguous=true;
                 }
+                let tries=state.attempt;
                 match state.poll(age,asked_at.distance(at)>2.0*FIND_RADIUS,drained,
                     PlayerSpawnProof::busy_ready,
                     |s|s.claim(m,asked_model,asked_at,age>=PLAYER_SPAWN_PROOF)) {
@@ -2433,7 +2473,9 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     }
                     Err(())=>{
                         // While the game makes nobody, a try says nothing about us.
-                        if ped_admission::stalled()==Some(true) {state.attempt=state.attempt.min(1);}
+                        // A new one of this character may be ours, unrecognised: that counts.
+                        let free=ped_admission::stalled()==Some(true) && !state.ambiguous && state.nobody_new(m,asked_model);
+                        state.attempt=tries_after(tries,state.attempt,free);
                         *slot=Slot::None;return
                     }
                 }
