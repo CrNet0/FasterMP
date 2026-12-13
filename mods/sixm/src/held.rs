@@ -75,7 +75,28 @@ struct Row {
 
 /// One of our own that we let go of: the game's object, followed until it
 /// rests, is picked up again or is gone.
-struct Gone { id: u64, item: Guid, model: u64, since: Instant, last: Vector3, still: u8, seq: u32, asked: Option<Instant> }
+struct Gone { id: u64, before: u64, item: Guid, model: u64, since: Instant, last: Vector3, still: u8, seq: u32, asked: Option<Instant> }
+
+// A Drop increments once, settlement once more. Take ends this tracking
+// even if another Drop has already arrived in the same snapshot.
+fn same_release(before: u64, t: &SmallThing) -> bool {
+    let delta = match t.place {
+        Place::Attached { .. } => 0,
+        Place::Loose { moving: true, .. } => 1,
+        Place::Loose { moving: false, .. } => 2,
+    };
+    before.checked_add(delta) == Some(t.rev)
+}
+
+// Take can follow either the moving or the settled revision.
+fn back_in_hand(before: u64, t: &SmallThing, me: Option<u32>) -> bool {
+    matches!(t.place, Place::Attached { holder, slot: Slot::Right } if Some(holder) == me)
+        && matches!(t.rev.checked_sub(before), Some(2 | 3))
+}
+
+fn publication_due(present: bool, asked: Option<Instant>, now: Instant) -> bool {
+    present && asked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
+}
 
 
 /// Our own item: what was seen last, and since when.
@@ -243,7 +264,7 @@ impl Row {
         let model = self.want.prop.model;
         match self.stage {
             Stage::Rest(_) => {}
-            Stage::Bad(g) => if removed(m, g, model) || now.duration_since(self.since) > GONE_WITHIN { self.give_up("fell", now); },
+            Stage::Bad(g) => if removed(m, g, model, self.holder()) || now.duration_since(self.since) > GONE_WITHIN { self.give_up("fell", now); },
             Stage::Load => {
                 if now.duration_since(self.since) > LOADS_WITHIN { return self.give_up("load", now); }
                 if !self.object {
@@ -302,19 +323,37 @@ impl Row {
         }
     }
 
-    /// Puts our object where it belongs now; false if the game refused.
+    /// The body it may hang on now: only where we put it.
+    fn holder(&self) -> Guid {
+        match self.put { Some(On::Body(ped)) => ped, _ => Guid::NONE }
+    }
+
+    /// Puts our object where it belongs now; false if that can't be. Touches
+    /// it only while it's surely ours and nobody else has it.
     fn place(&mut self, m: &Mod, g: Guid) -> bool {
         match (self.want.on, self.put) {
-            (On::Body(ped), Some(On::Body(was))) if ped == was => true,
-            (On::Body(ped), was) => {
-                if matches!(was, Some(On::Body(_))) { detach(m, g); }
+            (On::Body(ped), Some(On::Body(was))) if ped == was => return true,
+            // [`Row::glide`] takes it on from there, every frame.
+            (On::World(_), Some(On::World(_))) => return true,
+            _ => {}
+        }
+        match free(m, g, self.want.prop.model, self.holder()) {
+            None => return true, // ask again next time
+            Some(false) => return false,
+            Some(true) => {}
+        }
+        match self.want.on {
+            On::Body(ped) => {
+                // The bone must be one of this body's, whichever it is now.
+                let Some(bones) = crate::pose::bone_count(ped) else { return true };
+                if usize::from(self.want.prop.bone) >= bones { return false; }
+                if !detach(m, g) { return true; }
                 self.put = Some(On::Body(ped));
                 attach(m, g, &self.want, ped)
             }
-            // [`Row::glide`] takes it on from here, every frame.
-            (On::World(_), Some(On::World(_))) => true,
-            (On::World(to), was) => {
-                let from = if was.is_some() { detach(m, g); game::coords(m, g) } else { None };
+            On::World(to) => {
+                let from = if self.put.is_some() { game::coords(m, g) } else { None };
+                if !detach(m, g) { return true; }
                 m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(false).bool(false));
                 let at = from.filter(|p| p.distance(to) <= 10.0).unwrap_or(to);
                 self.put = Some(On::World(at));
@@ -326,10 +365,14 @@ impl Row {
     /// Moves a loose one towards its newest place: ten come a second.
     fn glide(&mut self, m: &Mod, dt: f32) {
         let (Stage::Hold(g), On::World(to), Some(On::World(at))) = (self.stage, self.want.on, self.put) else { return };
-        if at == to || self.leaving.is_some() { return; }
+        if at == to || self.leaving.is_some() || free(m, g, self.want.prop.model, Guid::NONE) != Some(true) { return; }
         let next = nearer(at, to, dt);
-        self.put = Some(On::World(next));
-        crate::world::set_coords_no_offset(m, g, next);
+        if crate::world::set_coords_no_offset(m, g, next).is_some() { self.put = Some(On::World(next)); }
+    }
+
+    fn gliding(&self) -> bool {
+        self.leaving.is_none() && matches!(self.stage, Stage::Hold(_))
+            && matches!((self.want.on, self.put), (On::World(to), Some(On::World(at))) if at != to)
     }
 
     /// The next step for one that should go; true once the row is done with.
@@ -339,14 +382,14 @@ impl Row {
         match self.stage {
             Stage::Load | Stage::Rest(_) => true,
             Stage::Hold(g) | Stage::Bad(g) => {
-                if removed(m, g, model) { return true; }
+                if removed(m, g, model, self.holder()) { return true; }
                 let late = now.duration_since(since) > GONE_WITHIN;
                 if late { crate::stats::event(format!("ev=held_left model={model:016x}")); }
                 late
             }
             // Asked for, so it may still come: it must not stay in the sky.
             Stage::Find(spot) => {
-                if let Some(g) = made_here(m, spot, model) { self.go(Stage::Bad(g), now); return removed(m, g, model); }
+                if let Some(g) = made_here(m, spot, model) { self.go(Stage::Bad(g), now); return removed(m, g, model, self.holder()); }
                 now.duration_since(self.since) > FOUND_WITHIN
             }
         }
@@ -356,21 +399,31 @@ impl Row {
 /// Asks for one of ours to go; true once it's gone. The game removes it over
 /// several frames and may refuse, so it's asked again (the delete ledger
 /// keeps the requests apart) until it isn't there any more.
-fn removed(m: &Mod, g: Guid, model: u64) -> bool {
+/// One that somebody else has by now isn't touched.
+fn removed(m: &Mod, g: Guid, model: u64, holder: Guid) -> bool {
     match ours(m, g, model) {
         None => return false,
         Some(false) => return true,
         Some(true) => {}
     }
-    detach(m, g);
-    crate::world::delete_object(m, g);
+    if free(m, g, model, holder) == Some(true) && detach(m, g) { crate::world::delete_object(m, g); }
     false
 }
 
-fn detach(m: &Mod, g: Guid) {
-    if m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g)).is_some_and(|r| r.guid().is_some()) {
-        m.call(n::DETACH_ENTITY, &Args::new().guid(g).bool(false).bool(false));
-    }
+/// Whether we may touch our object: it's still ours, and on nobody or on
+/// `holder`, where we put it. `None`: the game didn't say.
+fn free(m: &Mod, g: Guid, model: u64, holder: Guid) -> Option<bool> {
+    if !ours(m, g, model)? { return Some(false); }
+    let parent = m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g))?.guid();
+    Some(parent == Guid::NONE || parent == holder)
+}
+
+/// Lets go of it, if it hangs anywhere; true once it surely hangs nowhere.
+fn detach(m: &Mod, g: Guid) -> bool {
+    let loose = || m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g)).is_some_and(|r| r.guid() == Guid::NONE);
+    if loose() { return true; }
+    m.call(n::DETACH_ENTITY, &Args::new().guid(g).bool(false).bool(false));
+    loose()
 }
 
 /// A step from `at` to `to`: most of the way in a tenth of a second.
@@ -461,7 +514,7 @@ pub fn tick(m: &Mod) {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !enabled() && s.rows.is_empty() && s.trial.is_none() { return; }
         let due = s.next.is_none_or(|t| now >= t);
-        let moving = s.rows.iter().any(|r| matches!((r.want.on, r.put), (On::World(to), Some(On::World(at))) if at != to));
+        let moving = s.rows.iter().any(Row::gliding);
         if !due && !moving { s.frame = None; return; }
     }
     let mut s = take();
@@ -475,6 +528,18 @@ pub fn tick(m: &Mod) {
     let heard = crate::net::with_client(|c| c.with_view(|v|
         v.things_enabled.then(|| (v.id, v.things.values().copied().collect::<Vec<_>>())))).flatten();
     let mut want = Vec::new();
+    // Retire old trackers before either hiding a replica or deciding to drop.
+    if let Some((id, held)) = &heard {
+        let mut returned = false;
+        s.gone.retain(|g| {
+            let Some(t) = held.iter().find(|t| t.id == g.id && t.prop.model == g.model) else { return false };
+            returned |= back_in_hand(g.before, t, *id);
+            same_release(g.before, t)
+        });
+        // Give own() its steady interval before tell() can stow the new
+        // attachment. The Drop path deliberately ignores this throttle.
+        if returned { s.asked = Some(now); }
+    }
     if let (Some(me), Some((id, held))) = (me, &heard) {
         let at = game::coords(m, me);
         for t in held {
@@ -499,7 +564,9 @@ pub fn tick(m: &Mod) {
         want.push(Want { id: 0, prop, on: On::Body(me), away: 0.0 });
     }
     let same = |r: &Row, w: &Want| w.id == r.want.id && w.prop == r.want.prop;
-    s.rows.retain_mut(|r| want.iter().any(|w| same(r, w)) || !r.leave(m, now));
+    // Once one is on its way out it goes, also if it's wanted again: the game
+    // may be removing it already. A new one is made after it.
+    s.rows.retain_mut(|r| (r.leaving.is_none() && want.iter().any(|w| same(r, w))) || !r.leave(m, now));
     for &w in &want {
         if s.rows.iter().any(|r| same(r, &w)) { continue; }
         let Some(slot) = (0..=MOST).find(|i| s.rows.iter().all(|r| r.slot != *i)) else { break };
@@ -512,9 +579,9 @@ pub fn tick(m: &Mod) {
     let may = s.made.is_none_or(|t| now.duration_since(t) >= APART_IN_TIME);
     let mut make = may;
     for r in &mut s.rows {
+        if r.leaving.is_some() { continue; }
         if let Some(w) = want.iter().find(|w| same(r, w)) {
             r.want = *w;
-            r.leaving = None;
             r.step(m, now, &mut make, &mut pending);
         }
     }
@@ -528,9 +595,9 @@ pub fn tick(m: &Mod) {
         let was = had.as_ref().filter(|o| o.prop.is_some()).map(|o| (o.item, o.model, o.at));
         s.own = me.and_then(|me| own(m, me, had, now));
         if let (Some((item, model, at)), Some(t)) = (was, there)
-            && s.own.as_ref().is_none_or(|o| o.item != item) && t.prop.model == model
-            && s.gone.iter().all(|g| g.id != t.id) && let_go(m, item, model) {
-            s.gone.push(Gone { id: t.id, item, model, since: now, last: at, still: 0, seq: 0, asked: None });
+            && me.is_some() && s.own.as_ref().is_none_or(|o| o.item != item) && t.prop.model == model
+            && at != Vector3::default() && s.gone.iter().all(|g| g.id != t.id) && let_go(m, item, model) {
+            s.gone.push(Gone { id: t.id, before: t.rev, item, model, since: now, last: at, still: 0, seq: 0, asked: None });
             let action = ThingAction::Drop { id: t.id, rev: t.rev, pos: [at.x, at.y, at.z] };
             crate::net::with_client(|c| c.thing(action));
         }
@@ -543,7 +610,7 @@ pub fn tick(m: &Mod) {
         let busy = |id: u64| s.gone.iter().any(|g| g.id == id);
         let again = s.own.as_ref().is_some_and(|o| s.gone.iter().any(|g| g.item == o.item));
         let there = there.filter(|t| !busy(t.id)).map(|t| (t.id, t.rev, t.prop));
-        if !again && s.asked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
+        if !again && publication_due(me.is_some(), s.asked, now)
             && let Some(action) = tell(s.own.as_ref().and_then(|o| o.prop), there) {
             crate::net::with_client(|c| c.thing(action));
             s.asked = Some(now);
@@ -588,6 +655,31 @@ mod tests {
 
     const A: Prop = Prop { model: 7, bone: 3, offset: None, rotation: None };
     fn want(id: u64, away: f32) -> Want { Want { id, prop: A, on: On::Body(Guid { low: id + 1, high: 1 }), away } }
+
+    #[test]
+    fn release_ends_at_take_even_if_the_next_drop_is_already_visible() {
+        let held = Place::Attached { holder: 1, slot: Slot::Right };
+        let loose = |moving| Place::Loose { pos: [0.0; 3], moving, seq: 0 };
+        let ours = |rev, place| same_release(4, &SmallThing { id: 1, rev, prop: A, place });
+        assert!(ours(4, held));
+        assert!(ours(5, loose(true)));
+        assert!(ours(6, loose(false)));
+        assert!(!ours(6, held));
+        assert!(!ours(7, loose(true)));
+        assert!(!ours(8, loose(false)));
+        let back = |rev, place, me| back_in_hand(4, &SmallThing { id: 1, rev, prop: A, place }, me);
+        assert!(back(6, held, Some(1)));
+        assert!(back(7, held, Some(1)));
+        assert!(!back(6, held, Some(2)));
+        assert!(!back(6, loose(false), Some(1)));
+        assert!(!back(4, held, Some(1)));
+        let now = Instant::now();
+        let asked = back(6, held, Some(1)).then_some(now);
+        assert!(!publication_due(true, asked, now));
+        assert!(!publication_due(true, asked, now + STEADY));
+        assert!(publication_due(true, asked, now + Duration::from_millis(500)));
+        assert!(!publication_due(false, None, now));
+    }
 
     #[test]
     fn the_nearest_are_shown_and_not_too_many() {
