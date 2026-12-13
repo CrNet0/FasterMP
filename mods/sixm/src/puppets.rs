@@ -1057,11 +1057,6 @@ pub(crate) fn player_cars() -> Vec<Guid> {
     puppets().by_player.values().filter_map(|p| p.vehicle.guid()).collect()
 }
 
-/// The player whose puppet's own car `car` is (one no shared object has).
-pub(crate) fn player_of_car(car: Guid) -> Option<u32> {
-    puppets().by_player.iter().find(|(_, p)| p.vehicle.guid() == Some(car)).map(|(id, _)| *id)
-}
-
 pub fn is_puppet(g: Guid) -> bool {
     if retired(g) {
         return true;

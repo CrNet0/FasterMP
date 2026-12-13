@@ -261,6 +261,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    crate::tp::disconnected(m);
     puppets::purge_streamed(m);
     objects::clear(m);
     crate::vehicle_looks::reset_session();
@@ -313,7 +314,7 @@ pub fn disconnect() -> bool {
 
 /// The player's state as larp-net sends it: the vehicle's place and
 /// motion when in one.
-fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerState> {
+pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerState> {
     let player = game::player_ped(m)?;
     let dead = combat::dead();
     // An unreadable health native is not a report of zero health.
@@ -753,7 +754,10 @@ pub fn tick(m: &Mod) {
     // unreadable-state diagnostic must inspect this sample, not take another.
     let snapshot = if send_now && (connected || n.record.is_some()) {
         let start = *n.start.get_or_insert_with(Instant::now);
-        player_state(m, start.elapsed().as_millis() as u32, n.client.as_ref())
+        let time = start.elapsed().as_millis() as u32;
+        // No fallback to the airborne native pose, even on a failed seat read.
+        crate::tp::public_state(m, time, n.client.as_ref())
+            .unwrap_or_else(|| player_state(m, time, n.client.as_ref()))
     } else { None };
     if due && connected && snapshot.is_none() {
         let mut said = UNREAD.lock().unwrap_or_else(|e| e.into_inner());

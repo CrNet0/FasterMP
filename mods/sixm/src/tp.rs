@@ -1,24 +1,14 @@
-//! `/tp <player>`: puts you beside another player.
-//!
-//! Arriving somewhere far at once makes the game load it all while still
-//! holding where you were, which often crashed it. So the trip is in stages,
-//! held still: high above where you are (the ground there is let go), then
-//! high above where you are going (it loads from far, a little at a time),
-//! then down. Others' puppets, cars and people are not made meanwhile.
-//!
-//! A driver takes the car along and everyone in it: their game goes on
-//! sharing where the car is, and each rider's game takes its own copy the
-//! same way ([`follow`]). A rider who asks for themself gets out first: the
-//! car is not theirs to move.
+//! /tp: local streaming stages are private. A seated driver publishes one
+//! stationary ground pose until a verified landing. A rider follows a single
+//! correction of the exact shared car, never another player's airborne pose.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n};
+use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script::entity};
+use larp_net::{Client, PlayerState, View, flags};
 
-use larp_net::{Client, View};
-
-use crate::{net, world};
+use crate::{net, objects, world};
 #[path = "tp_target.rs"]
 mod target;
 #[path = "tp_follow.rs"]
@@ -38,63 +28,97 @@ const NEAR: f32 = 150.0;
 /// A rider who is not out of the car by then stays in it.
 const GET_OUT: Duration = Duration::from_secs(2);
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seat {
+    car: Guid,
+    id: u32,
+    owner: u32,
+    epoch: u32,
+    model: u64,
+    seat: i8,
+}
+
+impl Seat {
+    fn read(m: &Mod, view: &View, me: Guid) -> Option<Self> {
+        let car = world::vehicle_of(m, me)?;
+        let id = objects::object_id_for_vehicle(car)?;
+        let o = view.objects.get(&id)?;
+        let seat = world::seat_of(m, me, car)?;
+        if o.kind != larp_net::ObjectKind::Vehicle || world::model_of(m, car) != Some(o.model)
+            || !alive(m, car) || !authority(view.id, o.owner, seat) { return None; }
+        if seat >= 0 {
+            let (d, at) = view.states.get(&o.owner)?;
+            if !view.players.contains_key(&o.owner) || at.elapsed() >= Duration::from_secs(2)
+                || d.seat_parent != id || d.vehicle != o.model || d.seat != -1
+                || d.flags & (flags::DRIVER | flags::DEAD) != flags::DRIVER { return None; }
+        }
+        Some(Self { car, id, owner: o.owner, epoch: o.owner_epoch, model: o.model, seat })
+    }
+}
+
+fn authority(me: Option<u32>, owner: u32, seat: i8) -> bool {
+    me.is_some_and(|me| (seat == -1 && me == owner) || (seat >= 0 && me != owner))
+}
+
+fn alive(m: &Mod, g: Guid) -> bool {
+    world::exists(m, g) && m.call(n::IS_ENTITY_DEAD, &Args::new().guid(g)).is_some_and(|r| !r.bool())
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Stage {
-    /// A rider leaves the car where it is, and only then sets off.
-    GettingOut,
-    /// With the driver's car, as their game has it ([`follow::Trip`]).
-    Following,
-    Leaving,
-    Above,
-    Landing,
-    Settling,
-}
+enum Stage { Leaving, Above, Landing, Returning, Settling }
 
+#[derive(Clone, Copy)]
+struct Body { guid: Guid, model: u64 }
+
+#[derive(Clone, Copy)]
 struct Held {
-    entity: Guid,
+    me: Guid,
+    body: Body,
+    seat: Option<Seat>,
+    // Only departures have a public placeholder. A follower never publishes a car.
+    public: Option<PlayerState>,
+    from: Vector3,
     to: Vector3,
+    clearance: f32,
+    adjusted: bool,
     stage: Stage,
+    started: Instant,
     since: Instant,
-    /// We ride in it: whose car it is, and their trip.
-    ride: Option<(Whose, follow::Trip)>,
-}
-
-/// Whose states say where the car we ride in is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Whose {
-    /// A shared car, and its owner.
-    Shared { id: u32, owner: u32 },
-    /// A car only its driver's own states speak of.
-    Player(u32),
+    released: bool,
+    detached: Option<Body>,
+    rescued: bool,
 }
 
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static EXIT: Mutex<Option<(Guid, Guid, Vector3, Instant)>> = Mutex::new(None);
+static RIDDEN: Mutex<Option<(Seat, follow::Seen)>> = Mutex::new(None);
 
 fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn freeze(m: &Mod, entity: Guid, on: bool) {
-    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(entity).bool(on));
-}
-
-/// Whether a teleport is under way.
 pub fn busy() -> bool {
-    held().is_some()
+    held().is_some() || EXIT.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
-/// Lets go at once (the mod is going).
-pub fn stop(m: &Mod) {
-    if let Some(h) = held().take()
-        && !matches!(h.stage, Stage::Settling | Stage::GettingOut)
-    {
-        world::set_coords(m, h.entity, h.to);
-        freeze(m, h.entity, false);
-    }
+fn freeze(m: &Mod, g: Guid, on: bool) -> bool {
+    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(on)).is_some()
+        && entity::is_entity_frozen(m, g) == Some(on)
+}
+
+fn altitude(m: &Mod, g: Guid) -> Option<f32> {
+    if entity::has_collision_loaded_around_entity(m, g) != Some(true) { return None; }
+    m.call(n::GET_ENTITY_HEIGHT_ABOVE_GROUND, &Args::new().guid(g).bool(false))
+        .map(|r| r.float()).filter(|h| h.is_finite() && *h >= -0.25)
 }
 
 fn high(at: Vector3) -> Vector3 {
     Vector3::new(at.x, at.y, at.z + HIGH)
+}
+
+fn v3(p: [f32; 3]) -> Vector3 {
+    Vector3::new(p[0], p[1], p[2])
 }
 
 /// Goes to the player named by `who`: an id (`2`, `#2`) or the start of a name.
@@ -104,6 +128,9 @@ pub fn go(m: &Mod, who: &str) -> Result<String, String> {
     let player = v.players.get(&id).ok_or("That player is no longer visible.")?;
     let (s, received) = v.states.get(&id).ok_or("Player is visible, but no position has arrived yet.")?;
     if busy() { return Err("still teleporting".into()); }
+    if s.flags & (flags::DEAD | flags::IN_AIR | flags::JUMPING | flags::RAGDOLL) != 0 {
+        return Err("wait until they are on the ground".into());
+    }
     // Clear of what they are in: a helicopter's rotor reaches past 2 m.
     let clearance = if s.flags & larp_net::flags::IN_VEHICLE == 0 {
         target::ON_FOOT
@@ -118,146 +145,140 @@ pub fn go(m: &Mod, who: &str) -> Result<String, String> {
     Ok(format!("teleporting to {} (#{})", player.name, player.id))
 }
 
-/// Sets off to `to`.
+
 fn start(m: &Mod, to: Vector3, what: &str) -> Result<(), String> {
-    if busy() {
-        return Err("still teleporting".into());
-    }
+    if busy() { return Err("still teleporting".into()); }
     let me = game::player_ped(m).ok_or("no player")?;
-    // A driver takes the car along, and everyone in it; a rider leaves it.
-    let car = world::vehicle_of(m, me);
-    let driven = car.filter(|&car| crate::ride::we_drive(m, net::view().as_ref(), me, car));
-    let from = game::coords(m, driven.unwrap_or(me)).ok_or("no position")?;
-    if driven.is_none() && game::in_any_vehicle(m, me) != Some(false) {
-        world::stop(m, me).ok_or("the teleport failed")?;
-        *held() = Some(Held { entity: me, to, stage: Stage::GettingOut, since: Instant::now(), ride: None });
-        m.log(&format!("tp: out of the car, then to {what} at {to}"));
-        return Ok(());
+    crate::ride::clear_pending();
+    *RIDDEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let mut seat = None;
+    if game::in_any_vehicle(m, me) != Some(false) {
+        let car = world::vehicle_of(m, me).ok_or("wait for a confirmed seat")?;
+        let view = net::view().ok_or("not connected")?;
+        let index = world::seat_of(m, me, car).ok_or("wait for a confirmed seat")?;
+        if index >= 0 || !crate::ride::we_drive(m, Some(&view), me, car) {
+            world::stop(m, me).ok_or("could not leave the car")?;
+            *EXIT.lock().unwrap_or_else(PoisonError::into_inner) = Some((me, car, to, Instant::now()));
+            return Ok(());
+        }
+        // A pending Take still needs normal net ticks and proximity.
+        let exact = Seat::read(m, &view, me).filter(|s| s.car == car && s.seat == -1)
+            .ok_or("wait for ownership of this shared car, then retry /tp")?;
+        seat = Some(exact);
     }
-    let h = depart(m, driven.unwrap_or(me), from, to)?;
-    *held() = Some(h);
-    m.log(&format!("tp: to {what} at {to}, {:.0} m away", from.distance(to)));
+    depart(m, me, seat, to)?;
+    m.log(&format!("tp: to {what} at {to}"));
     Ok(())
 }
 
-/// The first stage of the trip of `entity` (us on foot, or the car we drive).
-fn depart(m: &Mod, entity: Guid, from: Vector3, to: Vector3) -> Result<Held, String> {
-    let (stage, first) = if from.distance(to) < NEAR { (Stage::Landing, to) } else { (Stage::Leaving, high(from)) };
-    world::set_coords(m, entity, first).ok_or("the teleport failed")?;
-    freeze(m, entity, true);
-    // Puppets go before the ground under them does; they are made again after.
-    // Those in the car with us come along.
-    if stage == Stage::Leaving {
-        crate::puppets::purge_streamed_but(m, Some(entity));
+fn stationary(mut s: PlayerState, time: u32) -> PlayerState {
+    s.time = time;
+    s.velocity = [0.; 3];
+    s.speed = 0.;
+    s.driver_inputs = None;
+    s.flags &= flags::ENGINE | flags::DRIVER | flags::IN_VEHICLE;
+    if s.vehicle == 0 { s.aim = [0.; 3]; } else { s.aim[1] = 0.; }
+    s
+}
+
+fn depart(m: &Mod, me: Guid, seat: Option<Seat>, to: Vector3) -> Result<(), String> {
+    let rider = seat.is_some_and(|s| s.seat >= 0);
+    let g = seat.map_or(me, |s| s.car);
+    let from = game::coords(m, g).ok_or("no position")?;
+    let model = world::model_of(m, g).ok_or("no model")?;
+    if !alive(m, me) || !alive(m, g) || !from.distance(to).is_finite()
+        || ![to.x, to.y, to.z].iter().all(|c| c.abs() < 100_000.)
+        || entity::is_entity_frozen(m, g) != Some(false) {
+        return Err("cannot move safely".into());
     }
-    Ok(Held { entity, to, stage, since: Instant::now(), ride: None })
-}
-
-fn v3(p: [f32; 3]) -> Vector3 {
-    Vector3::new(p[0], p[1], p[2])
-}
-
-/// The newest state of the car `whose` speaks of; None when it is no longer
-/// theirs.
-fn car_state(view: &View, whose: Whose) -> Option<Option<follow::Seen>> {
-    match whose {
-        Whose::Shared { id, owner } => {
-            view.objects.get(&id).filter(|o| o.owner == owner)?;
-            Some(view.object_states.get(&id).and_then(|(s, _)| follow::Seen::new(s)))
-        }
-        Whose::Player(id) => {
-            let (s, _) = view.states.get(&id).filter(|_| view.players.contains_key(&id))?;
-            // On foot they have no car to speak of.
-            (s.flags & larp_net::flags::DRIVER != 0).then(|| follow::Seen::new(s))
-        }
-    }
-}
-
-/// The car we ride in, and what was last heard of it.
-static RIDDEN: Mutex<Option<(Guid, Whose, follow::Seen)>> = Mutex::new(None);
-
-/// Every tick while joined and not under way ourselves: when the car we ride
-/// in was put somewhere else by its driver's game, ours goes there too.
-/// Otherwise our copy stayed behind with us in it, and there were two.
-pub fn watch(m: &Mod, view: &View) {
-    let ridden = (|| {
-        let me = game::player_ped(m)?;
-        let car = world::vehicle_of(m, me)?;
-        let whose = match crate::objects::object_id_for_vehicle(car) {
-            Some(id) => Whose::Shared { id, owner: view.objects.get(&id)?.owner },
-            None => Whose::Player(crate::puppets::player_of_car(car)?),
+    let clearance = altitude(m, g).filter(|h| *h <= 2.0).ok_or("wait for loaded ground")?;
+    let public = if rider { None } else {
+        let s = net::player_state(m, 0, None).ok_or("no departure state")?;
+        let same = match seat {
+            Some(seat) => s.seat_parent == seat.id && s.vehicle == model && s.seat == -1,
+            None => s.vehicle == 0 && game::in_any_vehicle(m, me) == Some(false),
         };
-        if matches!(whose, Whose::Shared { owner, .. } if Some(owner) == view.id) {
-            return None;
-        }
-        Some((me, car, whose, car_state(view, whose)??))
+        if s.flags & flags::DEAD != 0 || !same { return Err("seat changed".into()); }
+        Some(stationary(s, 0))
+    };
+    let far = from.distance(to) >= NEAR;
+    let stage = if far && !rider { Stage::Leaving } else { Stage::Landing };
+    let now = Instant::now();
+    let mut h = Held { me, body: Body { guid: g, model }, seat, public, from, to, clearance,
+        adjusted: false, stage, started: now, since: now, released: false, detached: None, rescued: false };
+    // No stage starts without a positive freeze readback. A dispatch whose
+    // readback failed may still need undoing at the verified origin.
+    if !freeze(m, g, true) || !place(m, g, if stage == Stage::Leaving { high(from) } else { to }) {
+        if !finish(m, &mut h, true) { *held() = Some(h); }
+        return Err("could not confirm teleport; returning".into());
+    }
+    crate::ride::clear_pending();
+    if far { crate::puppets::purge_streamed_but(m, seat.map(|s| s.car)); }
+    *held() = Some(h);
+    Ok(())
+}
+
+/// Called with NET held. Never take NET here or sample the streaming stages.
+/// Outer None: ordinary sampling. Inner None: unsafe to publish this tick.
+pub(crate) fn public_state(m: &Mod, time: u32, client: Option<&Client>) -> Option<Option<PlayerState>> {
+    let h = (*held())?;
+    if h.stage == Stage::Settling { return None; }
+    if h.stage == Stage::Returning { return Some(None); }
+    let s = stationary(h.public?, time);
+    if game::player_ped(m) != Some(h.me) || !alive(m, h.me) { return Some(None); }
+    if let Some(seat) = h.seat {
+        let Some(c) = client else { return Some(None) };
+        if Seat::read(m, &c.view(), h.me) != Some(seat) { return Some(None); }
+        objects::hold_car(c, seat.id, s);
+    }
+    Some(Some(s))
+}
+
+/// Only the exact shared object has a ground-only stream on the previous
+/// build. Its driver's player stream may show all the airborne stages.
+pub fn watch(m: &Mod, view: &View) {
+    let current = (|| {
+        let me = game::player_ped(m)?;
+        let seat = Seat::read(m, view, me).filter(|s| s.seat >= 0)?;
+        let (s, at) = view.object_states.get(&seat.id)?;
+        if s.vehicle != seat.model || crate::damage::wrecked(s)
+            || !objects::current_motion(seat.id, seat.owner, seat.epoch, *at) { return None; }
+        Some((me, seat, follow::Seen::new(s)?, *at))
     })();
     let mut last = RIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((me, car, whose, seen)) = ridden else {
-        *last = None;
+    let Some((me, seat, seen, at)) = current else { *last = None; return; };
+    // Preserve a known baseline through a legacy driver's publication gap,
+    // but never establish one from a stale sample on entry or handover.
+    if at.elapsed() >= Duration::from_secs(2) {
+        if last.is_some_and(|(old, _)| old != seat) { *last = None; }
         return;
-    };
-    let before = last.replace((car, whose, seen));
+    }
+    let before = last.replace((seat, seen));
+    if !before.is_some_and(|(old, a)| old == seat && follow::jumped(a, seen)) { return; }
+    *last = None;
     drop(last);
-    let Some((_, _, before)) = before.filter(|b| b.0 == car && b.1 == whose) else { return };
-    if !follow::jumped(&before, &seen) || crate::ride::we_drive(m, Some(view), me, car) {
-        return;
+    match depart(m, me, Some(seat), v3(seen.pos)) {
+        Ok(()) => {
+            m.log("tp: following a ground correction");
+            crate::stats::event("ev=tp_along".into());
+        }
+        Err(e) => m.log(&format!("tp: follow refused: {e}")),
     }
-    let Some(from) = game::coords(m, car) else { return };
-    // Looked at afresh when the trip is over.
-    *RIDDEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    let trip = follow::Trip::new([from.x, from.y, from.z], before, seen, Instant::now());
-    freeze(m, car, true);
-    if trip.far() {
-        crate::puppets::purge_streamed_but(m, Some(car));
-    }
-    m.log(&format!("tp: our driver's car ({whose:?}) was put at {}, {:.0} m away: going along", v3(seen.pos), from.distance(v3(seen.pos))));
-    crate::stats::event(format!("ev=tp_along far={}", u8::from(trip.far())));
-    *held() = Some(Held { entity: car, to: v3(trip.refuge()), stage: Stage::Following, since: Instant::now(), ride: Some((whose, trip)) });
 }
 
-/// Every tick while joined and under way: the one car that goes on being
-/// shared. A driver's is sent all the way, or the server has it where it was
-/// and gives it to whoever sits in it there; a rider's is steered again as
-/// soon as it is let go.
+/// NET is held. Only after release may ordinary steering and publication
+/// resume for this car. Never hold HELD while steering.
 pub fn underway(m: &Mod, client: &Client) {
+    let Some(h) = *held() else { return };
+    if h.stage != Stage::Settling { return; }
+    let Some(seat) = h.seat else { return };
     let mut view = client.view();
-    let (entity, stage, whose) = {
-        let mut held = held();
-        let Some(h) = held.as_mut() else { return };
-        if h.stage == Stage::Following
-            && let Some((whose, trip)) = h.ride.as_mut()
-        {
-            match car_state(&view, *whose) {
-                Some(Some(seen)) => trip.hear(seen, Instant::now()),
-                Some(None) => {}
-                None => trip.lose(),
-            }
-        }
-        (h.entity, h.stage, h.ride.as_ref().map(|(w, _)| *w))
-    };
-    // Not with the trip locked: steering asks whether we are busy.
-    match whose {
-        None => {
-            if let Some(id) = crate::objects::object_id_for_vehicle(entity)
-                && view.objects.get(&id).is_some_and(|o| Some(o.owner) == view.id)
-            {
-                crate::objects::tick_one(m, client, &view, id);
-            }
-        }
-        Some(whose) if stage == Stage::Settling && world::exists(m, entity) => {
-            let driver = match whose {
-                Whose::Shared { id, owner } => {
-                    crate::objects::tick_one(m, client, &view, id);
-                    owner
-                }
-                Whose::Player(id) => id,
-            };
-            let shared = crate::objects::vehicles(&view);
-            view.history.retain(|id, _| *id == driver);
-            let _ = crate::puppets::tick(m, &view, world::PLAYER_MODEL_FALLBACK, &shared);
-        }
-        Some(_) => {}
+    if game::player_ped(m) != Some(h.me) || Seat::read(m, &view, h.me) != Some(seat) { return; }
+    objects::tick_one(m, client, &view, seat.id);
+    if seat.seat >= 0 {
+        let shared = objects::vehicles(&view);
+        view.history.retain(|id, _| *id == seat.owner);
+        let _ = crate::puppets::tick(m, &view, world::PLAYER_MODEL_FALLBACK, &shared);
     }
 }
 
@@ -297,109 +318,222 @@ pub fn tick(m: &Mod) {
     {
         crate::ui::notify(&m, &e, 4000);
     }
-    let out = held().as_ref().filter(|h| h.stage == Stage::GettingOut).map(|h| (h.entity, h.to, h.since));
-    if let Some((me, to, since)) = out {
-        get_out(m, me, to, since);
-        return;
-    }
-    let mut held = held();
-    let Some(h) = held.as_mut() else { return };
-    if h.stage == Stage::Following {
-        follow_on(m, h);
-        return;
-    }
-    if matches!(h.stage, Stage::Above | Stage::Landing) {
-        m.call(n::REQUEST_COLLISION_AT_COORD, &Args::new().vector(h.to));
-    }
-    let wait = match h.stage {
-        Stage::GettingOut | Stage::Following => return,
-        Stage::Leaving => LEAVE,
-        Stage::Above => APPROACH,
-        Stage::Landing => LAND,
-        Stage::Settling => SETTLE,
-    };
-    if h.since.elapsed() < wait {
-        return;
-    }
-    h.since = Instant::now();
-    match h.stage {
-        Stage::GettingOut | Stage::Following => {}
-        Stage::Leaving => {
-            world::set_coords(m, h.entity, high(h.to));
-            h.stage = Stage::Above;
-        }
-        Stage::Above => {
-            world::set_coords(m, h.entity, h.to);
-            h.stage = Stage::Landing;
-        }
-        Stage::Landing => {
-            world::set_coords(m, h.entity, h.to);
-            freeze(m, h.entity, false);
-            h.stage = Stage::Settling;
-            m.log("tp: there");
-        }
-        Stage::Settling => *held = None,
-    }
-}
-
-/// A rider on their way out of the car: off on their own once they are.
-fn get_out(m: &Mod, me: Guid, to: Vector3, since: Instant) {
-    let next = match game::in_any_vehicle(m, me) {
-        Some(false) => game::coords(m, me).ok_or_else(|| "no position".to_owned()).and_then(|from| depart(m, me, from, to)),
-        // Nothing has been moved: they stay where they sit.
-        _ if since.elapsed() >= GET_OUT => Err("couldn't get out of the car".to_owned()),
-        _ => {
+    let exit = EXIT.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some((me, car, to, since)) = exit {
+        let result = if game::player_ped(m) != Some(me) || since.elapsed() >= GET_OUT {
+            Err("could not confirm exit".to_owned())
+        } else if game::in_any_vehicle(m, me) == Some(false) {
+            depart(m, me, None, to)
+        } else if world::vehicle_of(m, me) == Some(car) {
             world::stop(m, me);
+            *EXIT.lock().unwrap_or_else(PoisonError::into_inner) = Some((me, car, to, since));
             return;
+        } else {
+            Err("seat changed".to_owned())
+        };
+        if let Err(e) = result { crate::ui::notify(m, &e, 4000); }
+        return;
+    }
+    // No net::view under HELD. The net tick takes the locks the other way.
+    let Some(mut h) = *held() else { return };
+    let keep = advance(m, &mut h);
+    *held() = keep.then_some(h);
+}
+
+fn valid(m: &Mod, h: &Held) -> bool {
+    if game::player_ped(m) != Some(h.me) || !alive(m, h.me)
+        || !alive(m, h.body.guid) || world::model_of(m, h.body.guid) != Some(h.body.model) {
+        return false;
+    }
+    let Some(seat) = h.seat else { return game::in_any_vehicle(m, h.me) == Some(false) };
+    let Some(v) = net::view() else { return false };
+    if Seat::read(m, &v, h.me) != Some(seat) { return false; }
+    seat.seat == -1 || v.object_states.get(&seat.id).is_some_and(|(s, t)|
+        t.elapsed() < Duration::from_secs(2) && s.vehicle == seat.model && !crate::damage::wrecked(s))
+}
+
+fn expired(elapsed: Duration) -> bool { elapsed >= follow::LIMIT }
+
+fn advance(m: &Mod, h: &mut Held) -> bool {
+    if h.stage == Stage::Returning { return !finish(m, h, true); }
+    if h.stage == Stage::Settling { return h.since.elapsed() < SETTLE && valid(m, h); }
+    // A fresh packet never changes started. Recovery only retries release;
+    // it cannot restart the trip or accept another destination.
+    if expired(h.started.elapsed()) || !valid(m, h)
+        || entity::is_entity_frozen(m, h.body.guid) != Some(true) {
+        return !finish(m, h, true);
+    }
+    let elapsed = h.since.elapsed();
+    if h.stage != Stage::Leaving { request(m, h.to); }
+    let (next, at) = match h.stage {
+        Stage::Leaving if elapsed >= LEAVE => (Stage::Above, high(h.to)),
+        Stage::Above if elapsed >= APPROACH => (Stage::Landing, h.to),
+        Stage::Landing if elapsed >= LAND => {
+            if finish(m, h, false) {
+                h.stage = Stage::Settling;
+                h.since = Instant::now();
+                m.log("tp: there, ground and release confirmed");
+            }
+            return true;
         }
+        _ => return true,
     };
-    match next {
-        Ok(next) => *held() = Some(next),
-        Err(e) => {
-            *held() = None;
-            crate::ui::notify(&m, &e, 4000);
+    if !place(m, h.body.guid, at) { return !finish(m, h, true); }
+    h.stage = next;
+    h.since = Instant::now();
+    true
+}
+
+fn request(m: &Mod, at: Vector3) {
+    m.call(n::REQUEST_COLLISION_AT_COORD, &Args::new().vector(at));
+}
+
+fn close(read: Option<Vector3>, target: Vector3) -> bool {
+    read.is_some_and(|p| p.distance(target) <= 0.75)
+}
+
+fn place(m: &Mod, g: Guid, at: Vector3) -> bool {
+    request(m, at);
+    world::set_velocity(m, g, Vector3::default());
+    world::set_coords_no_offset(m, g, at).is_some() && close(game::coords(m, g), at)
+}
+
+/// At an offset beside a player the road or beach isn't necessarily at the
+/// player's height. Only correct small, loaded height errors; never guess a
+/// distant floor from an aircraft, a falling target or a missing native.
+fn corrected_z(z: f32, height: f32, clearance: f32) -> Option<f32> {
+    let change = height - clearance;
+    (change.abs() > 0.35 && change.abs() <= 5.).then_some(z - change)
+}
+
+fn can_release(near: bool, loaded_height: Option<f32>) -> bool {
+    near && loaded_height.is_some_and(|h| (-0.25..=2.).contains(&h))
+}
+
+/// A disappearing handle is not a reason to write through a recycled one.
+/// A failed native query is not evidence of disappearance.
+fn release(m: &Mod, body: Body, to: Vector3) -> bool {
+    let g = body.guid;
+    match world::existence(m, g) {
+        Some(false) => return true,
+        None => return false,
+        Some(true) => {}
+    }
+    match world::model_of(m, g) {
+        Some(model) if model != body.model => return true,
+        None => return false,
+        _ => {}
+    }
+    request(m, to);
+    if !close(game::coords(m, g), to) && !place(m, g, to) { return false; }
+    if !can_release(close(game::coords(m, g), to), altitude(m, g)) { return false; }
+    entity::is_entity_frozen(m, g) == Some(false) || freeze(m, g, false)
+}
+
+/// The only release path, also used for an interrupted move and unload.
+/// Resolve the car and an ejected local ped independently: one success
+/// must never discard a pending release for the other.
+fn finish(m: &Mod, h: &mut Held, cancel: bool) -> bool {
+    if h.stage == Stage::Settling { return true; }
+    if cancel {
+        if h.stage != Stage::Returning {
+            m.log("tp: interrupted; returning to verified departure");
+            h.stage = Stage::Returning;
+        }
+        h.to = h.from;
+        if h.seat.is_some() && !h.rescued && h.detached.is_none() && game::player_ped(m) == Some(h.me)
+            && game::in_any_vehicle(m, h.me) == Some(false) && alive(m, h.me)
+            && let Some(model) = world::model_of(m, h.me)
+        {
+            h.detached = Some(Body { guid: h.me, model });
+            let _ = freeze(m, h.me, true);
+        }
+    } else if !h.adjusted && close(game::coords(m, h.body.guid), h.to)
+        && let Some(height) = altitude(m, h.body.guid)
+        && let Some(z) = corrected_z(h.to.z, height, h.clearance)
+    {
+        h.to.z = z;
+        h.adjusted = true;
+        // Read back on a later tick, with collision confirmed at the new height.
+        let _ = place(m, h.body.guid, h.to);
+        return false;
+    }
+    if let Some(ped) = h.detached {
+        let beside = Vector3::new(h.from.x + 3., h.from.y, h.from.z);
+        let gone = world::existence(m, ped.guid) == Some(false)
+            || world::model_of(m, ped.guid).is_some_and(|model| model != ped.model);
+        if gone || (game::player_ped(m) == Some(ped.guid)
+            && game::in_any_vehicle(m, ped.guid) == Some(false) && release(m, ped, beside)) {
+            h.detached = None;
+            h.rescued = true;
+        }
+    }
+    if !h.released { h.released = release(m, h.body, h.to); }
+    h.released && h.detached.is_none()
+}
+
+fn cancel(m: &Mod, unloading: bool) {
+    *RIDDEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *EXIT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let Some(mut h) = held().take() else { return };
+    // At unload a verified, already-loaded landing is preferable to
+    // starting another stream with no subsequent tick to complete it.
+    if unloading && h.stage == Stage::Landing && valid(m, &h)
+        && close(game::coords(m, h.body.guid), h.to) && finish(m, &mut h, false) { return; }
+    if !finish(m, &mut h, true) {
+        if unloading {
+            m.log("tp: unload before safe release could be verified");
+        } else {
+            *held() = Some(h);
         }
     }
 }
 
-/// Our copy of the driver's car, where their trip has it now.
-fn follow_on(m: &Mod, h: &mut Held) {
-    let Some((_, trip)) = h.ride.as_ref() else { return };
-    let refuge = v3(trip.refuge());
-    h.to = refuge;
-    // Out of the car on the way (or the car taken from under us): the rest of
-    // the trip is our own, held the same way.
-    if let Some(me) = game::player_ped(m)
-        && game::in_any_vehicle(m, me) == Some(false)
-    {
-        freeze(m, h.entity, false);
-        freeze(m, me, true);
-        world::set_coords(m, me, refuge);
-        *h = Held { entity: me, to: refuge, stage: Stage::Landing, since: Instant::now(), ride: None };
-        return;
+pub fn disconnected(m: &Mod) { cancel(m, false); }
+pub fn stop(m: &Mod) { cancel(m, true); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_driver_trip_before_the_exact_grant() {
+        assert!(!authority(None, 1, -1));
+        assert!(!authority(Some(2), 1, -1));
+        assert!(authority(Some(1), 1, -1));
+        assert!(!authority(Some(1), 1, 0));
+        assert!(authority(Some(2), 1, 0));
+        let seat = Seat { car: Guid::NONE, id: 5, model: 6, owner: 1, epoch: 2, seat: 0 };
+        assert_ne!(seat, Seat { epoch: 3, ..seat });
+        assert_ne!(seat, Seat { seat: 1, ..seat });
+        assert_ne!(seat, Seat { id: 7, ..seat });
     }
-    match trip.step(Instant::now()) {
-        follow::Step::Hold(at) => {
-            m.call(n::REQUEST_COLLISION_AT_COORD, &Args::new().vector(refuge));
-            let at = v3(at);
-            // Put there, it rests a little above the place asked for.
-            if game::coords(m, h.entity).is_none_or(|c| c.distance(at) > 2.0) {
-                world::set_coords(m, h.entity, at);
-            }
+
+    #[test]
+    fn same_public_origin_fresh_clocks_and_a_hard_deadline() {
+        let s = PlayerState { pos: [50., 25., 1.], vehicle: 7, seat_parent: 3, seat: -1,
+            flags: flags::DRIVER | flags::IN_VEHICLE, speed: 42., velocity: [42., 0., 0.],
+            ..Default::default() };
+        for t in (0..=15000u32).step_by(50) {
+            let frame = stationary(s, t);
+            assert_eq!((frame.time, frame.pos, frame.seat_parent, frame.seat), (t, s.pos, 3, -1));
+            assert_eq!((frame.velocity, frame.speed, frame.flags), ([0.; 3], 0., s.flags));
+            assert_eq!(expired(Duration::from_millis(t.into())), t >= 15000);
         }
-        follow::Step::Land(at) => {
-            world::set_coords(m, h.entity, v3(at));
-            freeze(m, h.entity, false);
-            h.stage = Stage::Settling;
-            h.since = Instant::now();
-            m.log("tp: there, with our driver");
-        }
-        follow::Step::Back(at) => {
-            world::set_coords(m, h.entity, v3(at));
-            h.stage = Stage::Landing;
-            h.since = Instant::now();
-            h.ride = None;
-            m.log("tp: our driver was lost on the way: back where we were");
-        }
+    }
+
+    #[test]
+    fn beach_height_refused_landing_and_missing_collision() {
+        let target = Vector3::new(2., 5., 4.);
+        assert_eq!(corrected_z(4., 4., 1.), Some(1.));
+        assert_eq!(corrected_z(604., 604., 1.), None);
+        assert!(!can_release(close(Some(high(target)), target), Some(1.)));
+        assert!(!can_release(close(None, target), Some(1.)));
+        assert!(!can_release(true, None));
+        assert!(!can_release(true, Some(4.)));
+        assert!(!can_release(true, Some(f32::NAN)));
+        assert!(can_release(close(Some(target), target), Some(1.)));
     }
 }
