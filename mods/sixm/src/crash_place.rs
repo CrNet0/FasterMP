@@ -224,8 +224,8 @@ fn look(title: Option<usize>) {
 fn watch() {
     if MODULES.load(Ordering::Acquire).is_null() {
         // The mod loads, maybe before the game is there, and `pool::title`
-        // keeps its first answer for everyone: looked for without keeping it.
-        look(crate::pool::find_title());
+        // keeps its first answer for everyone.
+        look(crate::pool::title_if_there());
     }
     // SAFETY: a filter of the right type; the one it replaces is called by it.
     let before = unsafe { SetUnhandledExceptionFilter(Some(filter)) }.map_or(0, |f| f as *const () as usize);

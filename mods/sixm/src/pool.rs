@@ -65,15 +65,25 @@ fn holds(at: usize, code: &[u8; 8]) -> bool {
     copy(at, &mut there) && there == *code
 }
 
-/// Where the title is mapped, if it is the build these addresses are for.
+static BASE: OnceLock<Option<usize>> = OnceLock::new();
+
+/// Where the title is mapped, if it is the build these addresses are for. The
+/// first answer is kept, that it is not there too.
 pub(crate) fn title() -> Option<usize> {
-    static BASE: OnceLock<Option<usize>> = OnceLock::new();
     *BASE.get_or_init(find_title)
 }
 
-/// [`title`], looked for now and the answer not kept: for where the title may
-/// not be mapped yet, as when this mod loads. Walks memory: not for ticks.
-pub(crate) fn find_title() -> Option<usize> {
+/// [`title`] for where it may not be mapped yet, as when this mod loads: only
+/// a title that was found is kept.
+pub(crate) fn title_if_there() -> Option<usize> {
+    if let Some(Some(base)) = BASE.get() { return Some(*base); }
+    let found = find_title();
+    if found.is_some() { let _ = BASE.set(found); }
+    found
+}
+
+/// Walks all of memory where the title has another name: not for ticks.
+fn find_title() -> Option<usize> {
     let is = |base: usize| [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code));
     // SAFETY: looks a loaded module up by name.
     let named = unsafe { GetModuleHandleA(c"larp-image-b99f876b74d4a77f.dll".as_ptr().cast()) };
