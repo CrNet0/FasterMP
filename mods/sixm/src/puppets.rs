@@ -2856,10 +2856,20 @@ fn knockdown_repair_due(stuck: Duration, last: Option<Duration>) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FootMove { Lift, HardLift, Snap }
 
+fn foot_move_ready(refused: Option<Instant>, now: Instant) -> bool {
+    refused.is_none_or(|at| now.saturating_duration_since(at) >= REFUSED_MOVE_RETRY)
+}
+
+// Only a completed correction consumes this tick. A waiting or refused
+// copy continues to the normal task safety checks.
+fn corrected_floor(p: &mut Puppet, now: Instant, target: Vector3, collision: impl FnOnce() -> bool, place: impl FnOnce() -> Option<()>) -> bool {
+    foot_move_ready(p.move_refused_at, now) && collision() && try_foot_move(p, FootMove::Lift, now, target, place)
+}
+
 // A refused move has a short, time-only backoff. The longer floor cooldown
 // requiring a changed target only applies after an accepted correction.
 fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, place: impl FnOnce() -> Option<()>) -> bool {
-    if p.move_refused_at.is_some_and(|at| now.saturating_duration_since(at) < REFUSED_MOVE_RETRY) {
+    if !foot_move_ready(p.move_refused_at, now) {
         return false;
     }
     if place().is_none() {
@@ -2928,15 +2938,14 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     // Keep ambient replicas on their normal steering path; only the player
     // floor repair uses a hard move and copies the sender's full position.
     if player_floor_candidate(player_replica, flat_error, sunk, grounded, stable) {
-        let now = Instant::now();
         let since = *p.sunk_since.get_or_insert(now);
         if player_floor_retry_ready(p.player_floor_attempt, now, target)
             && now.saturating_duration_since(since) > Duration::from_millis(350)
-            && larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped) == Some(true)
+            && corrected_floor(p, now, target,
+                || larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped) == Some(true),
+                || world::set_coords(m, ped, target))
         {
-            if try_foot_move(p, FootMove::Lift, now, target, || world::set_coords(m, ped, target)) {
-                p.walk.reset(m, Some(ped));
-            }
+            p.walk.reset(m, Some(ped));
             return;
         }
     } else {
@@ -2976,7 +2985,8 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         p.doing = doing;
         return;
     }
-    if error > snap {
+    // A refused lift or snap must not starve guarded walking and aiming.
+    if error > snap && foot_move_ready(p.move_refused_at, now) {
         let mut kind = FootMove::Snap;
         if player_replica {
             let Some(wait) = player_vertical_snap_delay(flat_error, sunk, grounded, stable) else {
@@ -2986,7 +2996,6 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
                 return;
             };
             if sunk > 0.75 {
-                let now = Instant::now();
                 let since = *p.player_hard_floor_since.get_or_insert(now);
                 if now.saturating_duration_since(since) < wait
                     || !player_floor_retry_ready(p.player_floor_attempt, now, target)
@@ -3003,8 +3012,8 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         if try_foot_move(p, kind, now, target, || world::set_coords(m, ped, target)) {
             world::set_heading(m, ped, s.heading);
             p.walk.reset(m, Some(ped));
+            return;
         }
-        return;
     }
     // A task only when the ped can take one: not just made, not dead,
     // ragdolling, falling or getting up (a refused task faults the title's
@@ -3053,7 +3062,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         world::end_tasks(m, ped);
         p.walk.reset(m, Some(ped));
     }
-    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica);
+    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now));
 }
 
 #[path = "puppet_facing.rs"]
@@ -4153,6 +4162,21 @@ mod tests {
     }
 
     #[test]
+    fn floor_backoff_skips_collision_and_leaves_steering_in_charge() {
+        let now = Instant::now();
+        let mut p = Puppet::new();
+        let target = Vector3::new(10.0, 20.0, 1.0);
+        let mut polls = 0;
+        let mut corrected = |at, accepted| {
+            corrected_floor(&mut p, at, target, || { polls += 1; true }, || accepted)
+        };
+        assert!(!corrected(now, None));
+        assert!(!corrected(now + REFUSED_MOVE_RETRY / 2, Some(())));
+        assert!(corrected(now + REFUSED_MOVE_RETRY, Some(())));
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
     fn refused_move_retries_at_the_same_target_without_claiming_a_snap() {
         let now = Instant::now();
         let target = Vector3::new(10.0, 20.0, 7.0);
@@ -4652,6 +4676,12 @@ fn boat_may_push(copy_heading: f32, owner_heading: f32, owner_velocity: [f32; 3]
     off.abs() < 45.0 && ahead > 0.7 * speed
 }
 
+fn boarding_move_held(m: &Mod, ped: Guid, to: Vector3) -> bool {
+    crate::limp_guard::held(larp_mod_api::natives::SET_ENTITY_COORDS, ped, || {
+        world::set_coords(m, ped, to);
+    })
+}
+
 const PLACE_AFTER: u8 = 2;
 const ABOARD_AFTER: u8 = 4;
 
@@ -4672,27 +4702,27 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32)
         m.log(&format!("seat: fails={fails} try={try_seat} place={place} seat={seat} ped_off={:.1}",
             game::coords(m, veh).zip(game::coords(m, ped)).map_or(-1.0, |(a, b)| a.distance(b))));
     }
-    if try_seat {
-        // No try was made if either native was refused. Keep this step of
-        // the seat plan and withhold catch-up velocity until a real try.
+    let tried = if try_seat {
+        // Keep the plan waiting for a safety hold, not a disabled native.
         p.seat_deferred = true;
         if place {
             m.call(n::CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped));
-            if onto(m).and_then(|at| world::set_coords(m, ped, at)).is_none() { return false; }
+            if onto(m).is_some_and(|at| boarding_move_held(m, ped, at)) { return false; }
         }
-        if !world::put_in(m, ped, veh, seat) { return false; }
+        let Some(tried) = world::try_put_in(m, ped, veh, seat) else { return false; };
         p.seat_deferred = false;
-    }
+        tried
+    } else { false };
     if world::seat_occupant(m, veh, seat) == Some(Some(ped)) {
         if fails >= PLACE_AFTER { crate::stats::event(format!("ev=seat_recovered seat={seat} tries={fails}")); }
         p.seat_fails.1 = 0;
-        return try_seat;
+        return tried;
     }
     p.seat_fails.1 = fails.saturating_add(1);
     if p.seat_fails.1 == ABOARD_AFTER {
         crate::stats::event(format!("ev=seat_fallback seat={seat} boat={}", u8::from(world::model_of(m, veh).is_some_and(|mo| crate::flight::floats(m, mo)))));
     }
-    try_seat
+    tried
 }
 
 /// Every tick while a ped keeps failing its seat on `veh`: kept with the
@@ -4702,9 +4732,10 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32)
 fn keep_aboard(m: &Mod, p: &Puppet, ped: Guid, veh: Guid) {
     if p.seat_deferred || p.seat_fails.0 != Some(veh) || p.seat_fails.1 < ABOARD_AFTER { return; }
     if world::seat_occupant(m, veh, -1) == Some(Some(ped)) || world::vehicle_of(m, ped).is_some() { return; }
+    if !world::can_take_task(m, ped) { return; }
     let (Some(c), Some(at)) = (game::coords(m, veh), game::coords(m, ped)) else { return };
     let to = Vector3::new(c.x, c.y, c.z + 1.0);
-    if at.distance(to) > 1.0 && world::set_coords(m, ped, to).is_none() { return; }
+    if at.distance(to) > 1.0 && boarding_move_held(m, ped, to) { return; }
     if let Some(v) = world::velocity_read(m, veh) {
         world::set_velocity(m, ped, v);
     }

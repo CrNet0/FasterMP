@@ -36,6 +36,31 @@ pub(super) static HELD: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Do { Call, Gently, NotNow }
 
+// The host's false answer alone cannot tell a temporary hold from a
+// disabled native. Observe one synchronous call, not the global log count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch { Idle, Pending(u64, [u64; 2]), Held }
+
+thread_local! {
+    static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch::Idle) };
+}
+
+fn observed(watch: Watch, hash: u64, guid: [u64; 2], what: Do) -> Watch {
+    if watch != Watch::Pending(hash, guid) { return watch; }
+    // Consume the match before a host callback can re-enter.
+    if what == Do::NotNow { Watch::Held } else { Watch::Idle }
+}
+
+pub(super) fn held(hash: u64, ped: Guid, call: impl FnOnce()) -> bool {
+    struct Restore(Watch);
+    impl Drop for Restore {
+        fn drop(&mut self) { WATCH.set(self.0); }
+    }
+    let _restore = Restore(WATCH.replace(Watch::Pending(hash, [ped.low, ped.high])));
+    call();
+    WATCH.get() == Watch::Held
+}
+
 /// The natives found to reach the free by direct calls. `SET_PED_CAN_RAGDOLL`
 /// does too, when it switches the ragdoll off; the mod only switches it on.
 fn ends_ragdoll(hash: u64) -> bool {
@@ -96,6 +121,7 @@ pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> D
         || crate::pool::with_native_lock(|_| state(guid)).flatten(),
         || own_player(guid, player()),
     );
+    WATCH.set(observed(WATCH.get(), hash, guid, what));
     if what != Do::Call { HELD.fetch_add(1, Ordering::Relaxed); }
     what
 }
@@ -127,6 +153,19 @@ mod tests {
         assert_eq!(action([7, 8], player), Do::NotNow);
         assert_eq!(action([6, 9], player), Do::NotNow);
         assert_eq!(action([7, 9], player), Do::Call);
+    }
+
+    #[test]
+    fn only_a_matching_hold_defers_boarding_not_a_disabled_host_native() {
+        let seat = n::SET_PED_INTO_VEHICLE;
+        let ped = [7, 9];
+        let pending = Watch::Pending(seat, ped);
+        assert_eq!(observed(pending, n::SET_ENTITY_COORDS, ped, Do::NotNow), pending);
+        assert_eq!(observed(pending, seat, [7, 8], Do::NotNow), pending);
+        assert_eq!(observed(pending, seat, ped, Do::NotNow), Watch::Held);
+        let sent = observed(pending, seat, ped, Do::Call);
+        assert_eq!(sent, Watch::Idle); // even if the host then returns false
+        assert_eq!(observed(sent, seat, ped, Do::NotNow), Watch::Idle);
     }
 
     #[test]

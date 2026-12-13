@@ -765,13 +765,22 @@ pub fn set_angular_velocity(m: &Mod, entity: Guid, w: Vector3) -> bool {
 /// in the title and took the game down (2026-12-11). Such a ped is put back
 /// on a later try, once it is up. False when it was not tried.
 pub fn put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) -> bool {
+    try_put_in(m, ped, vehicle, seat) == Some(true)
+}
+
+/// Only a guard hold pauses boarding (None). Failed preconditions are
+/// untried; a call sent to a disabled host native is still a try.
+pub(crate) fn try_put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) -> Option<bool> {
     // Gone (or queued for destruction) counts as dead: its guid is stale.
     let dead = |e: Guid| existence(m, e) != Some(true)
         || m.call(n::IS_ENTITY_DEAD, &Args::new().guid(e)).is_none_or(|r| r.bool());
     if !seatable(is_ragdoll(m, ped), dead(ped), dead(vehicle)) {
-        return false;
+        return Some(false);
     }
-    m.call(n::SET_PED_INTO_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(seat)).is_some()
+    let held = crate::limp_guard::held(n::SET_PED_INTO_VEHICLE, ped, || {
+        m.call(n::SET_PED_INTO_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(seat));
+    });
+    (!held).then_some(true)
 }
 
 /// A ped may be put in a seat only while up and alive, into a car that is
