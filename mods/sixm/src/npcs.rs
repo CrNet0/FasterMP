@@ -571,22 +571,23 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
-        match puppets::take_npc(*id) {
+        let (ped, made) = puppets::take_npc(m, *id);
+        match ped {
             Some(guid) if world::exists(m, guid) => {
                 world::block_events(m, guid, false);
                 world::end_tasks(m, guid);
                 match world::vehicle_of(m, guid) {
-                    Some(car) => {
-                        drive_on(m, guid, car);
-                        // The game's own again, as its other traffic, which
-                        // it takes away itself. Kept a script's, they stayed
-                        // for good once nobody was near: 100 such cars, and
-                        // no other player's car could be made here any more.
-                        world::release(m, car);
-                    }
+                    Some(car) => drive_on(m, guid, car),
                     None => {
                         m.call(n::TASK_WANDER_STANDARD, &Args::new().guid(guid).float(10.0).int(10));
                     }
+                }
+                // The game's own again, as its other traffic, which it takes
+                // away itself. Kept a script's, they stayed for good once
+                // nobody was near: 100 such cars, and no other player's car
+                // could be made here any more.
+                if let Some(car) = made {
+                    world::release(m, car);
                 }
                 world::release(m, guid);
                 with(|s| {
@@ -595,7 +596,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
             }
-            _ => client.remove_object(*id),
+            _ => {
+                if let Some(car) = made {
+                    puppets::retire_car(m, car);
+                }
+                client.remove_object(*id);
+            }
         }
     }
     // Ours no more (the server took it away): forget it.

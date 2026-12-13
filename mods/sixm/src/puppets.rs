@@ -1081,12 +1081,20 @@ pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
     }).collect()
 }
 
-pub fn take_npc(id: u32) -> Option<Guid> {
-    let guid = puppets().by_object.remove(&id).and_then(|p| p.ped.guid());
-    if let Some(g) = guid {
+/// Its copy's driver and car, no longer ours to move. The car is the one we
+/// made: asking the game what the driver sits in found none at a hand-over.
+pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
+    let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
+    let (ped, car) = (p.ped.guid(), p.vehicle.guid());
+    if let Some(g) = ped {
         crate::outfit::cancel_ped(g);
     }
-    guid
+    if let Some(g) = car {
+        p.lights.stop_horn_and_reset(m, g);
+        crate::drive::release(m, g, false);
+        crate::vehicle_lights::forget_vehicle(g);
+    }
+    (ped, car)
 }
 
 pub fn set_on(m: &Mod, on: bool) {
