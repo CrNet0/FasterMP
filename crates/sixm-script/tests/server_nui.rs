@@ -164,7 +164,9 @@ fn menu_limits_rows_and_releases_focus_before_settings() {
     let h = menu_harness(true, json!({"settings":true,"controls":false,"other":true}));
     assert_eq!(click(&h, "tools")["ok"], true);
     assert_eq!(h.last()["page"], "Local tools");
-    assert_eq!(h.last()["rows"].as_array().unwrap().len(), 1);
+    // What is not allowed is left out; "Go back" is always there.
+    let ids: Vec<_> = h.last()["rows"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, ["entry-1", "back"]);
     assert_eq!(click(&h, "entry-1")["ok"], true);
     assert_eq!(*h.calls.borrow(), ["peds:open:1", "settings"]);
     assert!(!h.focus.get());
