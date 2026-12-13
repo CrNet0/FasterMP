@@ -337,6 +337,13 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
             let seat = world::seat_of(m, player, v);
             let sampled = PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()).sample(player, v, seat, Instant::now())?;
             let view = enrolling.map(|c| c.view());
+            if let Some(view) = view.as_ref()
+                && let Some(obj) = view.objects.get(&s.seat_parent)
+                && view.id == Some(obj.owner) && !objects::grant_ready(obj, v)
+            {
+                // objects::tick below reconciles a retained pre-grant body.
+                return None;
+            }
             let (effective_seat, effective_parent, remote_protected) =
                 crate::ride::protect_local_seat(m, view.as_ref(), player, v, s.vehicle, at, sampled, s.seat_parent);
             s.seat = effective_seat;
@@ -385,6 +392,9 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
             let climbing = world::is_climbing(m, player);
             let vaulting = world::is_vaulting(m, player);
             let in_air = world::is_in_air(m, player) || world::is_falling(m, player);
+            if enrolling.is_some() && !dead && !in_air && !jumping && !climbing && !vaulting {
+                crate::tp::note_ground(m, player, at);
+            }
             if jumping {
                 s.flags |= flags::JUMPING;
             }

@@ -147,6 +147,36 @@ impl StreetBook {
     }
 }
 
+/// A missing exact binding need not mean a private car. Multiple bindings,
+/// a handle under verification, and unacknowledged tickets all have to wait.
+/// No enrollment capability or a denied request leaves a private car private.
+pub(crate) fn private_car(view: &View, car: Guid) -> bool {
+    if objects().by_id.values().any(|l| matches!(l.slot,
+        Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == car))
+        || crate::parked::pending_car(car) { return false; }
+    !street_book().pending(view, car)
+}
+
+impl StreetBook {
+    fn pending(&self, view: &View, car: Guid) -> bool {
+        self.active.is_some_and(|(ticket, g, _)|
+            g == car && self.session.is_some() && self.session == view.street_session && view.street_denied != Some(ticket))
+    }
+}
+
+#[test]
+fn legacy_and_denied_street_cars_are_not_pending_grants() {
+    let mut book = StreetBook::default();
+    let mut view = View::default();
+    let car = Guid { low: 31, high: 1 };
+    let (ticket, _) = book.request(12, car, 40).unwrap();
+    assert!(!book.pending(&view, car));
+    view.street_session = Some(12);
+    assert!(book.pending(&view, car));
+    view.street_denied = Some(ticket);
+    assert!(!book.pending(&view, car));
+}
+
 pub fn left_street_driver(){street_book().active=None;}
 pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState)->bool {
     let Some(session)=c.enrollment_session() else {return false};
@@ -299,6 +329,45 @@ fn parked_state(s: PlayerState, seq: u32, time: u32) -> PlayerState {
         vehicle: s.vehicle, doors: s.doors, lights: s.lights, aim: s.aim,
         flags: s.flags & larp_net::flags::ENGINE, ..Default::default()
     }
+}
+
+/// A retained replica cannot speak for the new owner until the grant's
+/// pose has been applied. This guards both ordinary and teleport publication.
+pub(crate) fn grant_ready(n: &larp_net::NetObject, car: Guid) -> bool {
+    same_grant(n.id, n.owner, n.owner_epoch, car)
+}
+
+pub(crate) fn same_grant(id: u32, owner: u32, epoch: u32, car: Guid) -> bool {
+    objects().by_id.get(&id).is_some_and(|l|
+        l.slot.guid() == Some(car) && (l.owner, l.owner_epoch) == (owner, epoch)
+        && l.granted_at.is_none())
+}
+
+fn grant_matches(pos: Option<Vector3>, yaw: Option<f32>, at: Vector3, heading: f32) -> bool {
+    pos.is_some_and(|p| p.distance(at) <= 0.75)
+        && yaw.is_some_and(|y| ((y - heading + 180.).rem_euclid(360.) - 180.).abs() <= 2.)
+}
+
+fn reconcile(m: &Mod, car: Guid, model: u64, at: Vector3, heading: f32) -> bool {
+    if !heading.is_finite() || ![at.x, at.y, at.z].iter().all(|v| v.is_finite() && v.abs() < 100_000.)
+        || world::model_of(m, car) != Some(model) { return false; }
+    let pos = game::coords(m, car);
+    if grant_matches(pos, world::heading(m, car), at, heading) { return true; }
+    // Never carry a local occupant across the map to fix a stale replica.
+    if !puppets::car_is_clear(m, car) && pos.is_none_or(|p| p.distance(at) > 15.) { return false; }
+    world::set_velocity(m, car, Vector3::default());
+    world::set_coords_heading_no_offset(m, car, at, heading).is_some()
+        && grant_matches(game::coords(m, car), world::heading(m, car), at, heading)
+}
+
+#[test]
+fn a_grant_needs_both_pose_readbacks_before_a_retained_copy_can_publish() {
+    let at = Vector3::new(4000., 0., 50.);
+    assert!(!grant_matches(Some(Vector3::default()), Some(0.), at, 0.));
+    assert!(!grant_matches(None, Some(0.), at, 0.));
+    assert!(!grant_matches(Some(at), None, at, 0.));
+    assert!(!grant_matches(Some(at), Some(90.), at, 0.));
+    assert!(grant_matches(Some(at), Some(359.), at, 0.));
 }
 
 fn use_motion(ours: bool, granted_at: Option<Instant>, received: Instant) -> bool {
@@ -489,6 +558,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if (l.owner, l.owner_epoch) != (net.owner, net.owner_epoch) {
             l.owner_epoch = net.owner_epoch;
             l.granted_at = Some(Instant::now());
+            l.last_sent = None;
             l.steered = None;
             m.log(&format!("objects: {id} now #{}'s{}", net.owner, if net.owner == me { " (ours)" } else { "" }));
             if let Some(g) = l.slot.guid() {
@@ -602,6 +672,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.bound = true;
         }
         if net.owner == me {
+            let first = l.granted_at.is_some();
+            if first && !reconcile(m, veh, net.model, at, heading) {
+                l.doing = "waiting for grant pose";
+                objects().by_id.insert(*id, l);
+                continue;
+            }
             crate::drive::release(m, veh, false);
             l.copied.stop_horn_and_reset_lights(m, veh);
             l.doing = "ours";
@@ -686,6 +762,16 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 if driving_here {
                     s.aim[1] = crate::drive::read(m);
                     s.driver_inputs = crate::drive::read_inputs(m, veh, net.model);
+                }
+                if first {
+                    // Even a moving copy must not replace the first verified
+                    // pose with its old motion during the sampling calls.
+                    s.pos = pos;
+                    s.heading = heading;
+                    s.speed = 0.;
+                    s.velocity = [0.; 3];
+                    s.driver_inputs = None;
+                    l.granted_at = None;
                 }
                 let mut o = objects();
                 o.seq = o.seq.wrapping_add(1);

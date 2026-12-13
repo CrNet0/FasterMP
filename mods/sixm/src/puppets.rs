@@ -1057,6 +1057,19 @@ pub(crate) fn player_cars() -> Vec<Guid> {
     puppets().by_player.values().filter_map(|p| p.vehicle.guid()).collect()
 }
 
+/// A pending spawn or an unverified handle is not proof that a driver
+/// has a private car. Proximity can veto a trip, never authorize one.
+pub(crate) fn possible_copy(g: Guid, model: u64, pos: Vector3) -> bool {
+    if is_puppet(g) { return true; }
+    {
+        let p = puppets();
+        if p.by_player.values().chain(p.by_object.values()).any(|p|
+            matches!(p.vehicle, Slot::VerifyVehicle { guid, .. } if guid == g)) { return true; }
+    }
+    awaited().iter().any(|w| w.model == model && w.at.distance(pos) <= MADE_WITHIN
+        && w.before.as_ref().is_none_or(|known| !known.contains(&(g.low, g.high))))
+}
+
 pub fn is_puppet(g: Guid) -> bool {
     if retired(g) {
         return true;
