@@ -41,6 +41,13 @@ struct Seat {
 
 impl Seat {
     fn read(m: &Mod, view: &View, me: Guid) -> Option<Self> {
+        let (seat, fresh) = Self::evidence(m, view, me)?;
+        fresh.then_some(seat)
+    }
+
+    // Only the passive rider watch may retain a previously verified origin
+    // through a stale (not missing or contradictory) driver report.
+    fn evidence(m: &Mod, view: &View, me: Guid) -> Option<(Self, bool)> {
         let car = world::vehicle_of(m, me)?;
         let id = objects::object_id_for_vehicle(car)?;
         let o = view.objects.get(&id)?;
@@ -48,13 +55,15 @@ impl Seat {
         if o.kind != larp_net::ObjectKind::Vehicle || world::model_of(m, car) != Some(o.model)
             || !alive(m, car) || !authority(view.id, o.owner, seat) { return None; }
         if seat == -1 && !objects::grant_ready(o, car) { return None; }
+        let mut fresh = true;
         if seat >= 0 {
             let (d, at) = view.states.get(&o.owner)?;
-            if !view.players.contains_key(&o.owner) || at.elapsed() >= Duration::from_secs(2)
+            fresh = at.elapsed() < Duration::from_secs(2);
+            if !view.players.contains_key(&o.owner)
                 || d.seat_parent != id || d.vehicle != o.model || d.seat != -1
                 || d.flags & (flags::DRIVER | flags::DEAD) != flags::DRIVER { return None; }
         }
-        Some(Self { car, id, owner: o.owner, epoch: o.owner_epoch, model: o.model, seat })
+        Some((Self { car, id, owner: o.owner, epoch: o.owner_epoch, model: o.model, seat }, fresh))
     }
 }
 
@@ -388,22 +397,22 @@ pub(crate) fn public_state(m: &Mod, time: u32, client: Option<&Client>) -> Optio
 pub fn watch(m: &Mod, view: &View) {
     let current = (|| {
         let me = game::player_ped(m)?;
-        let seat = Seat::read(m, view, me).filter(|s| s.seat >= 0)?;
+        let (seat, fresh) = Seat::evidence(m, view, me).filter(|(s, _)| s.seat >= 0)?;
         let (s, at) = view.object_states.get(&seat.id)?;
         if s.vehicle != seat.model || crate::damage::wrecked(s)
             || !objects::current_motion(seat.id, seat.owner, seat.epoch, *at) { return None; }
-        Some((me, seat, follow::Seen::new(s)?, *at))
+        Some((me, seat, follow::Seen::new(s)?, *at, fresh))
     })();
     use follow::Step;
     let mut last = RIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
     let help = || crate::ui::notify(m, "Car out of sync? Check the driver ID, then /tp #ID to leave and rejoin nearby.", 6000);
-    let Some((me, seat, seen, at)) = current else {
+    let Some((me, seat, seen, at, fresh)) = current else {
         let lost = last.take().is_some_and(|w| w.waiting());
         drop(last);
         if lost { help(); }
         return;
     };
-    let step = follow::observe(&mut last, (me, seat), seen, at, Instant::now());
+    let step = follow::sample(&mut last, (me, seat), seen, at, Instant::now(), fresh);
     drop(last);
     match step {
         Step::Idle => return,
