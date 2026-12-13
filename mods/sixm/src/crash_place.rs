@@ -137,7 +137,9 @@ fn told() -> Option<String> {
 /// again too, as the game may have set a filter of its own since, and more
 /// modules are there by now.
 pub fn joined() -> Option<String> {
-    look();
+    // The game is there by now, so the answer kept for everyone is right. On a
+    // runner with a name of its own, looking anew walks all of its memory.
+    look(crate::pool::title());
     watch();
     told()
 }
@@ -175,7 +177,7 @@ fn size_of_image(base: usize) -> usize {
 }
 
 /// And whether Windows gave its list.
-fn modules() -> (Vec<Module>, bool) {
+fn modules(title: Option<usize>) -> (Vec<Module>, bool) {
     let mut listed = false;
     let mut out: Vec<Module> = Vec::new();
     let mut add = |name, base: usize, size: Option<usize>| {
@@ -185,9 +187,7 @@ fn modules() -> (Vec<Module>, bool) {
     };
     // By its code: each runner loads it under a name of its own, or maps it
     // without one, and its crashes came as `other` (2026-12-13).
-    // Looked for anew: this runs when the mod loads, maybe before the game
-    // is there, and `pool::title` keeps its first answer for everyone.
-    add("title", crate::pool::find_title().unwrap_or(0), None);
+    add("title", title.unwrap_or(0), None);
     // SAFETY: looks modules up; no references taken.
     unsafe {
         let mut own = std::ptr::null_mut();
@@ -214,8 +214,8 @@ fn modules() -> (Vec<Module>, bool) {
     (out, listed)
 }
 
-fn look() {
-    let (found, listed) = modules();
+fn look(title: Option<usize>) {
+    let (found, listed) = modules(title);
     // A look that failed takes no names away.
     if !listed && !known_modules().is_empty() { return; }
     MODULES.store(Box::into_raw(Box::new(found)), Ordering::Release);
@@ -223,7 +223,9 @@ fn look() {
 
 fn watch() {
     if MODULES.load(Ordering::Acquire).is_null() {
-        look();
+        // The mod loads, maybe before the game is there, and `pool::title`
+        // keeps its first answer for everyone: looked for without keeping it.
+        look(crate::pool::find_title());
     }
     // SAFETY: a filter of the right type; the one it replaces is called by it.
     let before = unsafe { SetUnhandledExceptionFilter(Some(filter)) }.map_or(0, |f| f as *const () as usize);
@@ -440,7 +442,7 @@ mod tests {
 
     #[test]
     fn every_place_in_this_process_has_a_word() {
-        look();
+        look(None);
         let here = place(every_place_in_this_process_has_a_word as *const () as u64);
         assert_eq!(here.0, "sixm");
         assert!(here.1 > 0);
