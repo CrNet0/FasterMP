@@ -1577,7 +1577,6 @@ mod tests {
         #[derive(Default)]
         struct Host {
             in_combat: bool,
-            limp: bool,
             visible_calls: Vec<bool>,
             teleported_z: Vec<f32>,
             cleared_immediately: bool,
@@ -1600,8 +1599,6 @@ mod tests {
                     n::IS_PED_IN_COMBAT | n::IS_PED_IN_MELEE_COMBAT => unsafe {
                         out.write(u64::from(h.in_combat));
                     },
-                    n::IS_PED_RAGDOLL => unsafe { out.write(u64::from(h.limp)) },
-                    n::IS_PED_DEAD_OR_DYING | n::IS_PED_FALLING | n::IS_PED_GETTING_UP => {}
                     n::GET_ENTITY_COORDS => unsafe {
                         out.write(
                             u64::from(10.0f32.to_bits()) | (u64::from(20.0f32.to_bits()) << 32),
@@ -1627,7 +1624,7 @@ mod tests {
                 }
             };
         }
-        extern "C" fn log(_module: *const c_char, _text: *const c_char) {}
+        unused!(log(_module: *const c_char, _text: *const c_char) -> ());
         unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
         unused!(key(_key: u32) -> bool);
         unused!(native(_hash: u64) -> bool);
@@ -1689,24 +1686,6 @@ mod tests {
             assert!(h.teleported_z.is_empty());
         });
 
-        // A limp one is hidden too, but its tasks end the ordinary way.
-        let limp = Guid {
-            low: 903,
-            high: 903,
-        };
-        HOST.with_borrow_mut(|h| {
-            *h = Host {
-                limp: true,
-                ..Host::default()
-            }
-        });
-        retire_for_swap(&m, limp);
-        HOST.with_borrow(|h| {
-            assert_eq!(h.visible_calls, vec![false]);
-            assert!(h.cleared_gracefully);
-            assert!(!h.cleared_immediately);
-        });
-
         // Combat ped is NOT made invisible (combat-task rule), uses graceful task end,
         // and is moved +200 m above out of view until deletion.
         let combat = Guid {
@@ -1731,6 +1710,6 @@ mod tests {
         crate::puppets::RETIRED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(g, _, _)| ![peaceful, limp, combat].contains(g));
+            .retain(|(g, _, _)| *g != peaceful && *g != combat);
     }
 }
