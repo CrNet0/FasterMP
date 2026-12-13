@@ -80,6 +80,12 @@ fn state(guid: [u64; 2]) -> Option<(u32, bool)> {
     }
 }
 
+// At startup there may not be a player yet. Only a positive match
+// exempts a known limp ped; the next call asks again.
+fn own_player(guid: [u64; 2], player: Guid) -> bool {
+    player.is_some() && [player.low, player.high] == guid
+}
+
 /// What to do with a native call on the entity in its first two slots.
 /// `player` asks the game who our own person is.
 pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> Do {
@@ -88,7 +94,7 @@ pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> D
     let what = decide(
         hash,
         || crate::pool::with_native_lock(|_| state(guid)).flatten(),
-        || { let p = player(); p == Guid::NONE || (p.low == guid[0] && p.high == guid[1]) },
+        || own_player(guid, player()),
     );
     if what != Do::Call { HELD.fetch_add(1, Ordering::Relaxed); }
     what
@@ -110,6 +116,17 @@ mod tests {
             assert_eq!(decide(n::CLEAR_PED_TASKS_IMMEDIATELY, || Some(s), || false), Do::Call);
         }
         assert_eq!(decide(n::SET_ENTITY_COORDS, || None, || false), Do::Call, "a car, or another build");
+    }
+
+    #[test]
+    fn only_a_known_matching_player_can_move_while_limp() {
+        let player = Guid { low: 7, high: 9 };
+        let action = |ped, me| decide(n::SET_ENTITY_COORDS, || Some((2, true)), || own_player(ped, me));
+        assert_eq!(action([7, 9], Guid::NONE), Do::NotNow);
+        assert_eq!(action([0, 0], Guid::NONE), Do::NotNow);
+        assert_eq!(action([7, 8], player), Do::NotNow);
+        assert_eq!(action([6, 9], player), Do::NotNow);
+        assert_eq!(action([7, 9], player), Do::Call);
     }
 
     #[test]

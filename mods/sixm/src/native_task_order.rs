@@ -70,7 +70,7 @@ fn ordered<N, R, T>(native: impl FnOnce() -> N, registry: impl FnOnce() -> R, ca
 
 fn player(original: Invoke) -> larp_mod_api::Guid {
     let mut out = [0u64; 4];
-    original(natives::PLAYER_PED_ID, [].as_ptr(), 0, out.as_mut_ptr());
+    if !original(natives::PLAYER_PED_ID, [].as_ptr(), 0, out.as_mut_ptr()) { return larp_mod_api::Guid::NONE; }
     larp_mod_api::Guid { low: out[0], high: out[1] }
 }
 

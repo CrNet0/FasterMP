@@ -497,11 +497,16 @@ pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Opt
 /// while DOES_ENTITY_EXIST still sees the entity in the engine's destroy queue.
 /// Newly attached occupants restart the grace in the collector.
 pub fn delete(m: &Mod, entity: Guid, vehicle: bool) -> bool {
-    if detach_for_retirement(m, entity, vehicle) != Some(false) { return false; }
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return false; }
+    try_delete(m, entity, vehicle) == Some(true)
+}
+
+/// None when no delete was attempted: leave the collector's budget for others.
+pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
+    if detach_for_retirement(m, entity, vehicle) != Some(false) { return None; }
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return None; }
     let mut var = entity;
     let native = if vehicle { n::DELETE_VEHICLE } else { n::DELETE_PED };
-    m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE
+    Some(m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE)
 }
 
 /// Every delete sixm asks the game for, lately. The game removes an entity
@@ -766,8 +771,7 @@ pub fn put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) -> bool {
     if !seatable(is_ragdoll(m, ped), dead(ped), dead(vehicle)) {
         return false;
     }
-    m.call(n::SET_PED_INTO_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(seat));
-    true
+    m.call(n::SET_PED_INTO_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(seat)).is_some()
 }
 
 /// A ped may be put in a seat only while up and alive, into a car that is
@@ -936,10 +940,13 @@ pub fn empty_vehicle(m: &Mod, vehicle: Guid) -> Option<bool> {
     let heading = heading(m, vehicle).unwrap_or(0.0).to_radians();
     // Two and a half metres to the vehicle's left.
     let beside = Vector3::new(at.x - heading.cos() * 2.5, at.y - heading.sin() * 2.5, at.z + 0.5);
+    // A held driver must not strand passengers. Never infer an empty car
+    // from this pass, even when all the moves were accepted.
+    let mut detached = Some(true);
     for ped in occupants {
-        game::teleport(m, ped, beside)?;
+        if game::teleport(m, ped, beside).is_none() { detached = None; }
     }
-    Some(true)
+    detached
 }
 
 // ---- the rest of phase 2's state: rotation, seats, jumps

@@ -111,6 +111,7 @@ const SNAP_ON_FOOT: f32 = 6.0;
 const PLAYER_FLOOR_MAX_XY: f32 = 1.0;
 const PLAYER_FLOOR_MAX_Z: f32 = 2.5;
 const PLAYER_FLOOR_RETRY: Duration = Duration::from_secs(2);
+const REFUSED_MOVE_RETRY: Duration = Duration::from_millis(250);
 
 fn player_airborne(flags: u16, vertical_speed: f32) -> bool {
     !vertical_speed.is_finite() || vertical_speed.abs() > 0.8
@@ -739,6 +740,7 @@ struct Puppet {
     /// Seat tries in a row that left the ped out of its seat, and on which
     /// car (see [`seat_or_keep_aboard`]).
     seat_fails: (Option<Guid>, u8),
+    seat_deferred: bool,
     /// The boat copy and when it was first steered.
     boat_born: Option<(Guid, Instant)>,
     /// The road copy and when it was first steered; when it was last woken.
@@ -778,6 +780,7 @@ struct Puppet {
     prev_target_z: Option<f32>,
     sunk_since: Option<Instant>,
     player_floor_attempt: Option<(Instant, Vector3)>,
+    move_refused_at: Option<Instant>,
     player_hard_floor_since: Option<Instant>,
     /// The last round trip to this player, for what is reported.
     last_rtt_ms: f32,
@@ -862,7 +865,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
@@ -1291,17 +1294,31 @@ fn bury(m: &Mod, unloading: bool) {
     if old.is_empty() { return; }
     let occupied = occupied_by_us(m);
     let mut wait = Vec::new();
+    let mut retry = Vec::new();
     let mut deleted = 0;
+    let mut inspected = 0;
     for (g, mut hidden, car) in old {
         let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
         let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
+        // Bound seat scans too. Retried entries go to the back, behind any
+        // that didn't get a turn. Only actual delete calls cost a delete slot.
+        if action == Disposal::Delete {
+            if inspected >= 2 * BURY_MOST {
+                wait.push((g, hidden, car));
+                continue;
+            }
+            inspected += 1;
+        }
         // Most entries are just waiting for their grace. Do not poll every handle each frame.
         if action != Disposal::Wait && !world::exists(m, g) { continue; }
         match action {
             Disposal::Delete => {
-                deleted += 1;
-                if world::delete(m, g, car) { continue; }
-                hidden = Some(Instant::now()); // includes any newly detached occupant
+                if let Some(gone) = world::try_delete(m, g, car) {
+                    deleted += 1;
+                    if gone { continue; }
+                }
+                retry.push((g, Some(Instant::now()), car)); // includes any newly detached occupant
+                continue;
             }
             Disposal::Restore => {
                 retired_hidden(m, g, false);
@@ -1317,6 +1334,7 @@ fn bury(m: &Mod, unloading: bool) {
         }
         if !unloading { wait.push((g, hidden, car)); }
     }
+    wait.extend(retry);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(wait);
 }
 
@@ -2469,6 +2487,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.base = None;
         p.stale_knockdown = None;
         p.player_floor_attempt = None;
+        p.move_refused_at = None;
+        p.seat_deferred = false;
         p.player_hard_floor_since = None;
         p.air.reset_active(s.time);
     }
@@ -2833,6 +2853,34 @@ fn knockdown_repair_due(stuck: Duration, last: Option<Duration>) -> bool {
     stuck >= Duration::from_secs(2) && last.is_none_or(|d| d >= Duration::from_secs(15))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FootMove { Lift, HardLift, Snap }
+
+// A refused move has a short, time-only backoff. The longer floor cooldown
+// requiring a changed target only applies after an accepted correction.
+fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, place: impl FnOnce() -> Option<()>) -> bool {
+    if p.move_refused_at.is_some_and(|at| now.saturating_duration_since(at) < REFUSED_MOVE_RETRY) {
+        return false;
+    }
+    if place().is_none() {
+        p.move_refused_at = Some(now);
+        return false;
+    }
+    p.move_refused_at = None;
+    if kind != FootMove::Snap {
+        p.player_floor_attempt = Some((now, target));
+    }
+    if kind == FootMove::Lift {
+        p.sunk_since = None;
+        p.doing = "corrected player floor";
+    } else {
+        if kind == FootMove::HardLift { p.player_hard_floor_since = None; }
+        p.snaps += 1;
+        p.doing = "put in place";
+    }
+    true
+}
+
 fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool) {
     let Some(at) = game::coords(m, ped) else { return };
     let target = v3(s.pos);
@@ -2886,12 +2934,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
             && now.saturating_duration_since(since) > Duration::from_millis(350)
             && larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped) == Some(true)
         {
-            p.player_floor_attempt = Some((now, target));
-            if world::set_coords(m, ped, target).is_some() {
-                p.doing = "corrected player floor";
+            if try_foot_move(p, FootMove::Lift, now, target, || world::set_coords(m, ped, target)) {
+                p.walk.reset(m, Some(ped));
             }
-            p.sunk_since = None;
-            p.walk.reset(m, Some(ped));
             return;
         }
     } else {
@@ -2932,6 +2977,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         return;
     }
     if error > snap {
+        let mut kind = FootMove::Snap;
         if player_replica {
             let Some(wait) = player_vertical_snap_delay(flat_error, sunk, grounded, stable) else {
                 p.doing = "waiting for player floor";
@@ -2951,15 +2997,13 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
                     p.walk.forget();
                     return;
                 }
-                p.player_hard_floor_since = None;
-                p.player_floor_attempt = Some((now, target));
+                kind = FootMove::HardLift;
             }
         }
-        p.snaps += 1;
-        world::set_coords(m, ped, target);
-        world::set_heading(m, ped, s.heading);
-        p.walk.reset(m, Some(ped));
-        p.doing = "put in place";
+        if try_foot_move(p, kind, now, target, || world::set_coords(m, ped, target)) {
+            world::set_heading(m, ped, s.heading);
+            p.walk.reset(m, Some(ped));
+        }
         return;
     }
     // A task only when the ped can take one: not just made, not dead,
@@ -4109,6 +4153,30 @@ mod tests {
     }
 
     #[test]
+    fn refused_move_retries_at_the_same_target_without_claiming_a_snap() {
+        let now = Instant::now();
+        let target = Vector3::new(10.0, 20.0, 7.0);
+        for kind in [FootMove::Lift, FootMove::HardLift, FootMove::Snap] {
+            let mut p = Puppet::new();
+            p.sunk_since = Some(now);
+            p.player_hard_floor_since = Some(now);
+            let before = p.doing;
+            assert!(!try_foot_move(&mut p, kind, now, target, || None));
+            assert!(!try_foot_move(&mut p, kind, now + REFUSED_MOVE_RETRY / 2, target, || unreachable!()));
+            assert!(p.player_floor_attempt.is_none());
+            assert_eq!((p.snaps, p.doing), (0, before));
+            assert_eq!((p.sunk_since, p.player_hard_floor_since), (Some(now), Some(now)));
+            let retry = now + REFUSED_MOVE_RETRY;
+            assert!(player_floor_retry_ready(p.player_floor_attempt, retry, target));
+            assert!(try_foot_move(&mut p, kind, retry, target, || Some(())));
+            assert_eq!(p.snaps, if kind == FootMove::Lift { 0 } else { 1 });
+            assert_eq!(p.sunk_since.is_none(), kind == FootMove::Lift);
+            assert_eq!(p.player_hard_floor_since.is_none(), kind == FootMove::HardLift);
+            assert_eq!(player_floor_retry_ready(p.player_floor_attempt, retry + PLAYER_FLOOR_RETRY, target), kind == FootMove::Snap);
+        }
+    }
+
+    #[test]
     fn player_ped_absence_needs_sustained_confirmations() {
         let now = Instant::now();
         let mut missing = None;
@@ -4604,23 +4672,27 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32)
         m.log(&format!("seat: fails={fails} try={try_seat} place={place} seat={seat} ped_off={:.1}",
             game::coords(m, veh).zip(game::coords(m, ped)).map_or(-1.0, |(a, b)| a.distance(b))));
     }
-    let tried = if try_seat {
+    if try_seat {
+        // No try was made if either native was refused. Keep this step of
+        // the seat plan and withhold catch-up velocity until a real try.
+        p.seat_deferred = true;
         if place {
             m.call(n::CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped));
-            if let Some(at) = onto(m) { world::set_coords(m, ped, at); }
+            if onto(m).and_then(|at| world::set_coords(m, ped, at)).is_none() { return false; }
         }
-        world::put_in(m, ped, veh, seat)
-    } else { false };
+        if !world::put_in(m, ped, veh, seat) { return false; }
+        p.seat_deferred = false;
+    }
     if world::seat_occupant(m, veh, seat) == Some(Some(ped)) {
         if fails >= PLACE_AFTER { crate::stats::event(format!("ev=seat_recovered seat={seat} tries={fails}")); }
         p.seat_fails.1 = 0;
-        return tried;
+        return try_seat;
     }
     p.seat_fails.1 = fails.saturating_add(1);
     if p.seat_fails.1 == ABOARD_AFTER {
         crate::stats::event(format!("ev=seat_fallback seat={seat} boat={}", u8::from(world::model_of(m, veh).is_some_and(|mo| crate::flight::floats(m, mo)))));
     }
-    tried
+    try_seat
 }
 
 /// Every tick while a ped keeps failing its seat on `veh`: kept with the
@@ -4628,13 +4700,11 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32)
 /// it when more than a metre off. Placed once a second, a ped fell off a
 /// jetski at 7 m/s and was 7 m behind each time (2026-12-12).
 fn keep_aboard(m: &Mod, p: &Puppet, ped: Guid, veh: Guid) {
-    if p.seat_fails != (Some(veh), p.seat_fails.1) || p.seat_fails.1 < ABOARD_AFTER { return; }
+    if p.seat_deferred || p.seat_fails.0 != Some(veh) || p.seat_fails.1 < ABOARD_AFTER { return; }
     if world::seat_occupant(m, veh, -1) == Some(Some(ped)) || world::vehicle_of(m, ped).is_some() { return; }
     let (Some(c), Some(at)) = (game::coords(m, veh), game::coords(m, ped)) else { return };
     let to = Vector3::new(c.x, c.y, c.z + 1.0);
-    if at.distance(to) > 1.0 {
-        world::set_coords(m, ped, to);
-    }
+    if at.distance(to) > 1.0 && world::set_coords(m, ped, to).is_none() { return; }
     if let Some(v) = world::velocity_read(m, veh) {
         world::set_velocity(m, ped, v);
     }
