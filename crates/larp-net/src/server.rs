@@ -34,11 +34,41 @@ use crate::{Error, tls};
 mod character_names;
 use character_names::Claims;
 
+/// A compatibility hint, never proof of a client's version or identity.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildPolicy {
+    pub min_build: u32,
+    pub refuse: bool,
+}
+
+impl Default for BuildPolicy {
+    fn default() -> Self {
+        Self { min_build: crate::BUILD, refuse: false }
+    }
+}
+
+impl BuildPolicy {
+    /// Don't ask for a build newer than the one this server shipped with.
+    pub fn minimum(self) -> u32 {
+        self.min_build.min(crate::BUILD)
+    }
+
+    fn notice(self, build: Option<u32>) -> Option<String> {
+        let min = self.minimum();
+        if min == 0 || build.is_some_and(|n| n >= min) {
+            return None;
+        }
+        let which = build.map_or_else(String::new, |n| format!(" (build {n})"));
+        Some(format!("Your SixM{which} is older than build {min}. Leave the server to let it update, or type `update now` in F9, then restart the game."))
+    }
+}
+
 /// How a server runs.
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub bind: SocketAddr,
     pub max_players: usize,
+    pub builds: BuildPolicy,
     /// The world at the start; its clock runs from there.
     pub world: World,
     /// Where the certificate is kept (its fingerprint then stays the same
@@ -113,7 +143,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false }
     }
 }
 
@@ -892,10 +922,7 @@ impl Handle {
         (self.log)(said);
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
-        let id = object.id;
-        let h = hub(&self.hub);
-        h.tell_zone(h.zone_of(owner), 0, &msg);
-        Some(id)
+        Some(object.id)
     }
 
     /// Removes a shared object, whoever's it is.
@@ -974,7 +1001,7 @@ pub async fn start(options: ServerOptions, log: impl Fn(String) + Send + Sync + 
     let task = tokio::spawn(async move {
         let keeper = tokio::spawn(keep(hub2.clone(), log2.clone()));
         while let Some(incoming) = endpoint.accept().await {
-            let (shared, log, max) = (hub2.clone(), log2.clone(), options.max_players);
+            let (shared, log, max, builds) = (hub2.clone(), log2.clone(), options.max_players, options.builds);
             let introduce = options.introduce.clone();
             tokio::spawn(async move {
                 let from = incoming.remote_address();
@@ -989,7 +1016,7 @@ pub async fn start(options: ServerOptions, log: impl Fn(String) + Send + Sync + 
                             let _ = i.serve(conn).await;
                             return;
                         }
-                        if let Err(e) = serve(conn, shared, log.clone(), max).await {
+                        if let Err(e) = serve(conn, shared, log.clone(), max, builds).await {
                             log(format!("{from}: {e}"));
                         }
                     }
@@ -1055,7 +1082,8 @@ async fn keep(shared: Shared, log: Log) {
         let mut registry = [0usize; 3]; // peds, parked vehicles, other vehicles
         let mut report = None;
         let mut gone_peds = Vec::new();
-        let moved: Vec<NetObject> = {
+        let mut moved_cars = Vec::new();
+        {
             let mut h = hub(&shared);
             let mut moved = Vec::new();
             let ids: Vec<u32> = h.objects.keys().copied().collect();
@@ -1101,29 +1129,27 @@ async fn keep(shared: Shared, log: Log) {
                     moved.push(o.clone());
                 }
             }
-            for o in &moved { bump(&mut h.object_window.transferred, o.kind); }
+            // Publish handoffs and removals before a join can snapshot the new state.
+            for o in moved {
+                bump(&mut h.object_window.transferred, o.kind);
+                if o.kind != ObjectKind::Ped { moved_cars.push((o.id, o.owner)); }
+                h.tell_zone(h.zone_of(o.owner), 0, &ServerMsg::Object { object: o });
+            }
+            for (owner, object) in gone_peds {
+                h.tell_zone(h.zone_of(owner), 0, &ServerMsg::Removed { object });
+            }
             if due {
                 let events = std::mem::take(&mut h.object_window);
                 let elapsed = object_since.elapsed().as_secs();
                 object_since = Instant::now();
                 if events != ObjectWindow::default() { report = Some((elapsed, events)); }
             }
-            moved
-        };
+        }
         if let Some((seconds, events)) = report {
             log(format!("object registry: seconds={seconds} peds={} parked_vehicles={} other_vehicles={} event_pairs=[ped,vehicle] {events:?}", registry[0], registry[1], registry[2]));
         }
-        for o in moved {
-            // People change hands by the dozen: not logged.
-            if o.kind != ObjectKind::Ped {
-                log(format!("object {} handed to #{} (its owner went far)", o.id, o.owner));
-            }
-            let h = hub(&shared);
-            h.tell_zone(h.zone_of(o.owner), 0, &ServerMsg::Object { object: o });
-        }
-        for (owner, object) in gone_peds {
-            let h = hub(&shared);
-            h.tell_zone(h.zone_of(owner), 0, &ServerMsg::Removed { object });
+        for (id, owner) in moved_cars {
+            log(format!("object {id} handed to #{owner} (its owner went far)"));
         }
         if world_sent.elapsed() >= WORLD_EVERY {
             let lines: Vec<String> = hub(&shared).peers.iter().map(|(id, p)| {
@@ -1294,7 +1320,7 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
     let mut h = hub(shared);
-    match msg {
+    let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading } => {
             if h.objects.values().filter(|o| o.owner == id && !ambient(o)).count() >= MAX_OBJECTS_EACH {
                 bump(&mut h.object_window.spawn_cap, kind);
@@ -1382,7 +1408,12 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
         }
         _ => (String::new(), None),
+    };
+    // Join sees this change in the snapshot or in its FIFO, never both.
+    if let Some(tell) = &result.1 {
+        h.tell_zone(h.zone_of(id), 0, tell);
     }
+    result
 }
 
 /// Whose `impact` from player `from` is, or why it goes no further (an
@@ -1410,18 +1441,56 @@ fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
     (owner, None)
 }
 
-async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: usize) -> Result<(), Error> {
+// The empty envelope includes both brackets. Measure each visible object
+// once, reusing scratch space. Only reorder a snapshot that needs to spill.
+fn fill_welcome<'a>(welcome: &mut ServerMsg, mut used: usize, visible: impl Iterator<Item = &'a NetObject>,
+                    at: Option<[f32; 3]>, tx: &mpsc::UnboundedSender<ServerMsg>) {
+    let ServerMsg::Welcome { objects, .. } = welcome else { unreachable!() };
+    let mut scratch = Vec::new();
+    let mut total = used;
+    let mut measured = Vec::new();
+    for o in visible {
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, o).expect("NetObject has only JSON fields and writes to memory");
+        total += scratch.len() + (!measured.is_empty()) as usize;
+        measured.push((o, scratch.len()));
+    }
+    if total > crate::proto::MAX_MESSAGE && let Some(pos) = at {
+        measured.sort_unstable_by(|(a, _), (b, _)| dist(a.pos, pos).total_cmp(&dist(b.pos, pos)).then(a.id.cmp(&b.id)));
+    }
+    for (o, len) in measured {
+        used += len + (!objects.is_empty()) as usize;
+        if used <= crate::proto::MAX_MESSAGE {
+            objects.push(o.clone());
+        } else {
+            // The receiver is still local to serve; the writer starts only after Welcome.
+            let _ = tx.send(ServerMsg::Object { object: o.clone() });
+        }
+    }
+}
+
+// An oversized update was logged and refused before its prefix. Keep
+// draining the stream; only the handshake requires that exact message.
+async fn write_update(send: &mut quinn::SendStream, msg: &ServerMsg) -> Result<(), Error> {
+    match write_msg(send, msg).await {
+        Err(Error::Protocol(_)) => Ok(()),
+        result => result,
+    }
+}
+
+async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy) -> Result<(), Error> {
     let from = conn.remote_address();
     let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, outfits,street }) = crate::proto::read_msg_within::<ClientMsg>(&mut recv, 4096).await? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street }) = crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO).await? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
     let supplied_name = name;
     let name: String = supplied_name.trim().chars().filter(|c| !c.is_control()).take(32).collect();
     let gated = hub(&shared).character_names.is_some();
+    let mut warning = builds.notice(build);
     let problem = if version < VERSION {
         Some(format!("your sixm is older than this server's (protocol {version}, the server {VERSION}): update sixm"))
     } else if version > VERSION {
@@ -1432,6 +1501,8 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
         Some(crate::names::REFUSED.into())
     } else if hub(&shared).peers.values().filter(|p| p.info.key != key).count() >= max_players {
         Some("the server is full".into())
+    } else if builds.refuse {
+        warning.take()
     } else {
         None
     };
@@ -1465,6 +1536,18 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
         if h.peers.values().filter(|p| p.info.key != key).count() >= max_players {
             return Err("the server is full".into());
         }
+        // Only metadata can make the snapshot impossible. Check it before
+        // claiming a name, allocating an ID or disturbing a reconnect.
+        let zone = h.zones.get(&key).copied().unwrap_or(0);
+        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
+        let count = others.len() + 1;
+        let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
+        let has_chat = resources.iter().any(|r| r.name == "chat");
+        let mut welcome = ServerMsg::Welcome {
+            id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
+            objects: Vec::new(), resources, street_session, vehicle_looks: Some(true),
+        };
+        let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         let name = match &mut h.character_names {
             Some(claims) => claims.claim(&key, &supplied_name)?,
             None => name,
@@ -1478,16 +1561,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                 id
             }
         };
-        let zone = h.zones.get(&key).copied().unwrap_or(0);
-        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
-        // Queue a snapshot while admission and subsequent look changes are
-        // serialized by the same lock. The writer drains it after Welcome.
         let receives_looks = outfits.unwrap_or(false);
-        for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
-            if let Some((items, variants)) = &p.look {
-                let _ = tx.send(ServerMsg::Look { from: p.info.id, items: items.clone(), variants: variants.clone() });
-            }
-        }
         // A reconnect has a new receipt scope; its old, possibly occupied native
         // handle is not evidence for the new process. Preserve a confirmed car on
         // another capable participant when possible; discard never-confirmed grants.
@@ -1505,11 +1579,19 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
         }
         let announced = h.peers.get(&id).is_some_and(|p| p.announced);
         let stale = h.peers.insert(id, Peer { announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, radio_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone(), GATHER), said: None });
-        let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
-        let objects = h.objects.values().filter(|o| h.zone_of(o.owner) == zone && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id)))).cloned().collect::<Vec<_>>();
-        Ok((id, name, others, h.world_now(), objects, resources, stale))
+        // Serialize the tail and initial looks with all later zone updates.
+        let tx = &h.peers[&id].tx;
+        let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
+            && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id))));
+        fill_welcome(&mut welcome, base, visible, stale.as_ref().and_then(|p| p.pos), tx);
+        for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
+            if let Some((items, variants)) = &p.look {
+                let _ = tx.send(ServerMsg::Look { from: p.info.id, items: items.clone(), variants: variants.clone() });
+            }
+        }
+        Ok((id, name, count, has_chat, welcome, stale))
     })();
-    let (id, name, others, world, objects, resources, stale) = match admitted {
+    let (id, name, count, has_chat, welcome, stale) = match admitted {
         Ok(join) => join,
         Err(reason) => {
             refuse_with(&conn, &mut send, reason.clone()).await;
@@ -1521,8 +1603,11 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
         old.conn.close(2u32.into(), b"the same player connected again");
     }
     let me = PlayerInfo { id, name, key };
-    log(format!("{from}: #{id} {} ({}) in; {} players", me.name, me.short_key(), others.len() + 1));
-    if let Err(e) = write_msg(&mut send, &ServerMsg::Welcome { id, players: others, world, objects, resources, street_session, vehicle_looks: Some(true) }).await {
+    let reported = build.map_or_else(|| "old".to_owned(), |n| n.to_string());
+    log(format!("{from}: #{id} {} ({}) in; {} players build={reported}", me.name, me.short_key(), count));
+    let sent = write_msg(&mut send, &welcome).await;
+    drop(welcome);
+    if let Err(e) = sent {
         depart(&shared, &me, conn.stable_id(), &log);
         return Err(e);
     }
@@ -1541,8 +1626,27 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
     }
 
     let writer = tokio::spawn(async move {
+        // Notice always reaches F9. On a first visit, let the stock chat
+        // bundle reach this connection first, so it hears server_notice too.
+        // Cached chat never asks; keep other messages flowing while we wait.
+        if let Some(text) = warning {
+            if has_chat {
+                let until = tokio::time::Instant::now() + Duration::from_secs(2);
+                while let Ok(Some(msg)) = tokio::time::timeout_at(until, rx.recv()).await {
+                    if write_update(&mut send, &msg).await.is_err() {
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= until || matches!(msg, ServerMsg::Bundle { bundle } if bundle.name == "chat") {
+                        break;
+                    }
+                }
+            }
+            if write_update(&mut send, &ServerMsg::Notice { text }).await.is_err() {
+                return;
+            }
+        }
         while let Some(msg) = rx.recv().await {
-            if write_msg(&mut send, &msg).await.is_err() {
+            if write_update(&mut send, &msg).await.is_err() {
                 break;
             }
         }
@@ -1615,7 +1719,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                                     if let Ok(mut send) = conn.open_uni().await {
                                         // After what is said and done.
                                         let _ = send.set_priority(-1);
-                                        if write_msg(&mut send, &bundle).await.is_ok() {
+                                        if crate::proto::write_msg_within(&mut send, &bundle, crate::proto::MAX_BUNDLE_MESSAGE).await.is_ok() {
                                             let _ = send.finish();
                                             let _ = send.stopped().await;
                                         }
@@ -1755,13 +1859,9 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
                     }
                     m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
-                        let (said, tell) = object_msg(&shared, id, m);
+                        let (said, _) = object_msg(&shared, id, m);
                         if !said.is_empty() {
                             log(said);
-                        }
-                        if let Some(tell) = tell {
-                            let h = hub(&shared);
-                            h.tell_zone(h.zone_of(id), 0, &tell);
                         }
                     }
                     ClientMsg::Bye { code } => break goodbye(code),
@@ -1999,6 +2099,66 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }
     true
+}
+
+#[test]
+fn build_policy_covers_missing_old_equal_newer_and_off() {
+    let policy = BuildPolicy::default();
+    assert!(!policy.refuse);
+    assert_eq!(policy.minimum(), crate::BUILD);
+    let old = crate::BUILD - 1;
+    assert!(policy.notice(None).unwrap().starts_with(&format!("Your SixM is older than build {}.", crate::BUILD)));
+    assert!(policy.notice(Some(old)).unwrap().contains(&format!("(build {old})")));
+    assert!(policy.notice(Some(crate::BUILD)).is_none());
+    assert!(policy.notice(Some(crate::BUILD + 1)).is_none());
+    assert!(BuildPolicy { min_build: old, ..policy }.notice(Some(old)).is_none());
+    let too_high = BuildPolicy { min_build: u32::MAX, refuse: true };
+    assert!(too_high.notice(Some(crate::BUILD + 1)).is_none());
+    let off = BuildPolicy { min_build: 0, refuse: true };
+    assert!(off.notice(None).is_none() && off.notice(Some(0)).is_none());
+}
+
+#[test]
+fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
+    use crate::proto::{MAX_MESSAGE, VehicleLooks, checked_body};
+    let envelope = |objects| ServerMsg::Welcome {
+        id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64) }],
+        world: World::default(), objects, street_session: Some(123), vehicle_looks: Some(true),
+        resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
+    };
+    let all: Vec<_> = (0..4992u32).map(|i| NetObject {
+        id: i + 1, owner: i / 208 + 1, kind: if i % 208 < 96 { ObjectKind::Ped } else { ObjectKind::Vehicle },
+        model: 1234567890123456789, pos: [i as f32, 2.125, 3.375], heading: 179.625, tag: 0,
+        parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
+        looks: (i % 208 >= 192).then(|| VehicleLooks {
+            version: 1, model: 1234567890123456789, kit: 7,
+            parts: (0..64).map(|j| (1234567890 + j, 2234567890 + j)).collect(),
+            ..VehicleLooks::default()
+        }),
+    }).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut small = envelope(Vec::new());
+    let base = checked_body(&small, MAX_MESSAGE).unwrap().len();
+    let at = all.last().unwrap().pos;
+    fill_welcome(&mut small, base, all[..208].iter(), Some(at), &tx);
+    assert_eq!(checked_body(&small, MAX_MESSAGE).unwrap(), serde_json::to_vec(&envelope(all[..208].to_vec())).unwrap());
+    assert!(rx.try_recv().is_err());
+
+    let mut large = envelope(Vec::new());
+    fill_welcome(&mut large, base, all.iter(), Some(at), &tx);
+    let body = checked_body(&large, MAX_MESSAGE).unwrap();
+    let ServerMsg::Welcome { mut objects, .. } = serde_json::from_slice(&body).unwrap() else { panic!() };
+    assert!(!objects.is_empty() && objects.len() < all.len());
+    assert!(body.len() + 1 + serde_json::to_vec(&all[all.len() - 1 - objects.len()]).unwrap().len() > MAX_MESSAGE);
+    tx.send(ServerMsg::Removed { object: 1 }).unwrap();
+    while objects.len() < all.len() {
+        let bytes = checked_body(&rx.try_recv().unwrap(), MAX_MESSAGE).unwrap();
+        let ServerMsg::Object { object } = serde_json::from_slice(&bytes).unwrap() else { panic!() };
+        objects.push(object);
+    }
+    assert!(objects.iter().eq(all.iter().rev()));
+    assert_eq!(rx.try_recv().unwrap(), ServerMsg::Removed { object: 1 });
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]
