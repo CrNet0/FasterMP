@@ -1,13 +1,9 @@
 //! Resolve only against the visibility-filtered roster the server supplied.
 use std::time::Duration;
 
-pub(crate) const STORY_HINT: &str = "You're in story mode. Free roam players are in a separate world. Choose Free Roam in the server list to switch.";
+pub(crate) const STORY_HINT: &str = "Story Mode: to meet Free Roam players, join a Free Roam server and confirm the switch.";
 
-pub(super) fn resolve(input: &str, v: &larp_net::View, story: bool) -> Result<(u32, String), String> {
-    lookup(input, v).map_err(|msg| if story { format!("{msg} {STORY_HINT}") } else { msg })
-}
-
-fn lookup(input: &str, v: &larp_net::View) -> Result<(u32, String), String> {
+pub(super) fn resolve(input: &str, v: &larp_net::View) -> Result<(u32, String), String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("Usage: /tp #ID or /tp name".into());
@@ -42,9 +38,9 @@ fn lookup(input: &str, v: &larp_net::View) -> Result<(u32, String), String> {
             if same.next().is_some() {
                 return Err("More than one player uses that key. Pick a current number from the player list.".into());
             }
-            return Ok((now.id, format!("{} is #{} now. ", old.name, now.id)));
+            return Ok((now.id, format!("#{id} is now #{}. ", now.id)));
         }
-        return Err(format!("{} (#{id}) isn't in your world right now. They left the server or are in a cutscene.", old.name));
+        return Err(format!("#{id} is no longer visible. Check their mode and zone."));
     }
     let query = query.to_lowercase();
     let mut matches = v.players.values().filter(|p| p.name.to_lowercase().starts_with(&query));
@@ -81,7 +77,7 @@ pub(super) fn destination(pos: [f32; 3], age: Duration, clearance: f32) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{destination, BY_AIRCRAFT, ON_FOOT, Duration, STORY_HINT};
+    use super::{destination, BY_AIRCRAFT, ON_FOOT, Duration};
     use larp_net::{PlayerInfo, View};
 
     fn resolve<'a>(q: &str, id: Option<u32>, peers: impl IntoIterator<Item=(u32, &'a str)>) -> Result<u32, String> {
@@ -90,7 +86,7 @@ mod tests {
         for (id, name) in peers {
             v.players.insert(id, PlayerInfo { id, name: name.into(), key: String::new() });
         }
-        super::resolve(q, &v, false).map(|r| r.0)
+        super::resolve(q, &v).map(|r| r.0)
     }
 
     #[test]
@@ -99,15 +95,16 @@ mod tests {
         let peer = |id, key: &str| PlayerInfo { id, name: "Sam".into(), key: key.into() };
         std::sync::Arc::make_mut(&mut v.departed).push_back((peer(163, "a"), std::time::Instant::now()));
         v.players.insert(170, peer(170, "b"));
-        let msg = super::resolve("#163", &v, true).unwrap_err();
-        assert!(msg.contains("Sam (#163)") && msg.ends_with(STORY_HINT));
-        assert!(!super::resolve("Unknown", &v, false).unwrap_err().contains(STORY_HINT));
+        let msg = super::resolve("#163", &v).unwrap_err();
+        assert!(msg.contains("#163") && !msg.contains("Sam"));
+        assert!(!super::resolve("Unknown", &v).unwrap_err().contains(super::STORY_HINT));
         v.players.insert(171, peer(171, "a"));
-        assert_eq!(super::resolve("#163", &v, false), Ok((171, "Sam is #171 now. ".into())));
+        assert!(super::resolve("Sa", &v).is_err());
+        assert_eq!(super::resolve("#163", &v), Ok((171, "#163 is now #171. ".into())));
         v.players.insert(172, peer(172, "a"));
-        assert!(super::resolve("#163", &v, false).is_err());
+        assert!(super::resolve("#163", &v).is_err());
         v.players.insert(163, peer(163, "c"));
-        assert_eq!(super::resolve("#163", &v, false), Ok((163, String::new())));
+        assert_eq!(super::resolve("#163", &v), Ok((163, String::new())));
     }
 
     const PEERS: [(u32, &str); 4] = [(5, "June"), (9, "Junior"), (11, "#7"), (12, "Player One")];

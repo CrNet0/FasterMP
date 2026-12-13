@@ -270,7 +270,7 @@ fn v3(p: [f32; 3]) -> Vector3 {
 /// Goes to the player named by `who`: an id (`2`, `#2`) or the start of a name.
 pub fn go(m: &Mod, who: &str) -> Result<String, String> {
     let v = net::view().ok_or("not connected")?;
-    let (id, notice) = target::resolve(who, &v, crate::story::active(m))?;
+    let (id, notice) = target::resolve(who, &v)?;
     let player = v.players.get(&id).ok_or("That player is no longer visible.")?;
     let (s, received) = v.states.get(&id).ok_or("Their position isn't known yet. Try again in a moment.")?;
     if busy() { return Err("still teleporting".into()); }
