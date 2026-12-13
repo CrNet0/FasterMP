@@ -140,7 +140,16 @@ instead.
 
 ## On the client
 
-The script draws a panel on the right (time, checkpoints, distance to the next one, standings). The
+In the lobby the script draws a text panel at the top right (the race, the racers). From the count to
+the finish it draws the race in the look of the game's race HUD instead, at the bottom right
+([`race.hud`](../../mods/sixm/src/ui/race_hud.rs)): PROGRESS with its share in a slanted box, the place
+among the racers ("2 / 6") in a chequered box edged in pink, and the clock, which the host runs on by
+itself between the script's updates (five a second). Progress is the checkpoints passed and the way to
+the next along the straight lines between them, so it reads 0% until the first is passed if the racer
+strays farther from it than that leg is long. The type is Bahnschrift, Windows' own DIN face, at its
+boldest and narrowest, read from the system's fonts folder; nothing is shipped, and without it egui's
+own face is used. A host without `race.hud` gets the text panel throughout. In the game: drawn through a
+count and a run, the clock and progress moving, and gone at the end. The
 count, GO and the racer's own finish are the game's big message in the middle (`ui.game_notice("big")`:
 "3", "2", "1", then "GO!" over the race's name; "1st" over the time); being joined is a tip on the left,
 and others finishing, being put back and the race ending are toasts on the right. A host without
@@ -198,6 +207,7 @@ the spawn message every build already reads.
 | With it | With four-mark `race.marks` only | Races with checkpoint markers but no start blips (the script falls back to the race's own four marks); the time, weather and traffic are the server's. A start is found with `/race list` and its place. |
 | With it | Older | The script runs; no map markers. It still races, with the distance in the panel. |
 | With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
+| With it | Without `race.hud` (or not drawing with egui) | The text panel through the race: time, checkpoints, the distance to the next one, the standings. |
 
 ## What is checked, and what is not
 

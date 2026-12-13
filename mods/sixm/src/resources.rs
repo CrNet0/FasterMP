@@ -762,6 +762,7 @@ pub fn stop_all(m: &Mod) {
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.race_car.clear(m);
+        crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
         rt.wanted.clear();
         rt.queue.clear();
@@ -1068,6 +1069,7 @@ impl Runtime {
             s.race_ghost = None;
             s.race_hold = None;
             s.race_respawn = None;
+            crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
             self.race_car.clear(m);
             crate::race::set_lock(None);
@@ -1494,6 +1496,28 @@ impl Runtime {
             // many of those found the car wrecked.
             let shared = self.shared.clone();
             vm.function("race", "resets", move |_, ()| Ok(shared.borrow().race_resets))?;
+            // `race.hud{progress, place, racers, ms, running?}` or nil: the
+            // race's numbers in the look of the game's race HUD. False where
+            // sixm draws no such thing: show them another way.
+            let mm = m.clone();
+            vm.function("race", "hud", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let progress: f32 = t.get::<Option<f32>>("progress")?.unwrap_or(0.0);
+                        let ms: f64 = t.get::<Option<f64>>("ms")?.unwrap_or(0.0);
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 },
+                            place: t.get::<Option<u32>>("place")?.unwrap_or(1).clamp(1, 999),
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: if ms.is_finite() { ms.clamp(0.0, 360_000_000.0) as u64 } else { 0 },
+                            running: t.get::<Option<bool>>("running")?.unwrap_or(false),
+                            at: std::time::Instant::now(),
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
             // `race.world{hour, minute, weather?, traffic?}` or nil: this
             // game's own time, weather and traffic while in a race.
             vm.function("race", "world", move |_, t: Option<Table>| {

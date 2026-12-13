@@ -555,6 +555,48 @@ fn a_racer_who_gets_out_goes_back_to_their_last_checkpoint() {
 }
 
 #[test]
+fn the_client_draws_the_race_in_the_games_look_where_the_host_can() {
+    let vm = client_with(true, "drawing = true race.hud = function(t) look = t return drawing end");
+    let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
+    tell(&vm, "race:track", &[json!(1), track, json!(12), json!([0, -6, 0]), json!("airport"), json!(false)]);
+    // In the lobby: the text panel.
+    frame(&vm, 0.0);
+    assert_eq!(vm.eval("return hud ~= nil").unwrap(), json!(true));
+    // Counting down: the look, at nothing yet, and no text panel.
+    tell(&vm, "race:countdown", &[json!(1), json!(1000)]);
+    // (The panel is redrawn five times a second.)
+    frame(&vm, 0.3);
+    assert_eq!(
+        vm.eval("return look").unwrap(),
+        json!({"progress": 0, "place": 1, "racers": 1, "ms": 0, "running": false})
+    );
+    assert_eq!(vm.eval("return hud").unwrap(), json!(null));
+    // Racing, halfway to the first of two equal legs: a quarter of the way,
+    // the clock running; second of two by the standings.
+    frame(&vm, 1.0);
+    tell(
+        &vm,
+        "race:standings",
+        &[json!(1), json!("running"), json!([{"place": 1, "id": 7, "name": "P7", "cp": 2}, {"place": 2, "id": 1, "name": "P1", "cp": 2}])],
+    );
+    vm.load("p", "pos = {x=0, y=50, z=0}").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return {look.progress, look.place, look.racers, look.running}").unwrap(), json!([0.25, 2, 2, true]));
+    assert_eq!(vm.eval("return look.ms > 0").unwrap(), json!(true));
+    // Finished: all the way, the time stopped at the server's.
+    tell(&vm, "race:finish", &[json!(1), json!(1), json!("P1"), json!(2), json!(61250)]);
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return {look.progress, look.place, look.ms, look.running}").unwrap(), json!([1, 2, 61250, false]));
+    // A host that stops drawing it: the text panel again.
+    vm.load("d", "drawing = false").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return hud ~= nil").unwrap(), json!(true));
+    // Over: taken away.
+    tell(&vm, "race:end", &[json!(1), json!("Everyone has finished.")]);
+    assert_eq!(vm.eval("return look").unwrap(), json!(null));
+}
+
+#[test]
 fn the_client_uses_the_games_own_notices_where_there_are_some() {
     let vm = client_with(
         true,

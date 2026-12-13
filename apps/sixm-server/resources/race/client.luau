@@ -29,6 +29,10 @@ local holds = type(race) == "table" and type(race.hold) == "function"
 local respawns = type(race) == "table" and type(race.respawn) == "function" and type(race.resets) == "function"
 local RESET_GHOST = 3      -- seconds a racer put back is a ghost to the others
 local notices = type(ui) == "table" and type(ui.game_notice) == "function"
+-- A host with `race.hud` draws the count to the finish in the look of the
+-- game's race HUD (progress, place, clock); the text panel stays for the
+-- lobby, and for hosts without it.
+local looks = type(race) == "table" and type(race.hud) == "function"
 
 -- Says something with the game's own notice of `kind` (big, toast, tip, card
 -- or banner) where the game has them, else as `plain` (or the title) in
@@ -135,9 +139,62 @@ local function lock_world(settings)
     end
 end
 
+-- How far along the track this racer is, 0 to 1: the checkpoints passed
+-- and the way to the next, by the straight lines between them.
+local function progress(r)
+    if r.finished then return 1 end
+    if r.state ~= "running" then return 0 end
+    local total, done = 0, 0
+    for i = 2, #r.points do
+        local leg = flat(r.points[i - 1], r.points[i])
+        total += leg
+        if i < r.next then done += leg end
+    end
+    if total <= 0 then return 0 end
+    local from, to, pos = r.points[r.next - 1], r.points[r.next], mine()
+    if from and to and pos then
+        local leg = flat(from, to)
+        done += math.clamp(leg - flat(pos, to), 0, leg)
+    end
+    return math.clamp(done / total, 0, 1)
+end
+
+-- This racer's place and how many race, from the server's standings.
+local function standing(r)
+    if r.finished then return r.finished.place, if r.rows then math.max(#r.rows, r.finished.place) else r.finished.place end
+    if not r.rows or #r.rows == 0 then return 1, 1 end
+    for _, row in r.rows do
+        if row.id == r.me then return row.place, #r.rows end
+    end
+    return #r.rows, #r.rows
+end
+
+-- The count to the finish in the game's look; false where the host has
+-- none (or no longer draws it), for the text panel to show instead.
+local function look(r)
+    if not looks then return false end
+    if r.state ~= "countdown" and r.state ~= "running" then
+        pcall(race.hud, nil)
+        return false
+    end
+    local place, racers = standing(r)
+    local ms, running = 0, false
+    if r.finished then
+        ms = r.finished.ms
+    elseif r.state == "running" and r.goAt then
+        ms, running = math.max(0, (now() - r.goAt) * 1000), true
+    end
+    local ok, shown = pcall(race.hud, {progress = progress(r), place = place, racers = racers, ms = ms, running = running})
+    return ok and shown == true
+end
+
 local function hud()
     local r = current
-    if not r then return ui.hide("hud") end
+    if not r then
+        if looks then pcall(race.hud, nil) end
+        return ui.hide("hud")
+    end
+    if look(r) then return ui.hide("hud") end
     local rows = {{band = "title", spans = {{0, "Race", "heading"}, {14, r.state, "dim"}}}}
     local total = math.max(0, #r.points - 1)
     if r.state == "running" and not r.finished then
@@ -212,6 +269,7 @@ local function clear()
     current, lastCount = nil, nil
     lock_world(nil)
     draw_marks()
+    if looks then pcall(race.hud, nil) end
     ui.hide("hud")
 end
 
