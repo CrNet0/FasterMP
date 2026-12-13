@@ -177,10 +177,11 @@ fn asset(
 type Emitter = SyncSender<Value>;
 // Native-owned passive F8 console. No server resource can claim this name.
 const CONSOLE_PANE: &str = "sixm-system-console";
+const DIRECTORY_PANE: &str = "sixm-system-browser";
 // Same stock resource names as the SixM controller keymap. Other pages
 // keep their own layout and WebView2's normal monitor-relative scaling.
 fn menu_page(name: &str) -> bool {
-    matches!(name, "sixm-system-browser" | CONSOLE_PANE | "peds" | "chat" | "roster")
+    matches!(name, DIRECTORY_PANE | CONSOLE_PANE | "peds" | "chat" | "roster")
 }
 fn pane_height(game_height: i32, top_console: bool) -> i32 {
     if top_console {(game_height / 4).max(1)} else {game_height.max(1)}
@@ -353,7 +354,7 @@ fn make_page(
     view.load_url(&url).map_err(|e| e.to_string())?;
     Ok(Page {
         scale: if menu_page(&name) {
-            MenuScale::new(&view.controller())
+            MenuScale::new(&view.controller(), name != DIRECTORY_PANE)
         } else {
             None
         },

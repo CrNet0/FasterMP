@@ -524,7 +524,7 @@ mod runtime {
                 let mut pointer = Pointer::default();
                 let mut focused = false;
                 let mut size = (0, 0);
-                let mut scale = super::scale::MenuScale::new(&surface.controller);
+                let mut scale = super::scale::MenuScale::new(&surface.controller, false);
                 let created = Instant::now();
                 loop {
                     pump();
