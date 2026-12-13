@@ -7,20 +7,24 @@ fn menu_zoom((w, h): (i32, i32), raster: f64, overlay: bool) -> Option<f64> {
         return None;
     }
     let fit = (f64::from(w) / 1920.0).min(f64::from(h) / 1080.0);
-    if !overlay {
-        // Never shrink the directory below its normal monitor zoom. Return
-        // 1.0 rather than skipping the update when resizing back from 4K.
-        return Some(if fit <= 1.0 {
-            1.0
-        } else {
-            (fit / raster).clamp(1.0, 5.0)
-        });
+    // WebView2's default zoom is main's physical text floor on every page.
+    // Explicitly restore it after resizing down or changing monitors.
+    if fit <= 1.0 {
+        return Some(1.0);
     }
-    // Let responsive overlays use their CSS font minima at 720p. Below that,
-    // keep fitting a 1280x720 viewport so even the console can still page.
-    let compact = (f64::from(w) / 1280.0).min(f64::from(h) / 720.0);
-    let scale = fit.max(compact.min(1.0));
-    Some((scale / raster).clamp(0.25, 5.0))
+    let zoom = (fit / raster).clamp(1.0, 5.0);
+    if overlay && zoom > 1.0 && !overlay_fits((w, h), raster * zoom) {
+        return Some(1.0);
+    }
+    Some(zoom)
+}
+
+// Retain the compact 1280x720 layout, including the integer quarter-height
+// console. If the proposed enlargement would clip it, keep main's zoom.
+fn overlay_fits((w, h): (i32, i32), scale: f64) -> bool {
+    f64::from(w) >= 1280.0 * scale
+        && f64::from(h) >= 720.0 * scale
+        && f64::from(h / 4) >= 180.0 * scale
 }
 
 #[cfg(windows)]
@@ -94,21 +98,47 @@ mod tests {
     }
 
     #[test]
-    fn responsive_overlays_keep_their_font_floor_without_enlarging_the_console() {
-        for (client, css) in [
-            ((960, 480), (1440.0, 720.0)),
-            ((1280, 720), (1280.0, 720.0)),
-            ((1280, 800), (1280.0, 800.0)),
-            ((1920, 1080), (1920.0, 1080.0)),
-            ((2560, 1440), (1920.0, 1080.0)),
-            ((3440, 1440), (2580.0, 1080.0)),
-            ((3840, 2160), (1920.0, 1080.0)),
+    fn physical_text_never_shrinks_relative_to_main() {
+        for (client, expected_scale) in [
+            ((960, 480), [1.0, 1.5, 2.25]),
+            ((1280, 720), [1.0, 1.5, 2.25]),
+            ((1920, 1080), [1.0, 1.5, 2.25]),
+            ((2560, 1440), [4.0 / 3.0, 1.5, 2.25]),
+            ((3840, 2160), [2.0, 2.0, 2.25]),
         ] {
-            for raster in [1.0, 1.5, 2.25] {
-                let scale = raster * menu_zoom(client, raster, true).unwrap();
-                assert!((f64::from(client.0) / scale - css.0).abs() < 1e-6);
-                assert!((f64::from(client.1 / 4) / scale - css.1 / 4.0).abs() < 1e-6);
+            for (raster, expected) in [1.0, 1.5, 2.25].into_iter().zip(expected_scale) {
+                for page in ["directory", "console", "peds", "roster", "chat"] {
+                    let overlay = page != "directory";
+                    let zoom = menu_zoom(client, raster, overlay).unwrap();
+                    // Stock body fonts, console.css (.console, 4.9dvh)
+                    // and chat.css (#chat, 1.12vw) in physical pixels.
+                    let text = |scale: f64| {
+                        let css = match page {
+                            "directory" | "peds" => 15.0,
+                            "roster" => 14.0,
+                            "console" => (0.049 * f64::from(client.1 / 4) / scale).clamp(12.0, 17.0),
+                            "chat" => (0.0112 * f64::from(client.0) / scale).clamp(13.0, 16.0),
+                            _ => unreachable!(),
+                        };
+                        css * scale
+                    };
+                    let main_px = text(raster);
+                    let actual_px = text(raster * zoom);
+                    assert!(actual_px + 1e-6 >= main_px, "{page} {client:?} {raster}");
+                    assert!((actual_px - text(expected)).abs() < 1e-6);
+                    assert!((raster * zoom - expected).abs() < 1e-6);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn overlay_fit_accounts_for_console_rounding() {
+        assert!(super::overlay_fits((1920, 1080), 1.5));
+        assert!(!super::overlay_fits((1919, 1080), 1.5));
+        assert!(!super::overlay_fits((1920, 1079), 1079.0 / 720.0));
+        for client in [(1920, 2160), (3840, 1080), (1921, 1081)] {
+            assert_eq!(menu_zoom(client, 1.5, true), Some(1.0));
         }
     }
 
