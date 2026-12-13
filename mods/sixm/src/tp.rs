@@ -138,37 +138,66 @@ enum Stage { Leaving, Above, Landing, Returning, Settling }
 #[derive(Clone, Copy)]
 struct Body { guid: Guid, model: u64 }
 
-/// A car's verified departure height is not proof of a floor beside it.
-/// Keep a corrected target between attempts so release can verify the move.
+// This budget starts once, when Returning begins, not at departure.
+// Leave room for all seven choices even when every native read fails.
+const RETURN_LIMIT: Duration = Duration::from_secs(10);
+const TURN: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit { Side(usize), Refuge, Ground, Seat }
+
+impl Exit {
+    fn next(self) -> Self {
+        match self {
+            Self::Side(i) if i < 3 => Self::Side(i + 1),
+            Self::Side(_) => Self::Refuge,
+            Self::Refuge => Self::Ground,
+            Self::Ground => Self::Seat,
+            Self::Seat => Self::Side(0),
+        }
+    }
+
+    fn target(self, from: Vector3, clearance: f32, refuge: Option<Vector3>) -> Option<Vector3> {
+        match self {
+            Self::Side(i) => {
+                let (dx, dy) = [(3., 0.), (-3., 0.), (0., 3.), (0., -3.)][i];
+                Some(Vector3::new(from.x + dx, from.y + dy, from.z))
+            }
+            Self::Refuge => refuge,
+            Self::Ground => Some(Vector3::new(from.x, from.y, from.z - clearance + 1.)),
+            Self::Seat => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Rescue {
     ped: Body,
-    side: usize,
-    target: Vector3,
-    adjusted: bool,
+    exit: Exit,
     since: Instant,
+    corrected: Option<f32>,
+    floor: Option<Vector3>,
 }
 
 impl Rescue {
-    fn new(ped: Body, from: Vector3, side: usize, now: Instant) -> Self {
-        let offsets = [(3., 0.), (-3., 0.), (0., 3.), (0., -3.)];
-        // Once all four sides have failed, don't loop around them again.
-        let (dx, dy) = offsets.get(side).copied().unwrap_or((0., 0.));
-        let target = Vector3::new(from.x + dx, from.y + dy, from.z);
-        Self { ped, side, target, adjusted: false, since: now }
+    fn new(ped: Body, now: Instant) -> Self {
+        Self { ped, exit: Exit::Side(0), since: now, corrected: None, floor: None }
     }
 
-    fn retry(&mut self, from: Vector3, height: Option<f32>, now: Instant) {
-        // The floor is good; only the release readback may still be pending.
-        if can_release(true, height) { return; }
-        if !self.adjusted && let Some(h) = height && h > 2.
-            && let Some(z) = corrected_z(self.target.z, h, 1.)
-        {
-            self.target.z = z;
-            self.adjusted = true;
+    fn turn(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.since) >= TURN {
+            self.exit = self.exit.next();
             self.since = now;
-        } else if self.side < 4 && now.saturating_duration_since(self.since) >= LAND {
-            *self = Self::new(self.ped, from, self.side + 1, now);
+            self.corrected = None;
+        }
+    }
+
+    fn observe(&mut self, target: Vector3, height: Option<f32>) {
+        if can_release(true, height) {
+            self.floor = Some(target);
+        } else if self.corrected.is_none() && let Some(h) = height && h > 2. {
+            // Read back next tick. A correction never renews this turn.
+            self.corrected = corrected_z(target.z, h, 1.);
         }
     }
 }
@@ -477,7 +506,12 @@ fn valid(m: &Mod, h: &Held) -> bool {
 fn expired(elapsed: Duration) -> bool { elapsed >= follow::LIMIT }
 
 fn advance(m: &Mod, h: &mut Held) -> bool {
-    if h.stage == Stage::Returning { return !finish(m, h, true); }
+    if h.stage == Stage::Returning {
+        if finish(m, h, true) { return false; }
+        if h.since.elapsed() < RETURN_LIMIT { return true; }
+        end_return(m, h);
+        return false;
+    }
     if h.stage == Stage::Settling { return h.since.elapsed() < SETTLE && valid(m, h); }
     // A fresh packet never changes started. Recovery only retries release;
     // it cannot restart the trip or accept another destination.
@@ -573,7 +607,7 @@ fn finish(m: &Mod, h: &mut Held, cancel: bool) -> bool {
             && game::in_any_vehicle(m, h.me) == Some(false) && alive(m, h.me)
             && let Some(model) = world::model_of(m, h.me)
         {
-            h.detached = Some(Rescue::new(Body { guid: h.me, model }, h.from, 0, Instant::now()));
+            h.detached = Some(Rescue::new(Body { guid: h.me, model }, Instant::now()));
             let _ = freeze(m, h.me, true);
         }
     }
@@ -616,50 +650,71 @@ fn rescue_ped(m: &Mod, h: &Held, r: &mut Rescue) -> bool {
     }
     if game::in_any_vehicle(m, ped) != Some(false) { return false; }
 
-    if r.side >= 4 && !r.adjusted {
-        // Prefer a verified on-foot refuge. If we joined already seated
-        // and the car is gone, the departure floor itself is now clear.
-        if let Some(foot) = h.refuge {
-            r.target = foot;
-        } else if world::closest_vehicle_read(m, h.from, 2.5, 0) == Some(None) {
-            r.target = Vector3::new(h.from.x, h.from.y, h.from.z - h.clearance + 1.);
-        } else {
-            // Nothing safe beside this car. A last resort is the original
-            // free seat of the same, already released car on known ground.
-            // Never take an occupied seat or a replacement car.
-            let car = h.body.guid;
-            if !h.released || world::model_of(m, car) != Some(h.body.model)
-                || !can_release(close(game::coords(m, car), h.to), altitude(m, car))
-            { return false; }
-            // Prefer a passenger seat. Never put the player behind the
-            // wheel of a car which has changed hands during the return.
-            let free = |i: &i32| world::seat_occupant(m, car, *i) == Some(None);
-            let passenger = (0..world::passenger_seats(m, car)).find(free);
-            let seat = passenger.or_else(|| {
-                let still_ours = match h.route {
-                    Route::Solo { grant: None, .. } => !objects::is_object(car) && !crate::puppets::is_puppet(car),
-                    _ => h.route.grant().is_some_and(|s| s.seat == -1
-                        && objects::same_grant(s.id, s.owner, s.epoch, car)),
-                };
-                (still_ours && free(&-1)).then_some(-1)
-            });
-            let Some(seat) = seat else { return false };
-            return world::put_in(m, ped, car, seat)
-                && world::seat_occupant(m, car, seat) == Some(Some(ped)) && freeze(m, ped, false);
-        }
+    r.turn(Instant::now());
+    if r.exit == Exit::Seat { return rescue_seat(m, h, ped); }
+    // A car may have moved back over the departure point since last tick.
+    if r.exit == Exit::Ground && world::closest_vehicle_read(m, h.from, 2.5, 0) != Some(None) {
+        return false;
     }
-    if release(m, r.ped, r.target) { return true; }
-    let height = close(game::coords(m, ped), r.target).then(|| altitude(m, ped)).flatten();
-    r.retry(h.from, height, Instant::now());
+    let Some(mut target) = r.exit.target(h.from, h.clearance, h.refuge) else { return false };
+    if let Some(z) = r.corrected { target.z = z; }
+    if release(m, r.ped, target) { return true; }
+    if close(game::coords(m, ped), target) { r.observe(target, altitude(m, ped)); }
     false
 }
 
-/// Unload has no next tick. After a normal safe return attempt, always
-/// try to undo our own freeze, even when positioning or collision failed.
-fn unload_thaw(m: &Mod, body: Body) {
+fn rescue_seat(m: &Mod, h: &Held, ped: Guid) -> bool {
+    let car = h.body.guid;
+    if !h.released || world::model_of(m, car) != Some(h.body.model)
+        || !can_release(close(game::coords(m, car), h.to), altitude(m, car))
+    { return false; }
+    // Prefer a passenger seat. Never put the player behind the
+    // wheel of a car which has changed hands during the return.
+    let free = |i: &i32| world::seat_occupant(m, car, *i) == Some(None);
+    let passenger = (0..world::passenger_seats(m, car)).find(free);
+    let seat = passenger.or_else(|| {
+        let still_ours = match h.route {
+            Route::Solo { grant: None, .. } => !objects::is_object(car) && !crate::puppets::is_puppet(car),
+            _ => h.route.grant().is_some_and(|s| s.seat == -1
+                && objects::same_grant(s.id, s.owner, s.epoch, car)),
+        };
+        (still_ours && free(&-1)).then_some(-1)
+    });
+    let Some(seat) = seat else { return false };
+    world::put_in(m, ped, car, seat)
+        && world::seat_occupant(m, car, seat) == Some(Some(ped)) && freeze(m, ped, false)
+}
+
+// No next tick on disconnect/unload, or once the return budget runs out.
+// Retry a move only for the same body; never move an already released car.
+fn thaw(m: &Mod, body: Body, target: Option<Vector3>) {
     if world::existence(m, body.guid) == Some(false) { return; }
-    if world::model_of(m, body.guid).is_some_and(|model| model != body.model) { return; }
-    if !freeze(m, body.guid, false) { m.log("tp: unload thaw not confirmed"); }
+    let model = world::model_of(m, body.guid);
+    if model.is_some_and(|model| model != body.model) { return; }
+    if model == Some(body.model) && let Some(to) = target
+        && !close(game::coords(m, body.guid), to) && !place(m, body.guid, to)
+    {
+        let _ = world::set_coords(m, body.guid, to);
+    }
+    if !freeze(m, body.guid, false) { m.log("tp: final thaw not confirmed"); }
+}
+
+fn end_return(m: &Mod, h: &Held) {
+    m.log("tp: recovery timed out or session ended; releasing at best known ground");
+    if !h.released { thaw(m, h.body, Some(h.to)); }
+    if let Some(r) = h.detached {
+        let ped = r.ped.guid;
+        let target = if game::player_ped(m) == Some(ped) && game::in_any_vehicle(m, ped) == Some(false)
+            && !can_release(true, altitude(m, ped))
+        {
+            let clear = world::closest_vehicle_read(m, h.from, 2.5, 0) == Some(None);
+            r.floor.filter(|p| clear || p.distance(h.from) > 2.5)
+                .or(h.refuge)
+                .or_else(|| (if clear { Exit::Ground } else { Exit::Side(0) })
+                    .target(h.from, h.clearance, None))
+        } else { None };
+        thaw(m, r.ped, target);
+    }
 }
 
 fn cancel(m: &Mod, unloading: bool) {
@@ -673,15 +728,7 @@ fn cancel(m: &Mod, unloading: bool) {
     // starting another stream with no subsequent tick to complete it.
     if unloading && h.stage == Stage::Landing && valid(m, &h)
         && close(game::coords(m, h.body.guid), h.to) && finish(m, &mut h, false) { return; }
-    if !finish(m, &mut h, true) {
-        if unloading {
-            if !h.released { unload_thaw(m, h.body); }
-            if let Some(rescue) = h.detached { unload_thaw(m, rescue.ped); }
-            m.log("tp: unload before safe ground could be verified; attempted thaw");
-        } else {
-            *held() = Some(h);
-        }
-    }
+    if !finish(m, &mut h, true) { end_return(m, &h); }
 }
 
 pub fn disconnected(m: &Mod) { cancel(m, false); }
@@ -733,35 +780,45 @@ mod tests {
     }
 
     #[test]
-    fn detached_ped_rechecks_a_corrected_floor_or_tries_another_side() {
-        let from = Vector3::new(5., 8., 10.);
+    fn corrections_and_failed_thaws_never_renew_a_turn() {
+        let at = Vector3::new(8., 8., 10.);
         let now = Instant::now();
-        let mut r = Rescue::new(Body { guid: Guid::NONE, model: 4 }, from, 0, now);
-        r.retry(from, Some(4.), now);
-        assert_eq!((r.target.x, r.target.z), (8., 7.));
-        r.retry(from, Some(4.), now);
-        assert_eq!(r.target.z, 7.); // Never walk down on repeated stale reads.
-        r.retry(from, Some(4.), now + LAND);
-        assert_eq!((r.target.x, r.target.z), (2., 10.));
-        r.retry(from, Some(80.), now + LAND);
-        assert_eq!(r.target.z, 10.); // No guessed floor down a ravine.
-        r.retry(from, None, now + LAND + LAND);
-        assert_eq!((r.target.x, r.target.y), (5., 11.));
-        r.retry(from, Some(1.), now + LAND + LAND + LAND);
-        assert_eq!((r.target.x, r.target.y), (5., 11.));
+        let mut r = Rescue::new(Body { guid: Guid::NONE, model: 4 }, now);
+        r.observe(at, Some(80.));
+        assert_eq!(r.corrected, None);
+        r.observe(at, Some(4.));
+        assert_eq!(r.corrected, Some(7.));
+        let floor = Vector3::new(8., 8., 7.);
+        r.observe(floor, Some(4.));
+        assert_eq!(r.corrected, Some(7.));
+        r.observe(floor, Some(1.));
+        r.turn(now + TURN);
+        assert_eq!((r.exit, r.corrected, r.floor), (Exit::Side(1), None, Some(floor)));
     }
 
     #[test]
-    fn rescue_exhausts_unsafe_sides_instead_of_trying_the_same_cliff_forever() {
-        let origin = Vector3::new(4., 7., 10.);
+    fn failed_refuge_reaches_ground_and_seat_inside_one_return_budget() {
+        let from = Vector3::new(4., 7., 10.);
+        let foot = Vector3::new(50., 20., 3.);
         let now = Instant::now();
-        let mut r = Rescue::new(Body { guid: Guid::NONE, model: 1 }, origin, 0, now);
-        for i in 1..=4 {
-            r.retry(origin, Some(90.), now + LAND * i);
-            assert_eq!(r.side, i as usize);
+        let mut r = Rescue::new(Body { guid: Guid::NONE, model: 1 }, now);
+        for i in 0..4 {
+            r.turn(now + TURN * i);
+            assert_eq!(r.exit, Exit::Side(i as usize));
         }
-        r.retry(origin, None, now + LAND * 5);
-        assert_eq!((r.side, r.target), (4, origin));
+        r.turn(now + TURN * 4);
+        assert_eq!(r.exit, Exit::Refuge);
+        assert_eq!(r.exit.target(from, 2., None), None);
+        assert_eq!(r.exit.target(from, 2., Some(foot)), Some(foot));
+        r.observe(foot, None);
+        r.turn(now + TURN * 5);
+        assert_eq!(r.exit, Exit::Ground);
+        assert_eq!(r.exit.target(from, 2., Some(foot)), Some(Vector3::new(4., 7., 9.)));
+        r.turn(now + TURN * 6);
+        assert_eq!(r.exit, Exit::Seat);
+        r.turn(now + TURN * 7);
+        assert_eq!(r.exit, Exit::Side(0));
+        assert!(TURN * 7 < RETURN_LIMIT);
     }
 
     #[test]
