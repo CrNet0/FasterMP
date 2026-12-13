@@ -174,7 +174,9 @@ fn size_of_image(base: usize) -> usize {
     }
 }
 
-fn modules() -> Vec<Module> {
+/// And whether Windows gave its list.
+fn modules() -> (Vec<Module>, bool) {
+    let mut listed = false;
     let mut out: Vec<Module> = Vec::new();
     let mut add = |name, base: usize, size: Option<usize>| {
         if base != 0 && !out.iter().any(|&(_, b, _)| b == base) {
@@ -183,7 +185,9 @@ fn modules() -> Vec<Module> {
     };
     // By its code: each runner loads it under a name of its own, or maps it
     // without one, and its crashes came as `other` (2026-12-13).
-    add("title", crate::pool::title().unwrap_or(0), None);
+    // Looked for anew: this runs when the mod loads, maybe before the game
+    // is there, and `pool::title` keeps its first answer for everyone.
+    add("title", crate::pool::find_title().unwrap_or(0), None);
     // SAFETY: looks modules up; no references taken.
     unsafe {
         let mut own = std::ptr::null_mut();
@@ -198,6 +202,7 @@ fn modules() -> Vec<Module> {
         if all != INVALID_HANDLE_VALUE {
             let mut m = MODULEENTRY32W { dwSize: size_of::<MODULEENTRY32W>() as u32, ..std::mem::zeroed() };
             let mut more = Module32FirstW(all, &mut m);
+            listed = more != 0;
             while more != 0 {
                 let end = m.szModule.iter().position(|c| *c == 0).unwrap_or(m.szModule.len());
                 add(said(&String::from_utf16_lossy(&m.szModule[..end])), m.modBaseAddr as usize, Some(m.modBaseSize as usize));
@@ -206,11 +211,14 @@ fn modules() -> Vec<Module> {
             CloseHandle(all);
         }
     }
-    out
+    (out, listed)
 }
 
 fn look() {
-    MODULES.store(Box::into_raw(Box::new(modules())), Ordering::Release);
+    let (found, listed) = modules();
+    // A look that failed takes no names away.
+    if !listed && !known_modules().is_empty() { return; }
+    MODULES.store(Box::into_raw(Box::new(found)), Ordering::Release);
 }
 
 fn watch() {
