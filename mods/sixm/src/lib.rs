@@ -130,6 +130,7 @@ mod nameplates;
 mod playerblips;
 mod race;
 mod script_markers;
+mod game_notice;
 mod unload_release;
 mod leftovers;
 
@@ -659,6 +660,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "resources" => Ok(resources::report()),
         "blips" => Ok(resources::player_blips_report(m)),
         "marker" => script_markers::command(m, w),
+        "notice" => game_notice::command(w),
         "eval" => {
             let resource = w.next().ok_or("eval <resource> <code>")?;
             resources::eval(resource, &w.collect::<Vec<_>>().join(" "))

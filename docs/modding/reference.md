@@ -96,6 +96,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `ui.page` | `page?` | Client boolean. [F3 page](menu-pages.md) for this VM; nil removes. Reserved for the menu directory in peds. | `ui.page(nil)` |
 | `ui.show` | `surface, columns, rows` | Boolean success. HUD unavailable while console open. Invalid surface raises. | `ui.show("left", 20, {{spans={{0,"Hi"}}}})` |
 | `ui.hide` | `surface` | Void. Only clears a panel still owned by this resource. | `ui.hide("left")` |
+| `ui.game_notice` | `kind, title, line?, seconds?` | The game's own notice: `big` (the headline in the middle, `line` under it), `toast` (a line on the right), `tip` (a box on the left), `card` (top right, `line` under the title) or `banner`. Posted next frame, in place of this resource's last one of that kind; up to 200 bytes a field, 30 s. True when this build has them; false means use `ui.notify`. An unknown kind raises. | `ui.game_notice("big", "GO!", "airport")` |
 | `ui.notify` | `text, ms?` | Void. First 300 characters, 500–15000 ms, default 4000. | `ui.notify("Ready", 2000)` |
 
 Surfaces: `left`/`menu` or `hud`/`right`. Width clamped to 4–120 columns. Up to 40 rows like `{band="title", spans={{0,"Score","good"}}}`. Bands: plain (default), title, selected, rule, head. First 32 spans per row: column 0–200, text up to 200 characters, optional colour (text, heading, dim, value, good, warn, accent, red or `{r,g,b}` with channels 0–255). Prefer ASCII for the fallback renderer.

@@ -555,6 +555,36 @@ fn a_racer_who_gets_out_goes_back_to_their_last_checkpoint() {
 }
 
 #[test]
+fn the_client_uses_the_games_own_notices_where_there_are_some() {
+    let vm = client_with(
+        true,
+        "said = {}
+        ui.game_notice = function(kind, title, line, seconds) table.insert(said, {kind, title, line or false, seconds}) return true end",
+    );
+    let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
+    tell(&vm, "race:track", &[json!(1), track, json!(12), json!([0, -6, 0]), json!("airport"), json!(false)]);
+    tell(&vm, "race:countdown", &[json!(1), json!(1000)]);
+    frame(&vm, 0.0);
+    frame(&vm, 1.0);
+    tell(&vm, "race:finish", &[json!(1), json!(1), json!("P1"), json!(1), json!(61250)]);
+    assert_eq!(
+        vm.eval("return said").unwrap(),
+        json!([
+            ["tip", "You joined the airport race. Get out of the car to go back to your last checkpoint.", false, 6],
+            ["big", "1", false, 0.9],
+            ["big", "GO!", "airport", 1.5],
+            ["big", "1st", "1:01.2", 8]
+        ])
+    );
+    // None of it in sixm's own.
+    assert_eq!(vm.eval("return #notes").unwrap(), json!(0));
+    // A game without them: sixm's own.
+    vm.load("p", "ui.game_notice = function() return false end").unwrap();
+    tell(&vm, "race:end", &[json!(1), json!("Everyone has finished.")]);
+    assert_eq!(vm.eval("return notes").unwrap(), json!(["Everyone has finished."]));
+}
+
+#[test]
 fn the_client_shows_race_starts_and_opens_one_at_its_start() {
     let vm = client(true);
     tell(&vm, "race:starts", &[json!([{"name": "airport", "x": 0, "y": 50, "z": 0}]), json!(false)]);

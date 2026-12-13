@@ -210,6 +210,9 @@ struct Shared {
     /// far (done, wrecked) for `race.resets()`.
     race_respawn: Option<(Option<([f32; 3], f32)>, bool)>,
     race_resets: (u32, u32),
+    /// `ui.game_notice` calls, to post on the game's thread: resource, kind,
+    /// title, line, seconds.
+    game_notices: Vec<(String, &'static crate::game_notice::Kind, String, String, Option<f32>)>,
     car_tool: Option<String>,
     repair: Option<crate::damage::tools::Pending>,
 }
@@ -511,6 +514,9 @@ struct Runtime {
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
     race_car: crate::race::RaceCar,
+    /// The last game notice each resource posted of each kind: a new one
+    /// takes its place.
+    notice_ids: BTreeMap<(String, &'static str), u32>,
     /// Frames the keys have waited to go back to the game for a key to be up.
     releasing: crate::focus_release::Release,
 }
@@ -695,6 +701,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             if let Some((at, now)) = s.race_respawn.take() { rt.race_car.respawn(at, now); }
             rt.race_car.tick(m, s.view.as_ref());
             s.race_resets = rt.race_car.resets();
+            for (owner, kind, title, line, seconds) in std::mem::take(&mut s.game_notices) {
+                if let Some(old) = rt.notice_ids.remove(&(owner.clone(), kind.name)) {
+                    crate::game_notice::clear(m, kind, old);
+                }
+                if let Some(id) = crate::game_notice::post(kind, &title, &line, seconds) {
+                    rt.notice_ids.insert((owner, kind.name), id);
+                }
+            }
         }
         // Keep pre-sample callback/expiry switches through every tick handler.
         // A switch during a tick must not suppress next frame's fresh keys.
@@ -1507,6 +1521,23 @@ impl Runtime {
             Ok(())
         })?;
 
+        // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
+        // notice (banner, big, tip, toast or card). True when this build has
+        // them (it is posted next frame, in place of this resource's last one
+        // of that kind); false: show it another way.
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("ui", "game_notice", move |_, (kind, title, line, seconds): (String, String, Option<String>, Option<f32>)| {
+            let k = crate::game_notice::kind(&kind).ok_or_else(|| mlua::Error::runtime("ui.game_notice: kind is banner, big, tip, toast or card"))?;
+            if !crate::game_notice::supported() {
+                return Ok(false);
+            }
+            let mut sh = shared.borrow_mut();
+            // A runaway script fills no queue.
+            if sh.game_notices.len() < 16 {
+                sh.game_notices.push((owner.clone(), k, title, line.unwrap_or_default(), seconds));
+            }
+            Ok(true)
+        })?;
         let (shared, mm, owner) = (self.shared.clone(), m.clone(), name.clone());
         vm.function("ui", "show", move |_, (surf, columns, rows): (String, u16, Table)| {
             let s = surface(&surf)?;

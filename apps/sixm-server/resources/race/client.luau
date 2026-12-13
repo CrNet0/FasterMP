@@ -28,6 +28,18 @@ local ghosts = type(race) == "table" and type(race.ghost) == "function"
 local holds = type(race) == "table" and type(race.hold) == "function"
 local respawns = type(race) == "table" and type(race.respawn) == "function" and type(race.resets) == "function"
 local RESET_GHOST = 3      -- seconds a racer put back is a ghost to the others
+local notices = type(ui) == "table" and type(ui.game_notice) == "function"
+
+-- Says something with the game's own notice of `kind` (big, toast, tip, card
+-- or banner) where the game has them, else as `plain` (or the title) in
+-- sixm's own.
+local function say(kind, title, line, ms, plain)
+    if notices then
+        local ok, shown = pcall(ui.game_notice, kind, title, line, ms / 1000)
+        if ok and shown then return end
+    end
+    ui.notify(plain or title, ms)
+end
 local GHOST_FOR = 10       -- seconds after GO the racers' cars stay ghosts
 local current = nil
 local shown = ""
@@ -292,8 +304,10 @@ net.on("race:track", function(serial, list, radius, grid, name, settings)
         near = nil
         -- The racers' cars are all made on one spot: ghosts until the start.
         ghost(true)
-        ui.notify(string.format("You joined the %s race.", tostring(name)), 4000)
+        local joined = string.format("You joined the %s race.", tostring(name))
+        say("tip", joined .. " Get out of the car to go back to your last checkpoint.", nil, 6000, joined)
     end
+    current.name = tostring(name)
     current.points = points(list)
     current.radius = if type(radius) == "number" then radius else 12
     current.grid = if type(grid) == "table" then {x = grid[1], y = grid[2], z = grid[3]} else nil
@@ -371,16 +385,16 @@ net.on("race:finish", function(serial, id, name, place, ms)
         -- Done: free to get out.
         seat(nil)
         draw_marks()
-        ui.notify(string.format("You finished %s in %s!", ordinal(place), clock(ms)), 8000)
+        say("big", ordinal(place), clock(ms), 8000, string.format("You finished %s in %s!", ordinal(place), clock(ms)))
     else
-        ui.notify(string.format("%s finished %s.", tostring(name), ordinal(place)), 3000)
+        say("toast", string.format("%s finished %s.", tostring(name), ordinal(place)), nil, 3000)
     end
 end)
 
 net.on("race:end", function(serial, reason)
     if not current or current.serial ~= serial then return end
     clear()
-    if type(reason) == "string" and reason ~= "" then ui.notify(reason, 5000) end
+    if type(reason) == "string" and reason ~= "" then say("toast", reason, nil, 5000) end
 end)
 
 on("tick", function()
@@ -394,11 +408,11 @@ on("tick", function()
         local left = math.ceil(r.goAt - t)
         if left <= 0 then
             r.state = "running"
-            ui.notify("GO!", 1500)
+            say("big", "GO!", r.name, 1500)
             draw_marks()
         elseif left ~= lastCount and left <= 10 then
             lastCount = left
-            ui.notify(tostring(left), 900)
+            say("big", tostring(left), nil, 900)
         end
     end
     if r.state == "running" and not r.going then
@@ -414,13 +428,13 @@ on("tick", function()
                 -- Put back: a ghost a moment, so it can't land in another car.
                 r.ghostUntil = t + RESET_GHOST
                 ghost(true)
-                ui.notify("Back at your last checkpoint.", 2000)
+                say("toast", "Back at your last checkpoint.", nil, 2000)
             end
             if r.wrecks and type(wrecked) == "number" and wrecked > r.wrecks
                 and not (r.awaitingCar and t - r.awaitingCar < 10) then
                 r.awaitingCar = t
                 net.emit("race:wrecked", r.serial)
-                ui.notify("Your car is wrecked: a new one is coming.", 3000)
+                say("toast", "Your car is wrecked: a new one is coming.", nil, 3000)
             end
             r.resets, r.wrecks = done, wrecked
         end

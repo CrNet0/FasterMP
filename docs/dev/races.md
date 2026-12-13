@@ -140,8 +140,16 @@ instead.
 
 ## On the client
 
-The script draws a panel on the right (time, checkpoints, distance to the next one, standings) and the
-count with notices. The markers are the game's: the script hands the host up to 20 marks
+The script draws a panel on the right (time, checkpoints, distance to the next one, standings). The
+count, GO and the racer's own finish are the game's big message in the middle (`ui.game_notice("big")`:
+"3", "2", "1", then "GO!" over the race's name; "1st" over the time); being joined is a tip on the left,
+and others finishing, being put back and the race ending are toasts on the right. A host without
+`ui.game_notice`, or a game build whose notice functions do not match, gets sixm's own notices with the
+same words. [The host](../../mods/sixm/src/game_notice.rs) builds each notice the way the title does
+(VISE's recipe, see the [attribution](attribution.md)) and posts it on the game's thread under the
+natives' lock; a new one from the same resource and of the same kind takes the last one's place
+(`_CLEAR_MESSAGE_REQUEST`). In the game: all five kinds drew from the `notice` command, and a race showed
+3, 2, GO! and "The race was called off." in the game's own. The markers are the game's: the script hands the host up to 20 marks
 (`race.marks`: the next checkpoint, every one after it, the grid spot) and
 [the host](../../mods/sixm/src/race.rs) makes and removes them. Only the next checkpoint (the finish, once
 it is next) is one of the game's race checkpoints, so only it stands as a beam; the ones after it and the
@@ -189,6 +197,7 @@ the spawn message every build already reads.
 | With it | With `race.world` and start marks | Races with the next two checkpoints as beams, cars made on the one grid spot without ghosts, and the racer gets in themselves. |
 | With it | With four-mark `race.marks` only | Races with checkpoint markers but no start blips (the script falls back to the race's own four marks); the time, weather and traffic are the server's. A start is found with `/race list` and its place. |
 | With it | Older | The script runs; no map markers. It still races, with the distance in the panel. |
+| With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
 
 ## What is checked, and what is not
 
