@@ -29,6 +29,7 @@ use crate::{combat, console, npcs, objects, puppets, resources, world};
 
 struct Net {
     client: Option<Client>,
+    story_notice: Option<Instant>,
     send_gate: crate::takeoff::SenderThrottle,
     seq: u32,
     /// Our clock for [`PlayerState::time`].
@@ -46,6 +47,7 @@ struct Net {
 
 static NET: Mutex<Net> = Mutex::new(Net {
     client: None,
+    story_notice: None,
     send_gate: crate::takeoff::SenderThrottle::new(SEND_EVERY),
     seq: 0,
     start: None,
@@ -143,6 +145,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let mut n = net();
         n.send_gate.reset();
         n.client = Some(client);
+        n.story_notice = None;
     }
     let checked = if pin.is_some() { ", checking its certificate" } else { "" };
     Ok(format!("connecting to {addr} as {name} ({}){checked}", &key[..8]))
@@ -574,6 +577,7 @@ pub fn tick(m: &Mod) {
     autojoin_tick(m);
     let mut n = net();
     let mut dropped = None;
+    let mut story_notice = n.story_notice;
     if let Some(client) = n.client.as_ref() {
         let events = client.events();
         let view_now = client.view();
@@ -594,7 +598,10 @@ pub fn tick(m: &Mod) {
                 crate::radio::reset();
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
-                client.emit("sixm:mode", vec![crate::story::active(m).into()]);
+                let story = crate::story::active(m);
+                client.emit("sixm:mode", vec![story.into()]);
+                // Welcome can still contain free roam peers until the server moves us.
+                story_notice = story.then(Instant::now);
                 crate::stats::event(format!("ev=join build={}", crate::update::BUILD));
                 for line in crate::ending::joined(client.farewell()) {
                     crate::stats::event(line);
@@ -673,6 +680,12 @@ pub fn tick(m: &Mod) {
         }
         if view_now.id.is_some() && dropped.is_none() {
             if let Some(line)=puppets::ped_admission::stall_report(crate::crash::enabled) { client.emit("sixm:stats",vec![line.into()]); }
+            if story_notice.is_some_and(|at| at.elapsed() >= Duration::from_secs(3)) {
+                story_notice = None;
+                if view_now.players.is_empty() && crate::story::active(m) {
+                    crate::ui::notify(m, crate::tp::STORY_HINT, 8000);
+                }
+            }
             if let Some(line)=puppets::ped_admission::report(crate::crash::enabled) { client.emit("sixm:stats",vec![line.into()]); }
             let mut delivery = DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = delivery.due(Instant::now()) {
@@ -691,6 +704,7 @@ pub fn tick(m: &Mod) {
             }
         }
     }
+    n.story_notice = story_notice;
     if let Some(why) = dropped {
         // Refused or kicked, or the same player came in from elsewhere: no
         // use trying again. Anything else (the server went, the network

@@ -1,11 +1,13 @@
 //! Resolve only against the visibility-filtered roster the server supplied.
 use std::time::Duration;
 
-pub(super) fn resolve<'a>(
-    input: &str,
-    me: Option<u32>,
-    peers: impl IntoIterator<Item = (u32, &'a str)>,
-) -> Result<u32, String> {
+pub(crate) const STORY_HINT: &str = "You're in story mode. Free roam players are in a separate world. Choose Free Roam in the server list to switch.";
+
+pub(super) fn resolve(input: &str, v: &larp_net::View, story: bool) -> Result<(u32, String), String> {
+    lookup(input, v).map_err(|msg| if story { format!("{msg} {STORY_HINT}") } else { msg })
+}
+
+fn lookup(input: &str, v: &larp_net::View) -> Result<(u32, String), String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("Usage: /tp #ID or /tp name".into());
@@ -26,23 +28,33 @@ pub(super) fn resolve<'a>(
             .ok()
             .filter(|_| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(|| "Invalid player ID. Use /tp #5, for example.".to_owned())?;
-        if Some(id) == me {
+        if Some(id) == v.id {
             return Err(format!("#{id} is your own ID."));
         }
-        return peers.into_iter().any(|(other,_)|other==id).then_some(id).ok_or_else(||
-            format!("#{id} isn't in your visible player list for this session. Check F9: mod sixm players. Do not use an old ID."));
+        if v.players.contains_key(&id) {
+            return Ok((id, String::new()));
+        }
+        let Some((old, _)) = v.departed.iter().find(|(p, _)| p.id == id) else {
+            return Err(format!("Nobody here has the number #{id}. Open the player list to see who's here."));
+        };
+        let mut same = v.players.values().filter(|p| !old.key.is_empty() && p.key == old.key);
+        if let Some(now) = same.next() {
+            if same.next().is_some() {
+                return Err("More than one player uses that key. Pick a current number from the player list.".into());
+            }
+            return Ok((now.id, format!("{} is #{} now. ", old.name, now.id)));
+        }
+        return Err(format!("{} (#{id}) isn't in your world right now. They left the server or are in a cutscene.", old.name));
     }
     let query = query.to_lowercase();
-    let mut matches = peers
-        .into_iter()
-        .filter(|(_, name)| name.to_lowercase().starts_with(&query));
+    let mut matches = v.players.values().filter(|p| p.name.to_lowercase().starts_with(&query));
     let first = matches
         .next()
-        .ok_or_else(|| format!("No visible player matches {input}. Check F9: mod sixm players."))?;
+        .ok_or_else(|| format!("Nobody here matches {input}. Open the player list to see who's here."))?;
     if matches.next().is_some() {
-        return Err("More than one visible player matches; use their #ID.".into());
+        return Err("More than one player matches. Use their number instead.".into());
     }
-    Ok(first.0)
+    Ok((first.id, String::new()))
 }
 
 /// How far beside a player (m) we arrive: on foot, by a car, or clear of an
@@ -69,7 +81,35 @@ pub(super) fn destination(pos: [f32; 3], age: Duration, clearance: f32) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{destination, BY_AIRCRAFT, ON_FOOT, Duration, STORY_HINT};
+    use larp_net::{PlayerInfo, View};
+
+    fn resolve<'a>(q: &str, id: Option<u32>, peers: impl IntoIterator<Item=(u32, &'a str)>) -> Result<u32, String> {
+        let mut v = View::default();
+        v.id = id;
+        for (id, name) in peers {
+            v.players.insert(id, PlayerInfo { id, name: name.into(), key: String::new() });
+        }
+        super::resolve(q, &v, false).map(|r| r.0)
+    }
+
+    #[test]
+    fn only_a_unique_current_key_can_redirect_an_old_number() {
+        let mut v = View::default();
+        let peer = |id, key: &str| PlayerInfo { id, name: "Sam".into(), key: key.into() };
+        std::sync::Arc::make_mut(&mut v.departed).push_back((peer(163, "a"), std::time::Instant::now()));
+        v.players.insert(170, peer(170, "b"));
+        let msg = super::resolve("#163", &v, true).unwrap_err();
+        assert!(msg.contains("Sam (#163)") && msg.ends_with(STORY_HINT));
+        assert!(!super::resolve("Unknown", &v, false).unwrap_err().contains(STORY_HINT));
+        v.players.insert(171, peer(171, "a"));
+        assert_eq!(super::resolve("#163", &v, false), Ok((171, "Sam is #171 now. ".into())));
+        v.players.insert(172, peer(172, "a"));
+        assert!(super::resolve("#163", &v, false).is_err());
+        v.players.insert(163, peer(163, "c"));
+        assert_eq!(super::resolve("#163", &v, false), Ok((163, String::new())));
+    }
+
     const PEERS: [(u32, &str); 4] = [(5, "June"), (9, "Junior"), (11, "#7"), (12, "Player One")];
     #[test]
     fn current_visible_id_forms() {
@@ -82,7 +122,7 @@ mod tests {
         assert!(
             resolve("#7", Some(2), PEERS)
                 .unwrap_err()
-                .contains("visible")
+                .contains("Nobody here has the number #7")
         );
     }
     #[test]
