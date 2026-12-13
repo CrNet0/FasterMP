@@ -237,7 +237,7 @@ pub(crate) fn note_ground(m: &Mod, me: Guid, at: Vector3) {
 
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
 static EXIT: Mutex<Option<(Guid, Guid, Vector3, Instant)>> = Mutex::new(None);
-static RIDDEN: Mutex<Option<(Seat, follow::Seen)>> = Mutex::new(None);
+static RIDDEN: Mutex<Option<follow::Watch<(Guid, Seat)>>> = Mutex::new(None);
 
 fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
@@ -324,6 +324,8 @@ fn stationary(mut s: PlayerState, time: u32) -> PlayerState {
     s
 }
 
+const WAIT_GROUND: &str = "wait for loaded ground";
+
 fn depart(m: &Mod, me: Guid, route: Route, to: Vector3) -> Result<(), String> {
     let rider = route.grant().is_some_and(|s| s.seat >= 0);
     let g = route.car().unwrap_or(me);
@@ -334,7 +336,7 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3) -> Result<(), String> {
         || entity::is_entity_frozen(m, g) != Some(false) {
         return Err("cannot move safely".into());
     }
-    let clearance = altitude(m, g).filter(|h| *h <= 2.0).ok_or("wait for loaded ground")?;
+    let clearance = altitude(m, g).filter(|h| *h <= 2.0).ok_or(WAIT_GROUND)?;
     let public = if rider { None } else {
         let s = net::player_state(m, 0, None).ok_or("no departure state")?;
         let same = match route.car() {
@@ -392,24 +394,43 @@ pub fn watch(m: &Mod, view: &View) {
             || !objects::current_motion(seat.id, seat.owner, seat.epoch, *at) { return None; }
         Some((me, seat, follow::Seen::new(s)?, *at))
     })();
+    use follow::Step;
     let mut last = RIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((me, seat, seen, at)) = current else { *last = None; return; };
-    // Preserve a known baseline through a legacy driver's publication gap,
-    // but never establish one from a stale sample on entry or handover.
-    if at.elapsed() >= Duration::from_secs(2) {
-        if last.is_some_and(|(old, _)| old != seat) { *last = None; }
+    let help = || crate::ui::notify(m, "Car out of sync? Check the driver ID, then /tp #ID to leave and rejoin nearby.", 6000);
+    let Some((me, seat, seen, at)) = current else {
+        let lost = last.take().is_some_and(|w| w.waiting());
+        drop(last);
+        if lost { help(); }
         return;
-    }
-    let before = last.replace((seat, seen));
-    if !before.is_some_and(|(old, a)| old == seat && follow::jumped(a, seen)) { return; }
-    *last = None;
+    };
+    let step = follow::observe(&mut last, (me, seat), seen, at, Instant::now());
     drop(last);
-    match depart(m, me, Route::Together(seat), v3(seen.pos)) {
+    match step {
+        Step::Idle => return,
+        Step::Baseline | Step::Uncertain => {
+            // A lone distant picture may be the destination, or normal lag.
+            if game::coords(m, seat.car).is_none_or(|p| p.distance(v3(seen.pos)) > 12.) {
+                help();
+            }
+            return;
+        }
+        Step::Lost => { help(); return; }
+        Step::Attempt => {}
+    }
+    let result = depart(m, me, Route::Together(seat), v3(seen.pos));
+    // Only this refusal is transient and guaranteed pre-freeze. Never
+    // restart a failed placement or interfere with an active return.
+    if result.as_ref().err().is_some_and(|e| e == WAIT_GROUND) { return; }
+    *RIDDEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    match result {
         Ok(()) => {
             m.log("tp: following a ground correction");
             crate::stats::event("ev=tp_along".into());
         }
-        Err(e) => m.log(&format!("tp: follow refused: {e}")),
+        Err(e) => {
+            m.log(&format!("tp: follow refused: {e}"));
+            help();
+        }
     }
 }
 
