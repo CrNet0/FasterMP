@@ -796,6 +796,18 @@ fn local_vehicle_ownership(view: &View, car: Guid, seat_parent: u32) -> (bool, b
     (owned, bound)
 }
 
+/// Whether the car we sit in is ours to move: we are in the driver's seat,
+/// and nobody else drives it. A rider's game can have them in a copy's
+/// driver's seat for a moment; the car is still its driver's.
+pub(crate) fn we_drive(m: &Mod, view: Option<&View>, me: Guid, car: Guid) -> bool {
+    if world::seat_of(m, me, car) != Some(-1) {
+        return false;
+    }
+    let Some(view) = view else { return true };
+    let (owned, _) = local_vehicle_ownership(view, car, 0);
+    owned || !is_remotely_driven(m, view, car, objects::object_id_for_vehicle(car))
+}
+
 /// Protects local state reporting when the local player is inside an actively-driven
 /// remote copy, or freshly enters an unbound vehicle overlapping one within 2 m.
 /// Never acts on a car the local player owns; one it was taken to be driving

@@ -93,6 +93,8 @@ struct Local {
     parked_native: bool,
     /// Exact street vehicle originally belonging to this game (not a disposable clone).
     street_native:bool,
+    /// Its driver took it far off ([`gone_far`]): our copy was taken away.
+    away: bool,
     steered: Option<Instant>,
     /// For steering another's (see [`puppets::steer_copy`]).
     copied: puppets::Copied,
@@ -274,6 +276,37 @@ impl Drop for Lap<'_> {
 const SLOW_TICK: Duration = Duration::from_millis(60);
 
 pub fn tick(m: &Mod, client: &Client, view: &View) {
+    run(m, client, view, None);
+}
+
+/// The same for one car alone: the one we travel in (`crate::tp`), while
+/// nothing else is made or moved.
+pub(crate) fn tick_one(m: &Mod, client: &Client, view: &View, id: u32) {
+    if seat_vehicle(id).is_some_and(|g| world::exists(m, g)) {
+        run(m, client, view, Some(id));
+    }
+}
+
+/// Whether a car's copy here is of one that is elsewhere by now: nobody has
+/// told us of the car for a while, and the states its driver sends everyone
+/// now and then have it past where others' things are shown.
+fn gone_far(unheard: Option<Duration>, driver_off: Option<f32>) -> bool {
+    unheard.is_none_or(|t| t >= Duration::from_secs(2)) && driver_off.is_some_and(|d| d > puppets::SHOWN)
+}
+
+#[test]
+fn a_copy_goes_only_when_its_driver_is_known_to_be_far() {
+    let (old, new) = (Some(Duration::from_secs(3)), Some(Duration::from_millis(60)));
+    assert!(gone_far(old, Some(600.0)));
+    assert!(gone_far(None, Some(600.0)));
+    assert!(!gone_far(new, Some(600.0)));
+    assert!(!gone_far(old, Some(300.0)));
+    // Nobody drives it, or the driver was not heard: it stays.
+    assert!(!gone_far(old, None));
+    assert!(!gone_far(old, Some(f32::NAN)));
+}
+
+fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;
@@ -285,7 +318,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // Gone from the server: gone here.
     let gone: Vec<Local> = {
         let mut o = objects();
-        let ids: Vec<u32> = o.by_id.keys().copied().filter(|id| !view.objects.contains_key(id)).collect();
+        let ids: Vec<u32> = o.by_id.keys().copied().filter(|id| only.is_none() && !view.objects.contains_key(id)).collect();
         ids.iter().filter_map(|id| o.by_id.remove(id)).collect()
     };
     let gone_n = gone.len();
@@ -308,6 +341,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     {
         let locals = objects();
         for (id, net) in ordered_vehicles(&view.objects) {
+            if only.is_some_and(|only| only != *id) { continue; }
             let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none();
             let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
             let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
@@ -383,7 +417,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), steered: None, copied: Default::default(),
+            Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -423,6 +457,38 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
                 && s.seat == -1 && s.flags & larp_net::flags::DRIVER != 0
         });
+        // A driver who went far in one go (a teleport) left our copy where
+        // they set off, empty: a second car for whoever stood there. It goes
+        // as their puppet does, and is made again when the car is heard of.
+        if net.owner == me {
+            l.away = false;
+        } else {
+            let unheard = view.object_states.get(id).map(|(_, at)| at.elapsed());
+            let driver_off = here.filter(|_| owner_driving).and_then(|here| view.states.get(&net.owner)
+                .map(|(s, _)| here.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2]))));
+            if l.away {
+                l.away = unheard.is_none_or(|t| t >= Duration::from_secs(1));
+            } else if gone_far(unheard, driver_off)
+                && let Some(g) = l.slot.guid()
+                && puppets::car_is_clear(m, g)
+            {
+                l.copied.stop_horn_and_reset_lights(m, g);
+                puppets::retire_car(m, g);
+                l.slot = Slot::None;
+                // The next one is a new car, made for us: nothing is on it yet.
+                l.copied = Default::default();
+                l.looks_receiver = Default::default();
+                l.paint_playback = Default::default();
+                (l.street_native, l.parked_native) = (false, false);
+                l.away = true;
+                m.log(&format!("objects: {id} went far with #{}: our copy is taken away", net.owner));
+            }
+            if l.away {
+                l.doing = "far off with its driver";
+                objects().by_id.insert(*id, l);
+                continue;
+            }
+        }
         let background = !manual(net) && net.street.is_none() && !owner_driving;
         // Its spot is searched only when it may be asked for now
         // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.

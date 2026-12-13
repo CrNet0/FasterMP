@@ -807,10 +807,17 @@ pub fn tick(m: &Mod) {
     }
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
+    // Only the car that travels goes on being shared.
     if crate::tp::busy() {
+        crate::timed(m, "net/tp", || crate::tp::underway(m, client));
         return;
     }
     let view = loopback(m, client.view());
+    // Before any puppet is taken away for being far off: our driver's is not.
+    crate::tp::watch(m, &view);
+    if crate::tp::busy() {
+        return;
+    }
     let local = game::player_ped(m).and_then(|p| world::model_of(m, p)).unwrap_or(world::PLAYER_MODEL_FALLBACK);
     let shared = objects::vehicles(&view);
     // Each part timed: a 7 s tick (2026-12-11) could not say which part.
