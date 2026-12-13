@@ -154,8 +154,9 @@ fn roster_mutes_only_where_there_is_voice() {
     .unwrap();
     vm.load("client.luau", ROSTER).unwrap();
     let ask = |body: Json| {
-        let ok = Cell::new(false);
-        vm.dispatch_nui("roster-mute", &body, |a| ok.set(a.unwrap()["ok"] == true)).unwrap();
+        let ok = Rc::new(Cell::new(false));
+        let answered = ok.clone();
+        vm.dispatch_nui("roster-mute", &body, move |a| answered.set(a.unwrap()["ok"] == true)).unwrap();
         ok.get()
     };
     // The last list sent: whether it has voice, and who is muted in it.
