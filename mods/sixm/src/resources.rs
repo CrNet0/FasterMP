@@ -97,6 +97,23 @@ impl Shared {
     }
 }
 
+/// A failing resource_started dispatch does not stop its VM. Drop only
+/// claims gained during that dispatch; never undo a deliberate release.
+fn run_started(shared: &RefCell<Shared>, owner: &str, fire: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    let (captured, typing) = {
+        let s = shared.borrow();
+        (s.capture.contains(owner), s.text.contains(owner))
+    };
+    // The handlers themselves borrow shared to change their claims.
+    let errors = fire();
+    if !errors.is_empty() {
+        let mut s = shared.borrow_mut();
+        if !captured { s.capture.remove(owner); }
+        if !typing { s.text.remove(owner); }
+    }
+    errors
+}
+
 enum Out {
     Emit(String, Vec<Json>),
     /// A command line no client resource took.
@@ -651,7 +668,8 @@ impl Runtime {
         })();
         match made {
             Ok(vm) => {
-                for e in vm.fire("resource_started", &[Json::from(name.clone())]) {
+                let errors = run_started(&self.shared, &name, || vm.fire("resource_started", &[Json::from(name.clone())]));
+                for e in errors {
                     say(m, &format!("[{name}] {e}"), Tone::Warn);
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
@@ -1077,7 +1095,43 @@ impl Runtime {
 
 #[cfg(test)]
 mod input_tests {
-    use super::Shared;
+    use super::{RefCell, Shared, run_started};
+
+    #[test]
+    fn failed_start_event_drops_new_claims_only() {
+        let shared = RefCell::new(Shared::default());
+        shared.borrow_mut().capture.insert("menu".into());
+        let errors = run_started(&shared, "editor", || {
+            let mut s = shared.borrow_mut();
+            s.capture.insert("editor".into());
+            s.text.insert("editor".into());
+            vec![String::from("start failed")]
+        });
+        assert_eq!(errors.len(), 1);
+        let s = shared.borrow();
+        assert!(s.capture.contains("menu"));
+        assert!(!s.capture.contains("editor"));
+        assert!(s.text.is_empty());
+    }
+
+    #[test]
+    fn successful_start_keeps_claims_and_failed_start_respects_prior_state() {
+        let shared = RefCell::new(Shared::default());
+        assert!(run_started(&shared, "editor", || {
+            shared.borrow_mut().text.insert("editor".into());
+            Vec::new()
+        }).is_empty());
+        assert!(shared.borrow().holds_input());
+        shared.borrow_mut().capture.insert("editor".into());
+        let errors = run_started(&shared, "editor", || {
+            shared.borrow_mut().capture.remove("editor");
+            vec![String::from("start failed")]
+        });
+        assert!(!errors.is_empty());
+        let s = shared.borrow();
+        assert!(s.text.contains("editor"));
+        assert!(s.capture.is_empty());
+    }
 
     #[test]
     fn text_alone_holds_the_keys_until_typing_ends() {
