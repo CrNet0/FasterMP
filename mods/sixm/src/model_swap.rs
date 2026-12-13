@@ -1627,7 +1627,7 @@ mod tests {
                 }
             };
         }
-        unused!(log(_module: *const c_char, _text: *const c_char) -> ());
+        extern "C" fn log(_module: *const c_char, _text: *const c_char) {}
         unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
         unused!(key(_key: u32) -> bool);
         unused!(native(_hash: u64) -> bool);

@@ -1180,8 +1180,8 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool) {
 /// Whether a ped taken away gets its tasks cleared at once, not the ordinary
 /// way: never in combat, and never while `on_its_feet` says it is dead, limp,
 /// falling or getting up.
-fn cut_short(asked: bool, combat: bool, on_its_feet: impl FnOnce() -> bool) -> bool {
-    asked && !combat && on_its_feet()
+fn cut_short(asked: bool, combat: bool, on_its_feet: bool) -> bool {
+    asked && !combat && on_its_feet
 }
 
 fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bool) {
@@ -1189,6 +1189,14 @@ fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bo
     crate::outfit::cancel_ped(ped);
     if retired(ped) || game::player_ped(m) == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
     let combat = world::in_combat(m, ped);
+    // Read before the detach: moving a limp one ends its ragdoll.
+    let on_its_feet = world::can_take_task(m, ped);
+    if !on_its_feet {
+        // A limp one in a seat is still moved out of it, and that move frees
+        // the same buffer (see below). Logged to learn whether it happens.
+        m.log(&format!("puppet: taken away off its feet, ragdoll={} seated={:?}",
+            world::is_ragdoll(m, ped), game::in_any_vehicle(m, ped)));
+    }
     let _ = world::detach_for_retirement(m, ped, false);
     // The native may leave a combat task alive while the removal is pending.
     // Never make that actor invisible. A busy deletion queue or failed delete
@@ -1199,7 +1207,7 @@ fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bo
     // game free its ragdoll's buffer inside our call, without a lock, and the
     // game's own update frees it too (asserts at title+0x3BF4 and 0x187FB,
     // 2026-12-13). Unreadable counts as limp.
-    if cut_short(interrupt_tasks, combat, || world::can_take_task(m, ped)) {
+    if cut_short(interrupt_tasks, combat, on_its_feet) {
         world::stop(m, ped);
     } else {
         world::end_tasks(m, ped);
@@ -4061,10 +4069,10 @@ mod tests {
 
     #[test]
     fn only_a_peaceful_ped_on_its_feet_is_cut_short() {
-        assert!(cut_short(true, false, || true));
-        assert!(!cut_short(true, false, || false), "limp, dead or unreadable: the ordinary way");
-        assert!(!cut_short(true, true, || true), "in combat");
-        assert!(!cut_short(false, false, || true), "not asked for");
+        assert!(cut_short(true, false, true));
+        assert!(!cut_short(true, false, false), "limp, dead or unreadable: the ordinary way");
+        assert!(!cut_short(true, true, true), "in combat");
+        assert!(!cut_short(false, false, true), "not asked for");
     }
 
     #[test]
