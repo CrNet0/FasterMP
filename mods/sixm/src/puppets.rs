@@ -1177,6 +1177,13 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool) {
     retire_ped_inner(m, ped, interrupt_tasks, false);
 }
 
+/// Whether a ped taken away gets its tasks cleared at once, not the ordinary
+/// way: never in combat, and never while `on_its_feet` says it is dead, limp,
+/// falling or getting up.
+fn cut_short(asked: bool, combat: bool, on_its_feet: impl FnOnce() -> bool) -> bool {
+    asked && !combat && on_its_feet()
+}
+
 fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bool) {
     use larp_mod_api::{Args, natives as n};
     crate::outfit::cancel_ped(ped);
@@ -1188,7 +1195,11 @@ fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bo
     // can extend the grace well beyond RETIRE_FOR. Retired handles remain
     // excluded from adoption; they are not a second simulation authority.
     world::block_events(m, ped, true);
-    if interrupt_tasks && !combat {
+    // Only one on its feet is cut short. Ending a limp one at once makes the
+    // game free its ragdoll's buffer inside our call, without a lock, and the
+    // game's own update frees it too (asserts at title+0x3BF4 and 0x187FB,
+    // 2026-12-13). Unreadable counts as limp.
+    if cut_short(interrupt_tasks, combat, || world::can_take_task(m, ped)) {
         world::stop(m, ped);
     } else {
         world::end_tasks(m, ped);
@@ -4047,6 +4058,14 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_peaceful_ped_on_its_feet_is_cut_short() {
+        assert!(cut_short(true, false, || true));
+        assert!(!cut_short(true, false, || false), "limp, dead or unreadable: the ordinary way");
+        assert!(!cut_short(true, true, || true), "in combat");
+        assert!(!cut_short(false, false, || true), "not asked for");
+    }
 
     #[test]
     fn replica_combat_reserve_and_knockdown_recovery() {
