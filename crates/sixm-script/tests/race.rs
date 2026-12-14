@@ -1098,3 +1098,51 @@ fn the_client_talks_to_an_organizer_the_games_way() {
     frame(&vm, 5.0);
     assert_eq!(vm.eval("return prompts[#prompts]").unwrap(), json!([false, false]));
 }
+
+#[test]
+fn an_organizers_own_interaction_opens_their_races() {
+    let vm = client_with(
+        true,
+        "organizers, keys, captured, menus, prompts, offered = {}, {}, false, {}, {}, {}
+        pressed_on, button = nil, nil
+        race.organizers = function(l) table.insert(organizers, l) return true end
+        race.menu = function(rows, hl) table.insert(menus, {rows = rows, hl = hl}) return true end
+        race.menu_highlight = function(n) return true end
+        race.menu_ok = function() return true end
+        race.focused = function() return nil end
+        race.prompt = function(w, b) table.insert(prompts, {w or false, b or false}) return true end
+        race.prompt_pressed = function() return false end
+        race.menu_pressed = function() local b = button button = nil return b end
+        race.organizer_prompt = function(w) table.insert(offered, w or false) return true end
+        race.organizer_pressed = function() local p = pressed_on pressed_on = nil return p end
+        input.pressed = function(k) return keys[k] == true end
+        input.capture = function(on) captured = on end",
+    );
+    tell(
+        &vm,
+        "race:starts",
+        &[
+            json!([
+                {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90}},
+                {"name": "hills", "x": 500, "y": 0, "z": 0, "organizer": {"x": 505, "y": 0, "z": 0, "heading": 180}}
+            ]),
+            json!(false),
+        ],
+    );
+    // Every organizer has the game's interaction, asked for once; no prompt of sixm's own.
+    vm.load("p", "pos = {x=6, y=46, z=0}").unwrap();
+    frame(&vm, 1.0);
+    frame(&vm, 1.5);
+    assert_eq!(vm.eval("return {offered, #prompts, hud == nil}").unwrap(), json!([["Browse races"], 0, true]));
+    // Pressed (5 m off, as near as the game shows it): their races in the game's menu.
+    vm.load("p", "pressed_on = 1").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return {menus[1].rows, captured}").unwrap(), json!([["airport"], false]));
+    vm.load("p", "button = 'accept'").unwrap();
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "airport"]]));
+    // In a race the organizers have none.
+    tell(&vm, "race:track", &[json!(4), json!([[0, 50, 0], [0, 150, 0]]), json!(12), json!([0, 44, 0]), json!("airport"), json!(false)]);
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return offered[#offered]").unwrap(), json!(false));
+}

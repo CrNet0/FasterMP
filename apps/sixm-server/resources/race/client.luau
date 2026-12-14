@@ -24,6 +24,7 @@
 
 local PROMPT_REACH = 8     -- metres from a start where E opens the race
 local ORGANIZER_REACH = 3  -- metres from an organizer where E talks to them
+local BROWSE_REACH = 8     -- metres from an organizer their races stay open
 local SHARED_DESK = 4      -- races whose organizers stand this close share one
 local STAND_ASIDE = 3      -- metres beside the grid spot a racer is put, by their car's door
 local engine = type(race) == "table" and type(race.marks) == "function"
@@ -314,6 +315,23 @@ local function natively()
         and type(race.menu_pressed) == "function" and type(race.menu_ok) == "function" and race.menu_ok()
 end
 
+-- A host with the game's own interactions on people: each organizer has one
+-- ("Browse races"), shown by the game as on its own people, and pressing it
+-- opens their races. Off for good once setting it fails.
+local interaction_failed = false
+local function interacting()
+    return organizing and not interaction_failed and type(race.organizer_prompt) == "function"
+        and type(race.organizer_pressed) == "function"
+end
+
+-- The interaction's words asked for, set only when they change.
+local offered = nil
+local function offer(words)
+    if words == offered or not interacting() then return end
+    local ok, done = pcall(race.organizer_prompt, words)
+    if ok and done then offered = words else interaction_failed = true end
+end
+
 -- The game prompt asked for ("words|button"), set only when it changes.
 local prompting = nil
 local function game_prompt(words, button)
@@ -496,16 +514,21 @@ local function browse_natively(desk)
     end
 end
 
--- At an organizer the game's way: the game's prompt to focus on them, then,
--- focused, to browse their races.
+-- At an organizer the game's way: their interaction (or, on a host without
+-- those, the game's prompt to focus on them, then, focused, to browse their
+-- races).
 local function organizer_natively(at)
     if near ~= at then ui.hide("hud") end
     near = at
-    local hit = race.prompt_pressed()
     if browsing then
-        game_prompt(nil)
+        if prompting then game_prompt(nil) end
         return browse_natively(at)
     end
+    if interacting() then
+        if prompting then game_prompt(nil) end
+        return
+    end
+    local hit = race.prompt_pressed()
     local focus = race.focused()
     local focused = focus ~= nil and desks[focus] == at
     local was = prompting
@@ -522,10 +545,26 @@ end
 -- At an organizer, out of a race: the prompt to talk to them, then their
 -- races.
 local function organizer_prompt(pos)
+    offer("Browse races")
+    -- An organizer's interaction pressed: their races, in the game's menu
+    -- where it has one, else in sixm's panel.
+    if interacting() then
+        local ok, hit = pcall(race.organizer_pressed)
+        local d = if ok and type(hit) == "number" then desks[hit] else nil
+        if d and not browsing and now() - asked > 0.5 then
+            asked = now()
+            browsing = {desk = d, pick = 1, native = natively()}
+            for i, s in d.races do
+                if lobby == s.name then browsing.pick = i end
+            end
+            if not browsing.native then input.capture(true) end
+        end
+    end
     local at = nil
     if pos then
         for _, d in desks do
-            if flat(pos, d) <= ORGANIZER_REACH and math.abs(pos.z - d.z) <= 4 then at = d break end
+            local reach = if browsing and browsing.desk == d then BROWSE_REACH else ORGANIZER_REACH
+            if flat(pos, d) <= reach and math.abs(pos.z - d.z) <= 4 then at = d break end
         end
     end
     if not at or (browsing and browsing.desk ~= at) then
@@ -536,7 +575,7 @@ local function organizer_prompt(pos)
         if near then near = nil ui.hide("hud") end
         return
     end
-    if natively() and not (browsing and not browsing.native) then return organizer_natively(at) end
+    if (natively() or interacting()) and not (browsing and not browsing.native) then return organizer_natively(at) end
     if prompting then game_prompt(nil) end
     near = at
     if browsing then return browse(at) end
@@ -775,9 +814,10 @@ end)
 on("tick", function()
     local r = current
     if not r then
-        if defining then return define() end
+        if defining then offer(nil) return define() end
         return prompt()
     end
+    offer(nil)
     local t = now()
     if r.state == "countdown" and r.goAt then
         local left = math.ceil(r.goAt - t)

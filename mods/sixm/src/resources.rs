@@ -211,6 +211,11 @@ struct Shared {
     race_marks: Vec<crate::race::Mark>,
     /// The organizers the race resource asked for (`race.organizers`).
     race_organizers: Vec<crate::race_organizers::Want>,
+    /// The words of the game's interaction on each organizer
+    /// (`race.organizer_prompt`), and the organizer (from 1) whose
+    /// interaction was pressed since the script last looked.
+    race_organizer_words: Option<String>,
+    race_organizer_pressed: Option<usize>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
@@ -763,7 +768,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             rt.player_blips.tick(m, enabled, s.view.as_ref());
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
-            rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers);
+            rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
             let mut s = rt.shared.borrow_mut();
@@ -778,6 +783,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
                 rt.race_focus_how = focus.map(|f| f.1);
             }
             s.race_focus = focus.map(|f| f.0 + 1);
+            if let Some(i) = rt.race_organizers.take_pressed() {
+                s.race_organizer_pressed = Some(i + 1);
+            }
             if let Some(want) = s.race_prompt.take()
                 && want.as_ref() != rt.race_prompt.as_ref().map(|p| &p.1)
             {
@@ -1214,6 +1222,8 @@ impl Runtime {
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
             s.race_organizers.clear();
+            s.race_organizer_words = None;
+            s.race_organizer_pressed = None;
             s.race_seat = None;
             s.race_ghost = None;
             s.race_hold = None;
@@ -1630,6 +1640,22 @@ impl Runtime {
                 shared.borrow_mut().race_organizers = want;
                 Ok(true)
             })?;
+            // `race.organizer_prompt(words)`: the game's own interaction on
+            // each organizer, with these words (nil takes them off). False
+            // where this build cannot make one.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_prompt", move |_, words: Option<String>| {
+                if !crate::game_interaction::supported() {
+                    return Ok(false);
+                }
+                shared.borrow_mut().race_organizer_words = words.filter(|w| !w.trim().is_empty());
+                Ok(true)
+            })?;
+            // `race.organizer_pressed()`: the organizer (its place in
+            // `race.organizers`' list, from 1) whose interaction was pressed
+            // since the last call, or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_pressed", move |_, ()| Ok(shared.borrow_mut().race_organizer_pressed.take()))?;
             // `race.menu({row, ...}, highlight)`: the game's own list menu
             // with these rows (at most 12), the highlight from 1; nil closes
             // it. False when this build cannot show it, or an open failed

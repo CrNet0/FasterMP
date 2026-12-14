@@ -150,6 +150,8 @@ The first six functions below are limited to the named resources. The rest requi
 | `race.menu_ok` | none | Only `race`. False once an open of the game's menu failed. | `race.menu_ok()` |
 | `race.focused` | none | Only `race`. The organizer the player is focused on now (its place in the `race.organizers` list, from 1: the game's interaction or lock-on target, or free aim at them), or nil. | `race.focused()` |
 | `race.prompt` | `words, button?` or nil | Only `race`. The game's own button prompt with these words, on its use button (`"use"`, the default) or the one that focuses on a person (`"focus"`); nil takes it down, and it goes when the resource stops. False where this build cannot show one. | `race.prompt("Browse races")` |
+| `race.organizer_prompt` | `words` | Only `race`. The game's own interaction on each organizer standing, with these words (up to 60 bytes), shown by the game when the player is near and turned to them; nil takes them off. Made again when the game drops one. Boolean: false where this build cannot make one. | `race.organizer_prompt("Browse races")` |
+| `race.organizer_pressed` | none | Only `race`. The organizer (its place in the `race.organizers` list, from 1) whose interaction was pressed since the last call, or nil. | `race.organizer_pressed()` |
 | `race.prompt_pressed` | none | Only `race`. Whether the prompt's button went down since the last call. | `race.prompt_pressed()` |
 | `race.menu_pressed` | none | Only `race`. The game's menu button pressed since the last call while `race.menu` is open: `"up"`, `"down"`, `"accept"` or `"back"`; else nil. | `race.menu_pressed()` |
 | `race.hold` | `bool` | Only `race`. True: the `race.seat` car is held still. Dropped when the resource stops. | `race.hold(true)` |

@@ -2,7 +2,9 @@
 //! for (`race.organizers`), where races are browsed and opened. Each game
 //! makes its own, near its player only: a script's ped, which the shared
 //! population leaves alone (`npcs::ambient`). Held where it stands, unhurt,
-//! deaf to the world, and made again if the game takes it away.
+//! deaf to the world, and made again if the game takes it away. Once held,
+//! each has the game's own interaction with the script's words
+//! (`race.organizer_prompt`), shown by the game as on its own people.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -29,6 +31,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const FOUND_WITHIN: f32 = 3.0;
 /// Left free this long once found, to settle on the ground, then held.
 const SETTLE: Duration = Duration::from_millis(1500);
+/// How long before an interaction the game would not make is tried again.
+const RETRY_PROMPT: Duration = Duration::from_secs(2);
 
 /// One organizer the script asked for: where, facing which way (degrees,
 /// 0 north, counter-clockwise), and who.
@@ -85,9 +89,32 @@ enum State {
     Failed { since: Instant },
 }
 
+/// The game's interaction on an organizer: its id, words, and whether it
+/// read as pressed last frame.
+struct Prompt {
+    id: i32,
+    words: String,
+    down: bool,
+}
+
 struct Organizer {
     want: Want,
     state: State,
+    prompt: Option<Prompt>,
+    tried: Option<Instant>,
+}
+
+impl Organizer {
+    fn new(want: Want) -> Self {
+        Organizer { want, state: State::Away, prompt: None, tried: None }
+    }
+
+    fn take_away(self, m: &Mod) {
+        if let Some(p) = self.prompt {
+            crate::game_interaction::remove(m, p.id);
+        }
+        take_away(m, self.state);
+    }
 }
 
 #[derive(Default)]
@@ -95,6 +122,9 @@ pub(crate) struct Organizers {
     list: Vec<Organizer>,
     made: u32,
     failed: u32,
+    prompts_failed: u32,
+    /// The organizer whose interaction was pressed, until taken.
+    pressed: Option<usize>,
 }
 
 fn distance(a: [f32; 3], b: Vector3) -> f32 {
@@ -102,7 +132,7 @@ fn distance(a: [f32; 3], b: Vector3) -> f32 {
 }
 
 impl Organizers {
-    pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, want: &[Want]) {
+    pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, want: &[Want], words: Option<&str>) {
         if !enabled {
             self.clear(m);
             return;
@@ -110,11 +140,11 @@ impl Organizers {
         // Those no longer asked for go; new ones join.
         let mut kept = Vec::new();
         for o in self.list.drain(..) {
-            if want.contains(&o.want) { kept.push(o) } else { take_away(m, o.state) }
+            if want.contains(&o.want) { kept.push(o) } else { o.take_away(m) }
         }
         for w in want {
             if !kept.iter().any(|o| o.want == *w) {
-                kept.push(Organizer { want: *w, state: State::Away });
+                kept.push(Organizer::new(*w));
             }
         }
         self.list = kept;
@@ -164,6 +194,53 @@ impl Organizers {
                 other => other,
             };
         }
+        self.prompts(m, words);
+    }
+
+    /// Each held organizer's interaction, with these words (none without);
+    /// made again when the game drops it; a press noted once.
+    fn prompts(&mut self, m: &Mod, words: Option<&str>) {
+        for (i, o) in self.list.iter_mut().enumerate() {
+            let ped = match o.state {
+                State::Here { ped, held: true, .. } => Some(ped),
+                _ => None,
+            };
+            if let Some(p) = &o.prompt
+                && (ped.is_none() || words != Some(p.words.as_str()) || !crate::game_interaction::live(m, p.id))
+            {
+                crate::game_interaction::remove(m, p.id);
+                o.prompt = None;
+            }
+            if o.prompt.is_none()
+                && let (Some(ped), Some(w)) = (ped, words)
+                && o.tried.is_none_or(|t| t.elapsed() >= RETRY_PROMPT)
+            {
+                o.tried = Some(Instant::now());
+                match crate::game_interaction::on(m, ped, w) {
+                    Some(id) => o.prompt = Some(Prompt { id, words: w.to_owned(), down: false }),
+                    None => {
+                        self.prompts_failed += 1;
+                        if self.prompts_failed == 1 {
+                            m.log("race: the game's interaction could not be put on an organizer");
+                        }
+                    }
+                }
+            }
+            if let Some(p) = &mut o.prompt {
+                let now = crate::game_interaction::completed(m, p.id);
+                if now && !p.down {
+                    m.log(&format!("race: organizer {} pressed", i + 1));
+                    self.pressed = Some(i);
+                }
+                p.down = now;
+            }
+        }
+    }
+
+    /// The organizer (its place in the list asked for) whose interaction
+    /// was pressed since the last call.
+    pub(crate) fn take_pressed(&mut self) -> Option<usize> {
+        self.pressed.take()
     }
 
     /// Which organizer (its place in the list asked for) the player is
@@ -199,13 +276,23 @@ impl Organizers {
 
     pub(crate) fn clear(&mut self, m: &Mod) {
         for o in self.list.drain(..) {
-            take_away(m, o.state);
+            o.take_away(m);
         }
+        self.pressed = None;
     }
 
     pub(crate) fn report(&self) -> String {
         let here = self.list.iter().filter(|o| matches!(o.state, State::Here { .. })).count();
-        format!("Race organizers: asked {} | here {} | made {} | failed {}", self.list.len(), here, self.made, self.failed)
+        let prompts = self.list.iter().filter(|o| o.prompt.is_some()).count();
+        format!(
+            "Race organizers: asked {} | here {} | made {} | failed {} | interactions {} (failed {})",
+            self.list.len(),
+            here,
+            self.made,
+            self.failed,
+            prompts,
+            self.prompts_failed
+        )
     }
 }
 
