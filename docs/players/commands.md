@@ -115,6 +115,7 @@ commands you don't understand.
 | `peds` | none | Inspect pedestrian handling. |
 | `riders` | none | Inspect NPC riders. |
 | `boats` | none | Show boat diagnostics. |
+| `fight` | `react on`, `react off`, `pair on` or `pair off` | Tests only: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
