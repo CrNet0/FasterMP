@@ -65,7 +65,6 @@ function serverCard(s) {
   const names = s.players.join(", ");
   field("Players", names ? names + (more ? ` +${more} more` : "") : more ? "Names unavailable" : "No players yet");
   field("Online since", new Date(s.since * 1000).toLocaleString());
-  field("Address", s.join, true);
   field("Certificate", s.fingerprint, true);
   const manual = field("Command", command(s), true);
   const summary = element("summary", "", "Player roster");
@@ -211,13 +210,12 @@ const refresh = watchDirectory((listings) => {
   for (const key of cards.keys()) if (!keys.has(key)) cards.delete(key);
   received = true;
   failed = false;
-  byId("status").textContent = "Live · every 15 s";
-  byId("lamp").className = "lamp live";
-  byId("retry").hidden = true;
+  byId("sync").hidden = true;
   updateOptions();
   render();
 }, () => {
   failed = true;
+  byId("sync").hidden = false;
   byId("status").textContent = received ? "Refresh failed · last list" : "Connection failed";
   byId("lamp").className = "lamp error";
   byId("retry").hidden = false;
