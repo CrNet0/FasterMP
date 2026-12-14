@@ -336,6 +336,11 @@ const CRIMINAL: u32 = 0xB94F_C338;
 /// (relationship 0) they lock on and land (2026-12-07: 30, 30, 19 and a
 /// knockout relayed). The game's AI then fights the player (melee combat,
 /// 40 health off): the puppets clear that every tick ([`in_combat`]).
+pub fn make_fightable(m: &Mod, ped: Guid) {
+    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
+}
+
 /// `IS_PED_IN_COMBAT(ped, nobody)` or `IS_PED_IN_MELEE_COMBAT(ped)`.
 pub fn in_combat(m: &Mod, ped: Guid) -> bool {
     combat_read(m, ped).unwrap_or(false)
@@ -404,11 +409,6 @@ pub(crate) fn repair_friend(m: &Mod, ped: Guid) -> u8 {
         if value != Some(want[i]) { changed &= !(1 << i); }
     }
     changed
-}
-
-pub fn make_fightable(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
 }
 
 /// `TASK_GO_STRAIGHT_TO_COORD(ped, struct)`: +0 target, +10h speed (1 walk,
@@ -495,10 +495,29 @@ pub fn ai_melee_damage(m: &Mod, share: Option<f32>) {
     };
 }
 
+/// The bit of `SET_ENTITY_PROOFS(entity, bits, false)` against blows. Checked
+/// live 2026-12-14: a copy left to fight back took 10 a blow without it and
+/// nothing with it, and went on stumbling under ours; what
+/// `APPLY_DAMAGE_TO_PED` takes (a player's relayed hit) still goes through.
+const PROOF_MELEE: i32 = 16;
+
+/// Makes `ped` safe from the game's own blows, or not; its other proofs stay.
+/// Returns whether that changed anything.
+pub fn blow_proof(m: &Mod, ped: Guid, on: bool) -> bool {
+    let Some(now) = m.call(n::_GET_ENTITY_PROOFS, &Args::new().guid(ped)).map(|r| r.int()) else { return false };
+    let want = if on { now | PROOF_MELEE } else { now & !PROOF_MELEE };
+    want != now && m.call(n::SET_ENTITY_PROOFS, &Args::new().guid(ped).int(want).bool(false)).is_some()
+}
+
 /// Whether `CRIMINAL` peds (the puppets, see [`make_fightable`]) can hurt
 /// `ped`. A replayed swing is a real game punch: with only the AI melee
 /// modifier at 0 one took 50 health (2026-12-07, 70 to 15 with a relayed
-/// hit of 5). With this off the relayed hits alone count (5 a hit).
+/// hit of 5).
+///
+/// Off only while one is replayed ([`crate::combat::copy_swings`]): the game
+/// pairs no fight with a ped that cannot hurt the player. It took shoves
+/// without stumbling and the blows never followed, in whichever group was
+/// named here, and in no other (6 groups, fresh copies, live 2026-12-14).
 pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) {
     m.call(
         n::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP,

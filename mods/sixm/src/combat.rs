@@ -188,6 +188,7 @@ pub fn reset() {
 pub fn disconnected(m: &Mod) {
     if combat().weather.release() { world::set_weather(m, 0); }
     world::ai_melee_damage(m, None);
+    end_blow_proof(m);
     let prior = combat().wanted_before.take();
     if let Some(level) = prior {
         world::set_max_wanted(m, level);
@@ -647,6 +648,32 @@ impl LocalWeather {
     }
 }
 
+/// The player ped we made safe from the game's own blows in free roam: copies
+/// fight back by themselves, and only their players' hits count.
+static BLOW_PROOF: std::sync::Mutex<Option<Guid>> = std::sync::Mutex::new(None);
+
+/// Takes it back: the story's people and the game alone hurt as ever.
+fn end_blow_proof(m: &Mod) {
+    if let Some(ped) = BLOW_PROOF.lock().ok().and_then(|mut p| p.take()) { world::blow_proof(m, ped, false); }
+}
+
+/// In the story, where the player is not blow-proof:
+/// the local player a copy's replayed swing must not hurt, since when.
+static SWUNG_AT: std::sync::Mutex<Option<(Guid, Instant)>> = std::sync::Mutex::new(None);
+
+/// A copy is about to swing for real here: only its player's own hits count.
+pub(crate) fn copy_swings(m: &Mod, me: Option<Guid>) {
+    let Some(me) = me.filter(|_| crate::story::active(m)) else { return };
+    if let Ok(mut s) = SWUNG_AT.lock() { *s = Some((me, Instant::now())); }
+    world::puppets_can_hurt(m, me, false);
+}
+
+/// Puts it back soon after: the player can fight nobody who cannot hurt them.
+fn copy_swing_over(m: &Mod) {
+    let over = SWUNG_AT.lock().ok().and_then(|mut s| s.take_if(|(_, at)| at.elapsed() >= crate::puppets::SWING_HOLD));
+    if let Some((me, _)) = over { world::puppets_can_hurt(m, me, true); }
+}
+
 /// Keeps this game's clock, weather and ambient in step with the server's.
 fn apply_world(m: &Mod, view: &View) {
     // Not while the game loads (a connection made at the loading screen
@@ -655,18 +682,12 @@ fn apply_world(m: &Mod, view: &View) {
     if !world::screen_faded_in(m) {
         return;
     }
+    copy_swing_over(m);
     // The story has its own AI, police, clock and weather.
     if crate::story::active(m) {
+        end_blow_proof(m);
         if combat().weather.release() { world::set_weather(m, 0); }
-        let mut c = combat();
-        c.applied = None;
-        if c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
-            c.ai_damage_off_at = Some(Instant::now());
-            drop(c);
-            if let Some(player) = game::player_ped(m) {
-                world::puppets_can_hurt(m, player, false);
-            }
-        }
+        combat().applied = None;
         return;
     }
     // Only players' hits do damage while connected (see the module's doc).
@@ -683,9 +704,9 @@ fn apply_world(m: &Mod, view: &View) {
                 combat().wanted_before = Some(before);
             }
             world::set_max_wanted(m, 0);
-            // Set again each time: a respawn gives a new player ped.
-            if let Some(player) = game::player_ped(m) {
-                world::puppets_can_hurt(m, player, false);
+            // Again each time: a respawn gives a new player ped.
+            if let Some(player) = game::player_ped(m) && world::blow_proof(m, player, true) {
+                if let Ok(mut p) = BLOW_PROOF.lock() { *p = Some(player); }
             }
         }
     }

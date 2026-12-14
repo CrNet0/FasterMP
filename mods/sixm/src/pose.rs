@@ -585,6 +585,7 @@ fn learned(skeleton: usize, frame: usize, map: usize, bones: &Bones, run: impl F
 /// Before the mod unloads: the title's entries as they were, and time for
 /// the threads in ours to leave.
 pub fn unhook() {
+    if let Ok(mut s) = SENDS.lock() { s.clear(); }
     if let Ok(mut t) = TARGETS.write() {
         *t = None;
     }
@@ -853,6 +854,7 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
 pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     crate::anim::tidy(m);
     if OFF.load(Ordering::Acquire) {
+        if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
     }
     let mut learning = LEARNING.read().ok().and_then(|l| l.clone()).unwrap_or_default();
@@ -888,6 +890,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     if let Ok(mut l) = LEARNING.write() { *l = Some(learning) }
     let old = TARGETS.read().ok().and_then(|t| t.clone()).unwrap_or_default();
     let mut new = HashMap::new();
+    let mut usable = Vec::new();
     let players = view.poses.iter().map(|(id, p)| (*id, p, false));
     let npcs = view.object_poses.iter().map(|(id, p)| (*id, p, true));
     for (id, (seq, bytes, at), npc) in players.chain(npcs) {
@@ -900,6 +903,8 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
             view.players.contains_key(&id).then(|| puppets::pose_body(id, *at)).flatten()
         };
         let Some(ped) = ped else { continue };
+        // The game plays the hit we gave it; its player's bones come after.
+        let reacting = !npc && puppets::shows_hit(id);
         let Some(skeleton) = pool::with_skeleton(ped, |s| s) else { continue };
         let now = Instant::now();
         let Some((model, shared, print, body)) = unwire(bytes) else { continue };
@@ -911,7 +916,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         };
         let rig = (model, shared, print);
         let compatible = same_rig(m, ped, model, shared, print);
-        if let Some(allowed) = player_clips(npc, compatible, &clips) {
+        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
             crate::anim::drive(m, id, ped, allowed, *at);
         }
         if !compatible { continue }
@@ -929,17 +934,29 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
                 Target { ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
             }
         };
-        new.insert(skeleton, target);
+        if !npc { usable.push((id,ped,*at)); }
+        if !reacting { new.insert(skeleton, target); }
     }
-    if (sending || !new.is_empty()) && !hook() {
+    if (sending || !new.is_empty() || !usable.is_empty()) && !hook() {
+        if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
     }
+    if let Ok(mut s) = SENDS.lock() { *s = usable; }
     if let Ok(mut t) = TARGETS.write() {
         *t = Some(new);
     }
 }
 
+/// The players whose own movements arrive.
+static SENDS: std::sync::Mutex<Vec<(u32,Guid,Instant)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn sends(id: u32, ped: Guid) -> bool {
+    !OFF.load(Ordering::Acquire) && SENDS.lock().is_ok_and(|s| s.iter().any(|&(who,g,at)|
+        who == id && g == ped && at.elapsed().as_millis() <= STALE_MS))
+}
+
 pub fn forget_player(id: u32) {
+    if let Ok(mut s) = SENDS.lock() { s.retain(|x| x.0 != id); }
     if let Ok(mut cache) = TARGETS.write() && let Some(targets) = cache.as_mut() {
         targets.retain(|_, t| t.npc || t.player != id);
     }

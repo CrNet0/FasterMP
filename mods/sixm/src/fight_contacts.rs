@@ -1,11 +1,21 @@
 //! Per-owner contact windows. No timers or extra delivery on the network.
 use super::*;
 const WINDOW: Duration = Duration::from_millis(400);
+/// A blow's samples come together; it goes out soon, so that the one hit
+/// reacts to this blow and not to the next.
+const BLOW: Duration = Duration::from_millis(120);
+/// The game keeps one melee action for a whole combo. Its blows are told
+/// apart by the pause between them (540 ms and more, live 2026-12-14).
+pub(super) const PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(super) struct Contacts {
     action: Option<u64>,
     sent: bool,
+    pub(super) seen: bool,
+    interrupted: bool,
+    wait_fall: bool,
+    last: Option<Instant>,
     melee: Option<Sum>,
     car: Option<Sum>,
 }
@@ -52,40 +62,81 @@ fn drain(slot: &mut Option<Sum>, hits: &mut Vec<Impact>) -> bool {
 }
 
 impl Contacts {
-    pub(super) fn tick(
-        &mut self,
-        now: Instant,
-        action: Option<u64>,
-        hp: i32,
-        sample: Option<Impact>,
-        hits: &mut Vec<Impact>,
-    ) {
+    pub(super) fn missing(&mut self) {
+        self.interrupted |= self.last.is_some();
+        self.wait_fall = false;
+    }
+
+    pub(super) fn finish_frame(&mut self, now: Instant, action: Option<u64>, hp: i32, hits: &mut Vec<Impact>) {
+        if !std::mem::take(&mut self.seen) { self.missing(); }
+        self.record(now, action, hp, None, false, hits);
+    }
+
+    #[cfg(test)]
+    fn tick(&mut self, now: Instant, action: Option<u64>, hp: i32, sample: Option<Impact>, hits: &mut Vec<Impact>) {
+        self.record(now, action, hp, sample, false, hits);
+    }
+
+    // Return true exactly when a new player melee reaction starts.
+    pub(super) fn record(&mut self, now: Instant, action: Option<u64>, hp: i32,
+        sample: Option<Impact>, eligible: bool, hits: &mut Vec<Impact>) -> bool {
         if hp <= 0 {
             *self = Self::default();
-            return;
+            return false;
         }
-        let due = |s: &Sum| now.saturating_duration_since(s.at) >= WINDOW || s.hit.damage >= hp;
+        let mut start = false;
         if self.action != action {
             drain(&mut self.melee, hits);
             self.action = action;
             self.sent = false;
+            self.last = None;
+            self.interrupted = false;
+            self.wait_fall = false;
         }
-        if self.car.as_ref().is_some_and(due) {
+        let age = |s: &Sum| now.saturating_duration_since(s.at);
+        if self.car.as_ref().is_some_and(|s| age(s) >= WINDOW || s.hit.damage >= hp) {
             drain(&mut self.car, hits);
         }
-        if self.melee.as_ref().is_some_and(due) {
-            self.sent |= drain(&mut self.melee, hits);
-        }
-        if let Some(i) = sample.filter(|i| i.damage > 0 || (i.damage == 0 && i.ragdoll && i.kind == ImpactKind::Melee)) {
+        if self.melee.as_ref().is_some_and(|s| s.hit.damage == 0 && s.at != now) { self.melee = None; }
+        let horizon = Duration::from_millis(250);
+        if let Some(i) = sample.filter(|i| i.damage >= 0) {
             match i.kind {
-                ImpactKind::Vehicle => add(&mut self.car, now, i, hp),
-                ImpactKind::Melee if action.is_some() && !self.sent => {
-                    add(&mut self.melee, now, i, hp)
+                ImpactKind::Melee if action.is_some() && i.damage > 0 => {
+                    let quiet = self.last.is_some_and(|at| now.saturating_duration_since(at) >= PAUSE);
+                    if quiet && !self.interrupted {
+                        drain(&mut self.melee, hits);
+                        self.sent = false;
+                    }
+                    self.last = Some(now);
+                    if !self.sent && !self.interrupted && self.melee.as_ref().is_none_or(|s| age(s) < BLOW) {
+                        start = self.melee.as_ref().is_none_or(|s| s.hit.damage == 0);
+                        if start { self.wait_fall = eligible; }
+                        add(&mut self.melee, now, i, hp);
+                    } else if i.ragdoll && self.wait_fall
+                        && let Some(s) = self.melee.as_mut().filter(|s| age(s) <= horizon)
+                    {
+                        // A simultaneous late loss is outside the damage sum;
+                        // still attach its confirmed fall to the pending blow.
+                        s.hit.ragdoll = true;
+                        s.hit.impulse = i.impulse;
+                    }
                 }
-                ImpactKind::Melee if action.is_none() => hits.push(i),
-                ImpactKind::Melee => (),
-                _ => hits.push(i),
+                ImpactKind::Melee if i.damage == 0 && i.ragdoll && action.is_some() && !self.sent && !self.interrupted => {
+                    if self.wait_fall && self.melee.as_ref().is_some_and(|s| age(s) <= horizon) {
+                        add(&mut self.melee, now, i, hp);
+                    } else if self.last.is_none() && self.melee.is_none() {
+                        // Only a same-tick leading proposal can accompany a first loss.
+                        add(&mut self.melee, now, i, hp);
+                    }
+                }
+                _ if i.damage == 0 => (),
+                ImpactKind::Vehicle => add(&mut self.car, now, i, hp),
+                _ => { start = i.kind == ImpactKind::Melee; hits.push(i); }
             }
+        }
+        if self.melee.as_ref().is_some_and(|s| (s.hit.damage > 0 && s.hit.ragdoll)
+            || age(s) >= if self.wait_fall { horizon } else { BLOW }) {
+            self.sent |= drain(&mut self.melee, hits);
         }
         let total = self
             .melee
@@ -96,6 +147,7 @@ impl Contacts {
             self.sent |= drain(&mut self.melee, hits);
             drain(&mut self.car, hits);
         }
+        start
     }
 }
 
@@ -145,11 +197,84 @@ mod tests {
         assert_eq!(
             out,
             [
+                hit(ImpactKind::Melee, 12),
                 hit(ImpactKind::Vehicle, 40),
-                hit(ImpactKind::Melee, 40),
                 hit(ImpactKind::Vehicle, 12)
             ]
         );
+    }
+    #[test]
+    fn every_blow_of_a_combo_counts_once() {
+        let t = Instant::now();
+        let mut c = Contacts::default();
+        let mut out = Vec::new();
+        for (ms, damage) in [(0, 13), (10, 1), (640, 13), (1400, 9), (1950, 30)] {
+            c.tick(t + Duration::from_millis(ms), Some(1), 200, Some(hit(ImpactKind::Melee, damage)), &mut out);
+            if ms != 0 { c.tick(t + Duration::from_millis(ms + 120), Some(1), 200, None, &mut out); }
+        }
+        assert_eq!(out.iter().map(|h| h.damage).collect::<Vec<_>>(), [14, 13, 9, 30]);
+    }
+    #[test]
+    fn fall_is_part_of_one_positive_hit() {
+        for delay in [125, 250, 251] {
+            let t = Instant::now();
+            let mut c = Contacts::default();
+            let mut out = Vec::new();
+            let loss = hit(ImpactKind::Melee, 9);
+            c.record(t, Some(2), 80, Some(loss), true, &mut out);
+            c.tick(t + BLOW, Some(2), 80, None, &mut out);
+            assert!(out.is_empty());
+            let mut fall = hit(ImpactKind::Melee, 0);
+            fall.ragdoll = true;
+            c.tick(t + Duration::from_millis(delay), Some(2), 80, Some(fall), &mut out);
+            assert_eq!(out.len(), 1);
+            assert_eq!((out[0].damage,out[0].ragdoll), (9,delay <= 250));
+            c.tick(t + Duration::from_millis(320), Some(2), 80, Some(loss), &mut out);
+            c.tick(t + Duration::from_millis(340), None, 80, None, &mut out);
+            assert_eq!(&out[1..], &[loss]);
+        }
+    }
+
+    #[test]
+    fn late_loss_carries_fall_without_inflating_damage() {
+        let t = Instant::now();
+        let mut c = Contacts::default();
+        let mut out = Vec::new();
+        let mut i = hit(ImpactKind::Melee, 8);
+        c.record(t, Some(1), 80, Some(i), true, &mut out);
+        i.ragdoll = true;
+        c.record(t+BLOW, Some(1), 80, Some(i), true, &mut out);
+        assert_eq!(out,[i]);
+    }
+
+    #[test]
+    fn confirmed_fatal_second_blow_does_not_wait() {
+        let t = Instant::now();
+        let mut c = Contacts::default();
+        let mut out = Vec::new();
+        let i = hit(ImpactKind::Melee, 8);
+        c.record(t,Some(1),16,Some(i),true,&mut out);
+        c.seen = true;
+        c.finish_frame(t+BLOW,Some(1),16,&mut out);
+        let now = t + Duration::from_millis(540);
+        c.seen = true;
+        c.record(now,Some(1),8,Some(i),false,&mut out);
+        assert_eq!(out,[i,i]);
+        c.finish_frame(now,Some(1),8,&mut out);
+        assert_eq!(out.len(),2);
+    }
+
+    #[test]
+    fn pause_is_since_the_last_positive_sample() {
+        let t = Instant::now();
+        let mut c = Contacts::default();
+        let mut out = Vec::new();
+        for (ms, first) in [(0,true),(199,false),(399,true)] {
+            assert_eq!(c.record(t+Duration::from_millis(ms),Some(1),80,Some(hit(ImpactKind::Melee,8)),true,&mut out),first);
+        }
+        assert_eq!(out.len(),1);
+        c.tick(t+Duration::from_millis(400),None,80,None,&mut out);
+        assert_eq!(out.len(),2);
     }
     #[test]
     fn vehicle_attribution_precedes_swing_and_shot_and_flushes_lethal_once() {
@@ -171,6 +296,7 @@ mod tests {
         let mut c = Contacts::default();
         let mut out = Vec::new();
         c.tick(now, Some(9), 20, Some(hit(ImpactKind::Melee, 8)), &mut out);
+        c.missing();
         c.tick(now + WINDOW, Some(9), 20, None, &mut out);
         c.tick(now + WINDOW, Some(9), 20, Some(hit(ImpactKind::Melee, 8)), &mut out);
         c.tick(now + WINDOW, None, 20, None, &mut out);
