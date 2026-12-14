@@ -464,6 +464,21 @@ local function fits_menu(desk)
     return #desk.races <= MENU_ROWS
 end
 
+-- Browsing in the game's menu, but the organizer's races no longer fit it
+-- (more saved while it was open): on in sixm's panel instead, which takes
+-- the keys.
+local function to_panel()
+    local b = browsing
+    if not b or not b.native or fits_menu(b.desk) then return end
+    if b.shown then pcall(race.menu, nil) end
+    if tipped then
+        tipped = nil
+        if notices then pcall(ui.game_notice, "tip", "", nil) end
+    end
+    b.native, b.shown, b.lit = false, nil, nil
+    input.capture(true)
+end
+
 -- What can be done with a race from its organizer, now.
 local function verb_for(name)
     return if lobby == name then "join" elseif lobby then nil else "start"
@@ -730,7 +745,7 @@ local function place_organizers()
         for _, d in desks do
             if flat(d, was) <= 0.1 then browsing.desk = d end
         end
-        if not browsing.desk then stop_browsing() end
+        if not browsing.desk then stop_browsing() else to_panel() end
     end
     if organizing then
         local list = {}

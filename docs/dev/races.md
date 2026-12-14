@@ -36,7 +36,8 @@ The server. Races are the bundled `race` resource ([server](../../apps/sixm-serv
 - A host can stop, replace or edit it like any resource. Saved races live in its `store.json` (`races`,
   and `tracks` from the first version), so they outlast restarts. Races that come with the server are in
   [`races.luau`](../../apps/sixm-server/resources/race/races.luau) (`BUNDLED_RACES`, stored as `/race
-  save` stores them; today Gellhorn Raceway's, `gellhorn`): one saved under the same name replaces it,
+  save` stores them; today Gellhorn Raceway's, `gellhorn`): they come after the host's own and never
+  count against the 16; `/race list`, the map and opening are the same 16. One saved under the same name replaces it,
   and `/race delete` keeps it deleted on that server (`races` holds the name as false).
 - Its rules can be tested without the game ([tests](../../crates/sixm-script/tests/race.rs)).
 
@@ -64,7 +65,10 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    (a script's ped, which the shared population leaves alone). Its id never comes back from
    `CREATE_PED`, so it is the one new ped of that model within 1.5 m of the spot that belongs to this
    script and is no other part of sixm's (another player's copy, a shared person); with two that could
-   be, neither is touched and that organizer is left out. It frees it to settle, then freezes it,
+   be, neither is touched and that organizer is left out. The host keeps them in the order of the
+   script's list, which is how the script numbers them, and drops a press from before the list
+   changed. A person still on the way when their organizer is no longer wanted (or the resource
+   stops) is looked out for and removed when they come, for up to 6 s. It frees it to settle, then freezes it,
    unhurt and deaf to the world; it goes past 160 m. The organizer is then the race's marker: its blip
    (the race look, an `organizer` mark: "Race: airport", or "Races: 2" for a shared one) is on the
    person, and nothing stands on the ground at the start. A race without an organizer, or a host that
@@ -81,7 +85,9 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    goes as with the game's own people instead: near them, the game's prompt to focus on them (the aim
    button); focused, "Browse races" on its use button, which opens their races in the game's list menu
    (up to 12; an organizer with more lists them all in sixm's panel), chosen with its menu buttons (or
-   the arrows, Enter and Esc; a press read both ways within 0.15 s counts once), the chosen one's details in
+   the arrows, Enter and Esc; a press read both ways within 0.15 s counts once, and none while chat
+   or another of sixm's pages has the keyboard; a list that grows past 12 while open goes on in
+   sixm's panel), the chosen one's details in
    the game's tip. The game keeps its keys. Where any of that is missing or fails, it is sixm's panel.
    Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
    the server checks the sender is within 70 m of that start or of its organizer, wherever they stand,

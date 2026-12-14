@@ -1396,9 +1396,37 @@ fn a_hosts_own_races_come_before_the_ones_that_came_with_the_server() {
     let shown: Vec<String> = serde_json::from_value(shown).unwrap();
     assert_eq!(shown.len(), 16);
     assert!(shown.iter().all(|n| n.starts_with('z')), "{shown:?}");
+    // The list and opening are the same 16: the one that came with the
+    // server, not on the map, is in neither.
+    assert!(!last_said(&vm, 1).contains("gellhorn"), "{}", last_said(&vm, 1));
+    vm.load("p", "at(1, -6723, 2211)").unwrap();
+    open(&vm, 1, "gellhorn");
+    assert_eq!(last_said(&vm, 1), "There is no race by that name.");
     // The one that came with the server doesn't stop them changing their own.
     run(&vm, 1, "edit z01");
     run(&vm, 1, "time 21:00");
     run(&vm, 1, "save");
     assert_eq!(vm.eval("return saved.races.z01.hour").unwrap(), json!(21));
+}
+
+#[test]
+fn an_organizers_list_that_outgrows_the_games_menu_moves_to_the_panel() {
+    let vm = client_with(true, MENU_CLIENT);
+    tell(&vm, "race:starts", &[races_at_one_organizer(12), json!(false)]);
+    vm.load("p", "pos = {x=6, y=46, z=0}").unwrap();
+    frame(&vm, 1.0);
+    vm.load("p", "pressed_on = 1").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return {#menus[1].rows, captured}").unwrap(), json!([12, false]));
+    // A thirteenth saved while it is open: the menu closes, the panel lists all.
+    tell(&vm, "race:starts", &[races_at_one_organizer(13), json!(false)]);
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return {menus[#menus].rows == nil, #menus, captured, #hud}").unwrap(), json!([true, 2, true, 19]));
+    // And the game's menu is still there for the next organizer that fits it.
+    tell(&vm, "race:starts", &[races_at_one_organizer(3), json!(false)]);
+    vm.load("p", "keys = {escape = true}").unwrap();
+    frame(&vm, 4.0);
+    vm.load("p", "keys = {} pressed_on = 1").unwrap();
+    frame(&vm, 5.0);
+    assert_eq!(vm.eval("return #menus[#menus].rows").unwrap(), json!(3));
 }

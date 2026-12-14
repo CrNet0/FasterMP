@@ -809,7 +809,17 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             {
                 s.race_prompt_pressed = true;
             }
-            if let Some(b) = crate::list_menu::pressed(m) {
+            // The menu's buttons are the game's: while chat or another of
+            // sixm's pages has the keyboard, what is typed there is not for it.
+            let elsewhere = s.text_switched
+                || s.typist().is_some_and(|t| t != crate::race::RESOURCE)
+                || s.covered(crate::race::RESOURCE)
+                || crate::console::is_open()
+                || crate::menu::is_open()
+                || crate::nui::captures_game_input();
+            if let Some(b) = crate::list_menu::pressed(m)
+                && !elsewhere
+            {
                 s.race_menu_pressed = Some(b);
             }
             for ask in std::mem::take(&mut s.race_menu) {
@@ -1653,7 +1663,14 @@ impl Runtime {
             vm.function("race", "organizers", move |_, list: Table| {
                 let want = crate::race_organizers::parse(&list)?;
                 if !supported { return Ok(false); }
-                shared.borrow_mut().race_organizers = want;
+                let mut sh = shared.borrow_mut();
+                // A press not yet read is the old list's number: dropped
+                // when the list changes.
+                if sh.race_organizers != want {
+                    sh.race_organizer_pressed = None;
+                    sh.race_organizer_states.clear();
+                }
+                sh.race_organizers = want;
                 Ok(true)
             })?;
             // `race.organizer_prompt(words)`: the game's own interaction on

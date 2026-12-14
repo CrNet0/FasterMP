@@ -111,17 +111,52 @@ impl Organizer {
         Organizer { want, state: State::Away, prompt: None, tried: None, prompt_failed: false }
     }
 
-    fn take_away(self, m: &Mod) {
+    /// Gone from the list: its person and interaction removed. A person
+    /// still on the way is given back, to be looked out for and removed
+    /// when they come.
+    fn take_away(self, m: &Mod) -> Option<Orphan> {
         if let Some(p) = self.prompt {
             crate::game_interaction::remove(m, p.id);
         }
-        take_away(m, self.state);
+        match self.state {
+            State::Asked { before, since } => Some(Orphan { want: self.want, before, since }),
+            state => {
+                take_away(m, state);
+                None
+            }
+        }
     }
+}
+
+/// A person asked for whose organizer is no longer wanted: removed once they
+/// come, or forgotten after `FIND_FOR`.
+struct Orphan {
+    want: Want,
+    before: HashSet<Guid>,
+    since: Instant,
+}
+
+/// The list in the order asked for, each one already there kept (the first
+/// with that place, once): the list, those no longer asked for, and whether
+/// any organizer's place in it changed.
+fn arrange(old: Vec<Organizer>, want: &[Want]) -> (Vec<Organizer>, Vec<Organizer>, bool) {
+    let before: Vec<Want> = old.iter().map(|o| o.want).collect();
+    let mut left: Vec<Option<Organizer>> = old.into_iter().map(Some).collect();
+    let mut list = Vec::with_capacity(want.len());
+    for w in want {
+        let found = left.iter_mut().find(|o| o.as_ref().is_some_and(|o| o.want == *w)).and_then(Option::take);
+        list.push(found.unwrap_or_else(|| Organizer::new(*w)));
+    }
+    let gone: Vec<Organizer> = left.into_iter().flatten().collect();
+    let changed = before.len() != want.len() || before.iter().zip(want).any(|(a, b)| a != b);
+    (list, gone, changed)
 }
 
 #[derive(Default)]
 pub(crate) struct Organizers {
     list: Vec<Organizer>,
+    /// People asked for whose organizer went before they came.
+    orphans: Vec<Orphan>,
     made: u32,
     failed: u32,
     prompts_failed: u32,
@@ -137,26 +172,31 @@ impl Organizers {
     pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, want: &[Want], words: Option<&str>) {
         if !enabled {
             self.clear(m);
+            self.orphans(m);
             return;
         }
-        // Those no longer asked for go; new ones join.
-        let mut kept = Vec::new();
-        for o in self.list.drain(..) {
-            if want.contains(&o.want) { kept.push(o) } else { o.take_away(m) }
+        // In the order asked for, as the script numbers them: those no longer
+        // asked for go, new ones join. A press is the script's number for
+        // one, so one from before a change is dropped.
+        let (list, gone, changed) = arrange(std::mem::take(&mut self.list), want);
+        self.list = list;
+        if changed {
+            self.pressed = None;
         }
-        for w in want {
-            if !kept.iter().any(|o| o.want == *w) {
-                kept.push(Organizer::new(*w));
+        for o in gone {
+            if let Some(orphan) = o.take_away(m) {
+                self.orphans.push(orphan);
             }
         }
-        self.list = kept;
+        self.orphans(m);
         if self.list.is_empty() {
             return;
         }
         let Some(me) = game::player_ped(m).and_then(|p| game::coords(m, p)) else { return };
         // One request in flight at a time: two near each other could not be
         // told apart.
-        let mut asking = self.list.iter().any(|o| matches!(o.state, State::Asked { .. }));
+        let mut asking = !self.orphans.is_empty() || self.list.iter().any(|o| matches!(o.state, State::Asked { .. }));
+        let held = self.held();
         for o in &mut self.list {
             let gap = distance(o.want.at, me);
             o.state = match std::mem::replace(&mut o.state, State::Away) {
@@ -177,7 +217,7 @@ impl Organizers {
                     }
                     None => State::Away,
                 },
-                State::Asked { before, since } => match find(m, &o.want, &before) {
+                State::Asked { before, since } => match find(m, &o.want, &before, &held) {
                     Found::One(ped) => {
                         settle(m, ped, o.want.heading);
                         self.made += 1;
@@ -204,6 +244,32 @@ impl Organizers {
             };
         }
         self.prompts(m, words);
+    }
+
+    /// The people standing as organizers now.
+    fn held(&self) -> HashSet<Guid> {
+        self.list.iter().filter_map(|o| if let State::Here { ped, .. } = o.state { Some(ped) } else { None }).collect()
+    }
+
+    /// People asked for whose organizer went: removed as they come.
+    fn orphans(&mut self, m: &Mod) {
+        if self.orphans.is_empty() {
+            return;
+        }
+        let held = self.held();
+        self.orphans.retain(|o| match find(m, &o.want, &o.before, &held) {
+            Found::One(ped) => {
+                world::delete(m, ped, false);
+                m.log(&format!("race: removed an organizer that came after it was no longer wanted, at {:?}", o.want.at));
+                false
+            }
+            Found::Unsure(n) => {
+                // Not certain which: none is touched.
+                m.log(&format!("race: {n} people could be an organizer no longer wanted at {:?}: left", o.want.at));
+                false
+            }
+            Found::None => o.since.elapsed() <= FIND_FOR,
+        });
     }
 
     /// Each held organizer's interaction, with these words (none without);
@@ -297,8 +363,10 @@ impl Organizers {
     }
 
     pub(crate) fn clear(&mut self, m: &Mod) {
-        for o in self.list.drain(..) {
-            o.take_away(m);
+        for o in std::mem::take(&mut self.list) {
+            if let Some(orphan) = o.take_away(m) {
+                self.orphans.push(orphan);
+            }
         }
         self.pressed = None;
     }
@@ -307,9 +375,10 @@ impl Organizers {
         let here = self.list.iter().filter(|o| matches!(o.state, State::Here { .. })).count();
         let prompts = self.list.iter().filter(|o| o.prompt.is_some()).count();
         format!(
-            "Race organizers: asked {} | here {} | made {} | failed {} | interactions {} (failed {})",
+            "Race organizers: asked {} | here {} | on the way, no longer wanted {} | made {} | failed {} | interactions {} (failed {})",
             self.list.len(),
             here,
+            self.orphans.len(),
             self.made,
             self.failed,
             prompts,
@@ -351,11 +420,11 @@ enum Found {
 /// by this script and by no other part of sixm (another player's copy, the
 /// shared people, a spawned one). Only when exactly one is: a passer-by is
 /// never this script's, and two that could be are both left alone.
-fn find(m: &Mod, w: &Want, before: &HashSet<Guid>) -> Found {
+fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>) -> Found {
     let Some(now) = crate::pool::ped_snapshot() else { return Found::None };
     let candidates: Vec<Guid> = now
         .into_iter()
-        .filter(|g| !before.contains(g))
+        .filter(|g| !before.contains(g) && !held.contains(g))
         .filter(|&g| {
             world::model_of(m, g) == Some(w.model)
                 && game::coords(m, g).is_some_and(|c| distance(w.at, c) <= FOUND_WITHIN)
@@ -400,6 +469,28 @@ fn take_away(m: &Mod, state: State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spot(x: f32) -> Want {
+        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL }
+    }
+
+    #[test]
+    fn the_organizers_keep_the_order_asked_for() {
+        let mut old = vec![Organizer::new(spot(1.0)), Organizer::new(spot(2.0))];
+        old[1].state = State::Failed { since: Instant::now() };
+        // A race saved that sorts first: a new one in front.
+        let (list, gone, changed) = arrange(old, &[spot(0.0), spot(1.0), spot(2.0)]);
+        let at: Vec<f32> = list.iter().map(|o| o.want.at[0]).collect();
+        assert_eq!(at, [0.0, 1.0, 2.0]);
+        assert!(matches!(list[2].state, State::Failed { .. }), "each keeps its own state");
+        assert!(gone.is_empty());
+        assert!(changed);
+        // One goes: the rest close up; the same list again changes nothing.
+        let (list, gone, changed) = arrange(list, &[spot(0.0), spot(2.0)]);
+        assert_eq!((list.len(), gone.len(), gone[0].want.at[0], changed), (2, 1, 1.0, true));
+        let (_, gone, changed) = arrange(list, &[spot(0.0), spot(2.0)]);
+        assert!(gone.is_empty() && !changed);
+    }
 
     #[test]
     fn an_organizer_is_ready_only_standing_with_its_interaction() {

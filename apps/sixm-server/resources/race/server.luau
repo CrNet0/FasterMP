@@ -212,12 +212,23 @@ local function race_names()
     return own
 end
 
+-- The races players can see and open: the first MAX_RACES of `race_names`,
+-- the ones on the map. By name, to true.
+local function shown_names()
+    local names, shown = {}, {}
+    for _, name in race_names() do
+        if #names >= MAX_RACES then break end
+        table.insert(names, name)
+        shown[name] = true
+    end
+    return names, shown
+end
+
 -- Each saved race's start line, for the map, to one player or everyone.
 local function send_starts(to)
     local list = {}
     local all = saved_races()
-    for _, name in race_names() do
-        if #list >= MAX_RACES then break end
+    for _, name in shown_names() do
         local def = all[name]
         local p = def.points[1]
         -- The start line, then where its organizer stands and what to show
@@ -622,7 +633,8 @@ end)
 -- it, or join it if it is the one open.
 net.on("race:open", function(src, name)
     if type(name) ~= "string" then return end
-    local def = saved_races()[name]
+    local _, shown = shown_names()
+    local def = if shown[name] then saved_races()[name] else nil
     if not def then return tell(src, "There is no race by that name.") end
     local p = player(src)
     if not present(p) or (flat(p.pos, def.points[1]) > START_REACH + SLACK
@@ -899,7 +911,7 @@ function commands.delete(src, args)
 end
 
 function commands.list(src)
-    local names = race_names()
+    local names = shown_names()
     tell(src, if #names > 0 then "Races: " .. table.concat(names, ", ") .. ". Go to one's start on the map to open it."
         else "No races yet. An admin makes one with /race new <name>.")
 end
