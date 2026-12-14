@@ -192,11 +192,12 @@ pub(crate) fn shot(hop: &Hop, phase: &Phase, t: Duration, heading: f32) -> Shot 
                 }
             } else {
                 // A cut up a step at a time, drifting up within each, the top
-                // too: the drop's mirror, which looked better (2026-12-14).
+                // too, as the drop drifts down (2026-12-14). Less than the
+                // drop's 10%: 6% looked better going up.
                 let into = (s - ease) / step;
                 let i = (into as usize).min(top);
                 let within = (into - i as f32).clamp(0.0, 1.0);
-                down(above(at, steps[i] * (1.0 + 0.1 * within)))
+                down(above(at, steps[i] * (1.0 + 0.06 * within)))
             }
         }
         Phase::Travel { from, to } => {
@@ -816,7 +817,7 @@ mod tests {
         // It drifts up through the top step as the drop drifts down through
         // its last, and holds where that left it.
         let end = shot(&LONG, &rise(), EASE_UP + STEP * 4, 1.0);
-        assert!((end.pos[2] - (30.0 + LONG.steps[3] * 1.1)).abs() < 0.5);
+        assert!((end.pos[2] - (30.0 + LONG.steps[3] * 1.06)).abs() < 0.5);
         let later = shot(&LONG, &rise(), EASE_UP + STEP * 9, 1.0);
         assert!((later.pos[2] - end.pos[2]).abs() < 0.01);
         assert!(
