@@ -38,7 +38,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/goto` | `#id` | **Admin:** visit a non-admin in main Free Roam. |
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
 | `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
-| `/zone` | `[number]` | Show or change zone (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
+| `/zone` | `[#id] [number]` | **Admin:** show your zone or move yourself or a player by number (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
 | `/tp` | `#id` or `name` | Teleport near a visible player. |
 | `/tpwp` | none | Travel to your marker on the pause map. See [map marker and meeting friends](#map-marker-and-meeting-friends). |
 | `/meet` | `[#id, go or off]` | Invite everyone in free roam, or one player, to your marker; accept or decline. |
@@ -89,7 +89,7 @@ apply, including permissions on commands sent through `execute`.
 | `rebinds` | none | Open bindings. |
 | `bind` | `[action key]` | List bindings or save a keyboard change. See [action IDs](playing.md). |
 | `ui` | `size [percent]` | Check or change the egui scale (50–250%). |
-| `voice` | `[status/on/off/diag]` or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. |
+| `voice` | `[status/on/off/diag]`, `hotmic [on/off]`, or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. `hotmic` lets you talk without holding a key (without `on` or `off` it switches over): off by default and saved. Nearby players hear you when you speak, also while a menu is open; it pauses while the game isn't in front. The HOT MIC mark on screen changes to SENDING while your voice goes out. |
 | `console` | `[open/close]` | Show status and recent lines, open or close F9. |
 | `execute` | `command arguments…` | Run a slash command, e.g. `execute players`. |
 | `update` | `[check/now]` | Show build and status, check for updates or explicitly request installation. |
@@ -115,6 +115,7 @@ commands you don't understand.
 | `peds` | none | Inspect pedestrian handling. |
 | `riders` | none | Inspect NPC riders. |
 | `boats` | none | Show boat diagnostics. |
+| `fight` | `falls on`, `falls off`, `react on`, `react off`, `pair on` or `pair off` | `falls`: whether a blow from another player can knock you over (on at first). The others are for tests: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
