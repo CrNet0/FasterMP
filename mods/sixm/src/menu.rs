@@ -1264,15 +1264,21 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
         },
     };
     let listed = |key: &str| servers.iter().find(|s| s.key == key);
-    // Back from Fluxer, with a server waiting to be joined.
-    if let Some((key, fingerprint)) = crate::fluxer::take_join()
-        && let Some(server) = listed(&key)
-        && server.listing.fingerprint == fingerprint
-    {
-        with(|s| s.chosen = Some(key.clone()));
+    // Back from Fluxer, with a server waiting to be joined. A join that
+    // starts closes the browser: not drawn again, or the notice that the
+    // join is under way would go (review of #239).
+    if let Some(server) = waiting_join(crate::fluxer::take_join(), servers) {
+        with(|s| s.chosen = Some(server.key.clone()));
         choose_listed(m, server, true);
+        if !is_open() {
+            return;
+        }
     }
     for action in crate::ui::browse(m, &view) {
+        // An earlier action started a join, which closed the browser.
+        if !is_open() {
+            return;
+        }
         match action {
             Action::Close => {
                 if !unset_name(&net::name(m)) {
@@ -1332,6 +1338,15 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
             }
         }
     }
+}
+
+/// The server a Fluxer sign-in was started for, if it is still listed with
+/// the same fingerprint.
+fn waiting_join(waiting: Option<(String, String)>, servers: &[Listed]) -> Option<&Listed> {
+    let (key, fingerprint) = waiting?;
+    servers
+        .iter()
+        .find(|s| s.key == key && s.listing.fingerprint == fingerprint)
 }
 
 fn begin_join(m: &Mod, server: &Listed) {
@@ -1713,6 +1728,48 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fluxer_sign_in_joins_only_the_server_it_was_for() {
+        let mut server = listed("online");
+        server.listing.fingerprint = "ab".repeat(32);
+        let servers = [listed("story mode"), server.clone()];
+        let waiting = |key: &str, fingerprint: &str| Some((key.to_owned(), fingerprint.to_owned()));
+        let found = waiting_join(waiting("online", &server.listing.fingerprint), &servers);
+        assert_eq!(found.map(|s| s.key.as_str()), Some("online"));
+        // Gone from the list, or listed with another fingerprint: no join.
+        assert!(waiting_join(waiting("gone", &server.listing.fingerprint), &servers).is_none());
+        assert!(waiting_join(waiting("online", &"cd".repeat(32)), &servers).is_none());
+        assert!(waiting_join(None, &servers).is_none());
+    }
+
+    #[test]
+    fn a_join_is_followed_with_the_browser_closed() {
+        // The browser closed as the join started; the connection then drops.
+        let mut s = State {
+            open: false,
+            joining: Some(Join {
+                server: listed("online"),
+                since: Instant::now(),
+            }),
+            ..State::default()
+        };
+        s.join_error = Some("timed out".to_owned());
+        let (server, why) = s
+            .take_join_error()
+            .expect("the failure, to show on reopening");
+        assert_eq!((server.key.as_str(), why.as_str()), ("online", "timed out"));
+        assert!(s.joining.is_none());
+        // And one let in is seen as joined, open or not.
+        s.joining = Some(Join {
+            server: listed("online"),
+            since: Instant::now(),
+        });
+        assert!(
+            s.join_result(true, Instant::now())
+                .is_some_and(|(_, ok)| ok)
+        );
+    }
 
     fn listed(mode: &str) -> Listed {
         Listed {
