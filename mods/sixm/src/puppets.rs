@@ -1118,6 +1118,7 @@ struct Puppet {
     /// Whether our vehicle did the damage in `hurt`.
     hurt_by_vehicle: bool,
     /// When we last struck it: its reaction plays until IMPACT_HOLD after.
+    reaction_level: Option<(Guid, bool)>,
     struck_at: Option<Instant>,
     melee_reaction: bool,
     observed: bool,
@@ -1152,7 +1153,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
@@ -1516,8 +1517,8 @@ fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
         p.cancel_swing();
         return;
     }
-    crate::combat::copy_swings(m, me);
     if world::melee(m, ped, target).is_some() {
+        crate::protection::accepted(me, target, q.peer.is_some());
         swung(p);
         if q.shown { p.swings -= 1; }
         p.swing_retried += u32::from(q.tries > 0);
@@ -2596,7 +2597,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     }
     // A hit's reaction is the game's melee playing on it: left alone.
     // A shove takes no health: the copy stumbling by itself is its only sign.
-    if !npc && on_foot && near && !swinging && p.struck_at.is_none() && p.action.is_some() && world::in_melee_action(m, ped) {
+    let level = if !npc && near { world::melee_level(m, ped) } else { None };
+    let rise = stumble_edge(&mut p.reaction_level, ped, level, me, p.aim);
+    if rise && !swinging && p.struck_at.is_none() && p.action.is_some() {
         p.struck_at = Some(Instant::now());
         p.melee_reaction = true;
     }
@@ -3634,6 +3637,33 @@ fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, 
 /// own movements: theirs to this hit are on their way, the newest ones still
 /// show them unhurt.
 const REACT_LOCAL: Duration = Duration::from_millis(450);
+
+fn stumble_edge(last: &mut Option<(Guid, bool)>, ped: Guid, level: Option<bool>,
+                me: Option<Guid>, aim: Option<(Guid, Guid)>) -> bool {
+    let Some(active) = level else { return false };
+    let before = last.replace((ped, active));
+    active && before == Some((ped, false)) && me.is_some() && me.map(|g| (g, ped)) == aim
+}
+
+#[test]
+fn stumble_only_on_targeted_rise() {
+    let a = Guid { low: 1, high: 0 };
+    let b = Guid { low: 2, high: 0 };
+    let c = Guid { low: 3, high: 0 };
+    let aim = Some((a, b));
+    let mut last = None;
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, None, None, None));
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, c, Some(true), Some(a), Some((a, c))));
+    assert!(!stumble_edge(&mut last, c, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, c, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(c), aim));
+}
 
 fn reaction(p: &Puppet, ped: Guid) -> bool {
     let Some(hit) = p.struck_at else { return false };

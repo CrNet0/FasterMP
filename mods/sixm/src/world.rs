@@ -477,7 +477,11 @@ pub fn melee(m: &Mod, ped: Guid, target: Guid) -> Option<()> {
 /// (`IS_PED_PERFORMING_MELEE_ACTION(ped, -1, 0)`: with flags below zero
 /// title+0x4BE73C0 asks only whether there is an action).
 pub fn in_melee_action(m: &Mod, ped: Guid) -> bool {
-    m.call(n::IS_PED_PERFORMING_MELEE_ACTION, &Args::new().guid(ped).int(-1).int(0)).is_some_and(|r| r.bool())
+    melee_level(m, ped).unwrap_or(false)
+}
+
+pub(crate) fn melee_level(m: &Mod, ped: Guid) -> Option<bool> {
+    m.call(n::IS_PED_PERFORMING_MELEE_ACTION, &Args::new().guid(ped).int(-1).int(0)).map(|r| r.bool())
 }
 
 /// Who `ped`'s melee is aimed at (`GET_MELEE_TARGET_FOR_PED`).
@@ -502,11 +506,13 @@ pub fn ai_melee_damage(m: &Mod, share: Option<f32>) {
 const PROOF_MELEE: i32 = 16;
 
 /// Makes `ped` safe from the game's own blows, or not; its other proofs stay.
-/// Returns whether that changed anything.
-pub fn blow_proof(m: &Mod, ped: Guid, on: bool) -> bool {
-    let Some(now) = m.call(n::_GET_ENTITY_PROOFS, &Args::new().guid(ped)).map(|r| r.int()) else { return false };
+/// None: failed, Some(false): already so, Some(true): we changed it.
+pub fn blow_proof(m: &Mod, ped: Guid, on: bool) -> Option<bool> {
+    let now = m.call(n::_GET_ENTITY_PROOFS, &Args::new().guid(ped))?.int();
     let want = if on { now | PROOF_MELEE } else { now & !PROOF_MELEE };
-    want != now && m.call(n::SET_ENTITY_PROOFS, &Args::new().guid(ped).int(want).bool(false)).is_some()
+    if want == now { return Some(false); }
+    m.call(n::SET_ENTITY_PROOFS, &Args::new().guid(ped).int(want).bool(false))?;
+    Some(true)
 }
 
 /// Whether `CRIMINAL` peds (the puppets, see [`make_fightable`]) can hurt
@@ -514,15 +520,15 @@ pub fn blow_proof(m: &Mod, ped: Guid, on: bool) -> bool {
 /// modifier at 0 one took 50 health (2026-12-07, 70 to 15 with a relayed
 /// hit of 5).
 ///
-/// Off only while one is replayed ([`crate::combat::copy_swings`]): the game
+/// Off only while one is replayed ([`crate::protection::accepted`]): the game
 /// pairs no fight with a ped that cannot hurt the player. It took shoves
 /// without stumbling and the blows never followed, in whichever group was
 /// named here, and in no other (6 groups, fresh copies, live 2026-12-14).
-pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) {
+pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) -> bool {
     m.call(
         n::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP,
         &Args::new().guid(ped).bool(can).uint(CRIMINAL),
-    );
+    ).is_some()
 }
 
 /// Ends `ped`'s tasks the ordinary way (`CLEAR_PED_TASKS(ped, false, 0)`):
