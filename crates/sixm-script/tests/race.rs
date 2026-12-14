@@ -671,6 +671,12 @@ fn the_client_uses_the_games_own_notices_where_there_are_some() {
     tell(&vm, "race:countdown", &[json!(1), json!(1000)]);
     frame(&vm, 0.0);
     frame(&vm, 1.0);
+    // Through the checkpoint: a tip, for the game's sound; the finish line
+    // has its own notice.
+    vm.load("p", "pos = {x=3, y=95, z=1}").unwrap();
+    frame(&vm, 2.0);
+    vm.load("p", "pos = {x=0, y=198, z=1}").unwrap();
+    frame(&vm, 3.0);
     tell(&vm, "race:finish", &[json!(1), json!(1), json!("P1"), json!(1), json!(61250)]);
     assert_eq!(
         vm.eval("return said").unwrap(),
@@ -678,6 +684,7 @@ fn the_client_uses_the_games_own_notices_where_there_are_some() {
             ["tip", "You joined the airport race. Get out of the car to go back to your last checkpoint.", false, 6],
             ["big", "1", false, 0.9],
             ["big", "GO!", "airport", 1.5],
+            ["tip", "Checkpoint 1 / 1", false, 2],
             ["big", "1st", "1:01.2", 8]
         ])
     );

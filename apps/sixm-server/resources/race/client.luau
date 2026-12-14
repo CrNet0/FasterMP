@@ -513,6 +513,11 @@ on("tick", function()
         local pos = target and mine()
         if pos and flat(pos, target) <= r.radius and math.abs(pos.z - target.z) <= 15 then
             net.emit("race:hit", r.serial, r.next)
+            -- Through a checkpoint: the game's tip, for its sound (the
+            -- finish has its own notice). Nothing where there are none.
+            if notices and r.next < #r.points then
+                pcall(ui.game_notice, "tip", string.format("Checkpoint %d / %d", r.next - 1, #r.points - 2), nil, 2)
+            end
             r.next += 1
             draw_marks()
         end

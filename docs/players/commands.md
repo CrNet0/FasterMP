@@ -114,7 +114,7 @@ commands you don't understand.
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `blipstyle` | `<style>[:<sprite>] ...`, `clear`, `remove <handle> ...`, `list [n]`, `dump <handle>` | For testing: make blips of a style (a name or `0x` hash, with a sprite after a colon) ahead of you, or list the game's blips nearest you with their style and sprite. |
 | `notice` | `<big\|toast\|tip\|card\|banner> <title> [\| line]` | For testing: post one of the game's own HUD notices. |
-| `marker` | `<0\|1\|2\|3\|5> [<offset><type>=<value> ...]`, `clear` | For testing: make one of the game's script markers 8 m ahead (kind 2 is the race checkpoint; see `docs/dev/races.md`), or remove those made. |
+| `marker` | `<0\|1\|2\|3\|5> [<offset><type>=<value> ...]`, `clear`, `models` | For testing: make one of the game's script markers 8 m ahead (kind 2 is the race checkpoint, kind 0 one of the game's marker models; see `docs/dev/races.md`), remove those made, or list the marker models. A vector field takes `x,y,z`, `here` or `here+dx,dy,dz`. |
 | `resources` | none | Inspect client resources. |
 | `fivem` | none | Report compatibility layer status. |
 | `eval` | `resource code` | Evaluate code in a running client resource. |

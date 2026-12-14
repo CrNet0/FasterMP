@@ -89,6 +89,27 @@ fn text(painter: &egui::Painter, at: Pos2, align: Align2, s: &str, font: &FontId
     painter.text(at, align, s, font.clone(), colour)
 }
 
+/// A capital's height as a share of the font size (Bahnschrift's, and near
+/// enough egui's own face's).
+const CAP: f32 = 0.7;
+
+/// How far to move text placed by a centred `Align2` so its capitals and
+/// digits, rather than its whole line (with room under the baseline for
+/// descenders), sit on the centre.
+fn cap_shift(painter: &egui::Painter, s: &str, font: &FontId) -> f32 {
+    let galley = painter.layout_no_wrap(s.to_owned(), font.clone(), WHITE);
+    let Some(baseline) = galley.rows.first().and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y)) else {
+        return 0.0;
+    };
+    galley.size().y / 2.0 - baseline + CAP * font.size / 2.0
+}
+
+/// Text centred on `at` by its capitals' height (aligned left, right or
+/// centred across by `align`).
+fn centred(painter: &egui::Painter, at: Pos2, align: Align2, s: &str, font: &FontId, colour: Color32) -> Rect {
+    text(painter, at + vec2(0.0, cap_shift(painter, s, font)), align, s, font, colour)
+}
+
 /// The HUD's rectangles for a screen `screen` points in size: the label's
 /// box, the place box and the clock's line, laid out from the bottom right.
 struct Layout {
@@ -154,8 +175,8 @@ pub fn paint(ui: &egui::Ui, hud: &RaceHud) {
     // PROGRESS, and its share in a slanted box.
     slanted(painter, l.progress, 9.0 * u, BOX);
     let share = format!("{:.0}%", (hud.progress.clamp(0.0, 1.0) * 100.0).floor());
-    text(painter, l.progress.center() + vec2(4.0 * u, 0.0), Align2::CENTER_CENTER, &share, &font(30.0 * u), WHITE);
-    text(
+    centred(painter, l.progress.center() + vec2(4.0 * u, 0.0), Align2::CENTER_CENTER, &share, &font(30.0 * u), WHITE);
+    centred(
         painter,
         pos2(l.progress.left() - 14.0 * u, l.progress.center().y),
         Align2::RIGHT_CENTER,
@@ -169,7 +190,7 @@ pub fn paint(ui: &egui::Ui, hud: &RaceHud) {
     let edge = Rect::from_min_max(pos2(l.place.right() - 5.0 * u, l.place.top()), l.place.right_bottom());
     painter.rect_filled(edge, 0.0, PINK);
     let place = format!("{} / {}", hud.place.max(1), hud.racers.max(hud.place).max(1));
-    text(painter, l.place.center() - vec2(2.5 * u, 0.0), Align2::CENTER_CENTER, &place, &font(56.0 * u), WHITE);
+    centred(painter, l.place.center() - vec2(2.5 * u, 0.0), Align2::CENTER_CENTER, &place, &font(56.0 * u), WHITE);
 
     // The clock, its laid-out top just under the place box.
     let reading = clock(hud.clock_ms(Instant::now()));

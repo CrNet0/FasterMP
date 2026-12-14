@@ -16,7 +16,7 @@ countdown and positions its missions use) instead of building races. Findings, f
 | Piece | In this build | Used |
 |---|---|---|
 | Map markers (blips) | `BLIP_ADD_FOR_COORDS`, `BLIP_ADD_MODIFIER`, `SET_BLIP_COORDS`, `DOES_BLIP_EXIST`, `REMOVE_BLIP` and the label call `6D506409F43F5177`. Proven in play by [player blips](../../mods/sixm/src/playerblips.rs). | Yes |
-| Blip looks | A style is the hash of its name: `blip_style_companion` is `19365607`, `blip_style_objective` (the place a mission sends you next) `1857A152`, read off the game's own mission blips. The game's race blips (the blue pin with the chequered flag and clock, as Gellhorn Raceway's) are style `C277C3A0` with sprite `7FEC961B` set by `SET_BLIP_SPRITE`, read off one in the blip pool with `blipstyle list`; the style alone draws a plain dot. The game makes a blip for any style hash, so only the map tells a real one. | `blip_style_objective` for checkpoints and the grid; the race look for each saved race's start |
+| Blip looks | A style is the hash of its name: `blip_style_companion` is `19365607`, `blip_style_objective` (the place a mission sends you next) `1857A152`, read off the game's own mission blips. The game's race blips (the blue pin with the chequered flag and clock, as Gellhorn Raceway's) are style `C277C3A0` with sprite `7FEC961B` set by `SET_BLIP_SPRITE`, read off one in the blip pool with `blipstyle list`; the style alone draws a plain dot. The game makes a blip for any style hash, so only the map tells a real one. | `blip_style_objective` for checkpoints and the grid; the race look for each saved race's start, which also has the game's pink cylinder standing on the ground there (`script_markers::MODEL_CYLINDER_PINK`) |
 | GPS route | Read only: `IS_WAYPOINT_ACTIVE`, `_GET_WAYPOINT_COORDS` (used by `/tpwp`), `GET_GPS_BLIP_ROUTE_FOUND` and `_LENGTH`. Nothing named sets a waypoint or gives a blip a route; a route flag (`0x400`) was seen in a map structure, not a native. | No |
 | 3D checkpoints | `_CREATE_MARKER` (`3EE3A8EDB00C611A`) and `_REMOVE_MARKER` (`AD5DE3C4D6CD6A2C`), named in the public [GTA VI hash database](https://github.com/NotHGM/gta6-hash-database). Kind [2] is the game's race checkpoint: the tall pink beam with its distance, plus its own map blip ("Checkpoint", or the flag of "Finish Line"). See [below](#the-games-race-checkpoints). (`DB107A3FA834D989` turned out to be `ADD_DECAL`.) | Yes |
 | Countdown, race HUD | No named scaleform or movie natives. The title holds no race strings in the clear. | No |
@@ -132,11 +132,23 @@ Kind [2] (type id `E13A804E0E7E7522`) is the race checkpoint:
 | +1A byte | 1: the beam stands in the world, with the distance on top; 0: on the map only. |
 | +1C float, eight optional floats | Not needed: unset, the game's own marker settings give the look. |
 
-Kind [0] reads a model name and a colour hash (`color_red`, `color_objective`), which is how the game
-could draw a street race's pink direction chevrons. In the game it refused every name tried: its
-defaults, `tulip`, and the older games' marker models `prop_mk_race_chevron_01`, `prop_mk_arrow_3d` and
-`prop_mk_cylinder`. Something else must be loaded or set first: its handler needs reading. Kinds [1],
-[3] and [5] are not tried yet. `_MODIFY_MARKER` (`F328ABEBE20D5E19`) exists; a moved checkpoint is remade
+Kind [0] (type id `5BEAAD65474B79D6`) draws one of the title's marker models: +8 the model's name hash,
++18 position, +28 colour hash (`color_red` by default), +38 a turn in degrees about x, y and z, +48 scale,
++58 alpha. `_CREATE_MARKER` turns the object into the title's own (at `29EB250`), whose first virtual
+(`2D10300`) accepts it only when the name is in the title's marker model list: a sorted array of
+16-byte entries (name hash, then the model's settings) at title+`999F450`, its count at +`999F458`. That
+is why every prop name tried before was refused. The list holds three, read with the console's
+`marker models` (the names behind the hashes are not known):
+
+| Hash | What it draws (red unless said) |
+|---|---|
+| `0C5B4035` | The race chevron. Unturned it lies flat pointing north; 90 about x stands it up pointing up; z turns it like a heading. |
+| `94FDAE17` | A cylinder with a ring on the ground. |
+| `EC032ADD` | A cylinder in the objective pink. Races stand one at each saved race's start. |
+
+`color_objective` drew nothing on the chevron; the colours the title knows are not listed yet. Kinds [1],
+[3] and [5] are made, but draw nothing (with their vectors at the marker or near it): script volumes,
+it seems. `_MODIFY_MARKER` (`F328ABEBE20D5E19`) exists; a moved checkpoint is remade
 instead.
 
 ## On the client
@@ -153,7 +165,9 @@ own face is used. A host without `race.hud` gets the text panel throughout. In t
 count and a run, the clock and progress moving, and gone at the end. The
 count, GO and the racer's own finish are the game's big message in the middle (`ui.game_notice("big")`:
 "3", "2", "1", then "GO!" over the race's name; "1st" over the time); being joined is a tip on the left,
-and others finishing, being put back and the race ending are toasts on the right. A host without
+and others finishing, being put back and the race ending are toasts on the right. Each checkpoint passed
+(not the finish) is a short tip ("Checkpoint 2 / 5"), for the game's own sound, there being no native
+for the sound alone. A host without
 `ui.game_notice`, or a game build whose notice functions do not match, gets sixm's own notices with the
 same words. [The host](../../mods/sixm/src/game_notice.rs) builds each notice the way the title does
 (VISE's recipe, see the [attribution](attribution.md)) and posts it on the game's thread under the

@@ -72,6 +72,12 @@ impl Kind {
         matches!(self, Kind::Next | Kind::Finish)
     }
 
+    /// Stood on the ground found under it: the beams, and the starts'
+    /// markers.
+    pub(crate) fn grounded(self) -> bool {
+        self.beam() || self == Kind::Start
+    }
+
     fn style(self) -> u32 {
         match self {
             Kind::Next | Kind::After | Kind::Finish | Kind::Grid => STYLE_OBJECTIVE,
@@ -449,6 +455,7 @@ pub(crate) struct RaceMarks {
     add_failed: u32,
     /// The ground found under beam marks, by the place the script gave.
     grounds: Vec<(Pos, f32)>,
+    starts: Vec<StartMarker>,
 }
 
 /// How far below a mark the ground is looked for, and from how far above it.
@@ -479,6 +486,13 @@ fn ground_under(m: &Mod, pos: Pos) -> Option<f32> {
 
 fn d2(a: Pos, b: Pos) -> f32 {
     a.into_iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// The game's marker standing at each saved race's start, as each mark
+/// asked for it, and its handle.
+struct StartMarker {
+    at: Pos,
+    handle: Option<i32>,
 }
 
 impl RaceMarks {
@@ -531,6 +545,27 @@ impl RaceMarks {
     /// Removes every race blip (the resource stopped, leaving a server).
     pub(crate) fn clear(&mut self, m: &Mod) {
         self.drop_all(&mut Native::new(m));
+        self.drop_starts(m);
+    }
+
+    fn drop_starts(&mut self, m: &Mod) {
+        for h in self.starts.drain(..).filter_map(|s| s.handle) {
+            crate::script_markers::remove(m, h);
+        }
+    }
+
+    /// The game's pink cylinder on the ground at each saved race's start
+    /// (where a race is opened or joined), as well as its blip.
+    fn place_starts(&mut self, m: &Mod, want: &[Mark]) {
+        let wanted: Vec<Pos> = want.iter().filter(|w| w.kind == Kind::Start).map(|w| w.pos).collect();
+        if self.starts.iter().map(|s| s.at).eq(wanted.iter().copied()) {
+            return;
+        }
+        self.drop_starts(m);
+        for at in wanted {
+            let handle = crate::script_markers::model_marker(m, crate::script_markers::MODEL_CYLINDER_PINK, vec(at), [0.0; 3]);
+            self.starts.push(StartMarker { at, handle });
+        }
     }
 
     pub(crate) fn report(&self, m: &Mod) -> String {
@@ -548,8 +583,8 @@ impl RaceMarks {
     /// points are where a player was, about a metre up; the ground under one
     /// far off is not loaded yet, so it is looked for again.
     fn probe_grounds(&mut self, m: &Mod, want: &[Mark]) {
-        self.grounds.retain(|(p, _)| want.iter().any(|w| w.kind.beam() && w.pos == *p));
-        for w in want.iter().filter(|w| w.kind.beam()) {
+        self.grounds.retain(|(p, _)| want.iter().any(|w| w.kind.grounded() && w.pos == *p));
+        for w in want.iter().filter(|w| w.kind.grounded()) {
             if !self.grounds.iter().any(|(p, _)| *p == w.pos)
                 && let Some(g) = ground_under(m, w.pos)
             {
@@ -563,7 +598,7 @@ impl RaceMarks {
         want.iter()
             .map(|w| {
                 let mut w = w.clone();
-                if w.kind.beam()
+                if w.kind.grounded()
                     && let Some((_, g)) = self.grounds.iter().find(|(p, _)| *p == w.pos)
                 {
                     w.pos[2] = *g;
@@ -590,6 +625,9 @@ impl RaceMarks {
             self.probe_grounds(m, want);
         }
         let want = self.on_ground(want);
+        if crate::script_markers::supported(m) {
+            self.place_starts(m, &want);
+        }
         if want == self.applied && !due {
             return;
         }
