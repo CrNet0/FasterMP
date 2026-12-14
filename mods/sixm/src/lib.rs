@@ -661,6 +661,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "blips" => Ok(resources::player_blips_report(m)),
         "marker" => script_markers::command(m, w),
         "notice" => game_notice::command(w),
+        "blipstyle" => race::style_command(m, w),
         "eval" => {
             let resource = w.next().ok_or("eval <resource> <code>")?;
             resources::eval(resource, &w.collect::<Vec<_>>().join(" "))
