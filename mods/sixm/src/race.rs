@@ -51,6 +51,9 @@ pub(crate) enum Kind {
     Grid,
     /// Where a saved race can be started.
     Start,
+    /// Where a race organizer stands: the race's blip, with no marker on
+    /// the ground (the person there is the marker).
+    Organizer,
 }
 
 impl Kind {
@@ -61,6 +64,7 @@ impl Kind {
             "finish" => Kind::Finish,
             "grid" => Kind::Grid,
             "start" => Kind::Start,
+            "organizer" => Kind::Organizer,
             _ => return None,
         })
     }
@@ -81,14 +85,14 @@ impl Kind {
     fn style(self) -> u32 {
         match self {
             Kind::Next | Kind::After | Kind::Finish | Kind::Grid => STYLE_OBJECTIVE,
-            Kind::Start => STYLE_RACE,
+            Kind::Start | Kind::Organizer => STYLE_RACE,
         }
     }
 
     /// The sprite put on the blip, where the style's own is not the look.
     fn sprite(self) -> Option<u32> {
         match self {
-            Kind::Start => Some(SPRITE_RACE),
+            Kind::Start | Kind::Organizer => Some(SPRITE_RACE),
             _ => None,
         }
     }
@@ -264,13 +268,14 @@ pub(crate) fn mark(
         return Err("a race mark needs finite x, y and z below 100000".to_owned());
     }
     let kind = Kind::parse(kind).ok_or_else(|| {
-        format!("unknown race mark kind {kind:?}: use next, after, finish, grid or start")
+        format!("unknown race mark kind {kind:?}: use next, after, finish, grid, start or organizer")
     })?;
     let label = crate::playerblips::label_text(label.unwrap_or(match kind {
         Kind::Next | Kind::After => "Checkpoint",
         Kind::Finish => "Finish",
         Kind::Grid => "Grid",
         Kind::Start => "Race",
+        Kind::Organizer => "Race organizer",
     }));
     Ok(Mark { pos, kind, label })
 }
@@ -1068,7 +1073,13 @@ mod tests {
         assert!(mark(0.0, 200_000.0, 0.0, "next", None).is_err());
         assert!(mark(0.0, 0.0, 0.0, "boost", None).is_err());
         assert_eq!(mark(1.0, 2.0, 3.0, "finish", None).unwrap().label, "Finish");
+        // An organizer is a race's blip (its look) with nothing on the ground.
+        let o = mark(1.0, 2.0, 3.0, "organizer", None).unwrap();
+        assert_eq!((o.kind, o.label.as_str()), (Kind::Organizer, "Race organizer"));
+        assert_eq!((o.kind.style(), o.kind.sprite()), (Kind::Start.style(), Kind::Start.sprite()));
+        assert!(!o.kind.grounded());
         assert_eq!(
+
             mark(1.0, 2.0, 3.0, "next", Some("~Check<point> 2~"))
                 .unwrap()
                 .label,
@@ -1149,7 +1160,7 @@ mod tests {
     #[test]
     fn only_the_checkpoint_to_drive_to_is_a_beam() {
         assert!(Kind::Next.beam() && Kind::Finish.beam());
-        assert!(!Kind::After.beam() && !Kind::Grid.beam() && !Kind::Start.beam());
+        assert!(!Kind::After.beam() && !Kind::Grid.beam() && !Kind::Start.beam() && !Kind::Organizer.beam());
     }
 
     #[test]

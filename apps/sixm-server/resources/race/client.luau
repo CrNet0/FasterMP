@@ -9,7 +9,10 @@
 -- Out of a race, each saved race's start is on the map. Where the host has
 -- `race.organizers`, a person stands at each race's organizer spot (races
 -- whose spots are close share one): E there browses their races, and opens
--- one (or joins it, if it is the one open). Elsewhere E at a start does. In a race, `race.world` holds this
+-- one (or joins it, if it is the one open). The race's blip is then on the
+-- organizer, who is the marker: nothing stands on the ground at the start.
+-- Elsewhere (no organizer, or a host without them) the start is marked on
+-- the ground as well as on the map, and E at it opens the race. In a race, `race.world` holds this
 -- game's time, weather and traffic to the race's, `race.seat` puts the
 -- player in the race's car (and keeps them in it until they finish),
 -- `race.hold` keeps it still until GO, and `race.ghost` lets the racers' cars
@@ -58,6 +61,8 @@ local starts = {}          -- saved races' start lines: {name, x, y, z}
 local lobby = nil          -- the name of the race open to join, if any
 local near = nil           -- the start (or organizer) this player is standing at
 local desks = {}           -- organizers: {x, y, z, heading, races = {start, ...}}
+local stood = false        -- the host stands the organizers (race.organizers took them)
+local deskMarks = true     -- the host takes "organizer" marks (false once it refused one)
 local browsing = nil       -- talking to an organizer: {desk, pick}
 local asked = -10          -- when E was last sent
 local defining = nil       -- an admin's race being defined: {name, checkpoints, started}
@@ -113,23 +118,52 @@ local function wanted(r)
     return out
 end
 
-local function draw_marks()
-    if not engine then return end
-    local list = if current then wanted(current) else {}
-    if not current then
-        for _, s in starts do
+-- Out of a race, where the races are: at each organizer standing (`at_desks`)
+-- its races' blip, nothing on the ground; at each other race's start, the
+-- start's blip and marker.
+local function start_marks(list, at_desks)
+    if at_desks then
+        for _, d in desks do
+            table.insert(list, {x = d.x, y = d.y, z = d.z, kind = "organizer",
+                label = if #d.races == 1 then "Race: " .. d.races[1].name else string.format("Races: %d", #d.races)})
+        end
+    end
+    for _, s in starts do
+        if not (at_desks and s.organizer) then
             table.insert(list, {x = s.x, y = s.y, z = s.z, kind = "start", label = "Race: " .. s.name})
         end
     end
+    return list
+end
+
+local function key_of(list)
     local key = ""
     for _, m in list do key ..= string.format("%s %.1f %.1f %.1f;", m.kind, m.x, m.y, m.z) end
+    return key
+end
+
+local function draw_marks()
+    if not engine then return end
+    local function now(at_desks)
+        local list = if current then wanted(current) else {}
+        return if current then list else start_marks(list, at_desks)
+    end
+    local list = now(stood and deskMarks)
+    local key = key_of(list)
     if key == shown then return end
-    -- A host from before race starts takes four marks and no "start".
     local ok, done = pcall(race.marks, list)
+    if not ok and stood and deskMarks and not current then
+        -- A host from before organizer marks: each start marked, as before.
+        deskMarks = false
+        list = now(false)
+        key = key_of(list)
+        ok, done = pcall(race.marks, list)
+    end
+    -- A host from before race starts takes four marks and no "start".
     if not ok then
         local four = {}
         for _, m in list do
-            if #four < 4 and m.kind ~= "start" then table.insert(four, m) end
+            if #four < 4 and m.kind ~= "start" and m.kind ~= "organizer" then table.insert(four, m) end
         end
         ok, done = pcall(race.marks, four)
     end
@@ -595,7 +629,8 @@ local function place_organizers()
     if organizing then
         local list = {}
         for _, d in desks do table.insert(list, {x = d.x, y = d.y, z = d.z, heading = d.heading}) end
-        pcall(race.organizers, list)
+        local ok, took = pcall(race.organizers, list)
+        stood = ok and took == true
     end
 end
 

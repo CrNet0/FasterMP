@@ -834,6 +834,43 @@ fn the_client_stands_organizers_and_browses_their_races() {
     assert_eq!(vm.eval("return {captured, hud == nil}").unwrap(), json!([false, true]));
 }
 
+/// The out-of-race marks last sent, as `kind x label`.
+const MARK_LIST: &str = "local out = {} for i, m in marks[#marks] do out[i] = m.kind .. ' ' .. m.x .. ' ' .. m.label end return out";
+
+#[test]
+fn a_races_blip_is_on_its_organizer_and_a_start_without_one_keeps_its_marker() {
+    let starts = json!([
+        {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90}},
+        {"name": "docks", "x": 0, "y": 60, "z": 0, "organizer": {"x": 7, "y": 51, "z": 0, "heading": 0}},
+        {"name": "hills", "x": 500, "y": 0, "z": 0, "organizer": {"x": 505, "y": 0, "z": 0, "heading": 180}},
+        {"name": "pier", "x": 900, "y": 0, "z": 0}
+    ]);
+    // Organizers standing: one blip each, the person the marker; a race
+    // without one keeps its start's.
+    let vm = organizer_client();
+    tell(&vm, "race:starts", &[starts.clone(), json!(false)]);
+    assert_eq!(
+        vm.eval(MARK_LIST).unwrap(),
+        json!(["organizer 6 Races: 2", "organizer 505 Race: hills", "start 900 Race: pier"])
+    );
+    // A host that cannot stand them: every start marked, as before.
+    let vm = client_with(true, "race.organizers = function() return false end");
+    tell(&vm, "race:starts", &[starts.clone(), json!(false)]);
+    assert_eq!(
+        vm.eval(MARK_LIST).unwrap(),
+        json!(["start 0 Race: airport", "start 0 Race: docks", "start 500 Race: hills", "start 900 Race: pier"])
+    );
+    // A host that stands them but has no organizer marks: the starts, once asked.
+    let vm = client_with(
+        true,
+        "race.organizers = function() return true end
+        race.marks = function(l) for _, m in l do if m.kind == 'organizer' then error('unknown kind') end end table.insert(marks, l) return true end",
+    );
+    tell(&vm, "race:starts", &[starts, json!(false)]);
+    assert_eq!(vm.eval("return #marks").unwrap(), json!(1));
+    assert_eq!(vm.eval("return marks[1][1].kind").unwrap(), json!("start"));
+}
+
 #[test]
 fn a_client_that_makes_organizers_still_opens_races_from_an_older_server() {
     let vm = organizer_client();

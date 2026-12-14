@@ -16,7 +16,7 @@ countdown and positions its missions use) instead of building races. Findings, f
 | Piece | In this build | Used |
 |---|---|---|
 | Map markers (blips) | `BLIP_ADD_FOR_COORDS`, `BLIP_ADD_MODIFIER`, `SET_BLIP_COORDS`, `DOES_BLIP_EXIST`, `REMOVE_BLIP` and the label call `6D506409F43F5177`. Proven in play by [player blips](../../mods/sixm/src/playerblips.rs). | Yes |
-| Blip looks | A style is the hash of its name: `blip_style_companion` is `19365607`, `blip_style_objective` (the place a mission sends you next) `1857A152`, read off the game's own mission blips. The game's race blips (the blue pin with the chequered flag and clock, as Gellhorn Raceway's) are style `C277C3A0` with sprite `7FEC961B` set by `SET_BLIP_SPRITE`, read off one in the blip pool with `blipstyle list`; the style alone draws a plain dot. The game makes a blip for any style hash, so only the map tells a real one. | `blip_style_objective` for checkpoints and the grid; the race look for each saved race's start, which also has the game's pink cylinder standing on the ground there (`script_markers::MODEL_CYLINDER_PINK`) |
+| Blip looks | A style is the hash of its name: `blip_style_companion` is `19365607`, `blip_style_objective` (the place a mission sends you next) `1857A152`, read off the game's own mission blips. The game's race blips (the blue pin with the chequered flag and clock, as Gellhorn Raceway's) are style `C277C3A0` with sprite `7FEC961B` set by `SET_BLIP_SPRITE`, read off one in the blip pool with `blipstyle list`; the style alone draws a plain dot. The game makes a blip for any style hash, so only the map tells a real one. | `blip_style_objective` for checkpoints and the grid; the race look for each saved race's start, which also has the game's pink cylinder standing on the ground there (`script_markers::MODEL_CYLINDER_PINK`), or for its organizer where one stands (no cylinder) |
 | GPS route | Read only: `IS_WAYPOINT_ACTIVE`, `_GET_WAYPOINT_COORDS` (used by `/tpwp`), `GET_GPS_BLIP_ROUTE_FOUND` and `_LENGTH`. Nothing named sets a waypoint or gives a blip a route; a route flag (`0x400`) was seen in a map structure, not a native. | No |
 | 3D checkpoints | `_CREATE_MARKER` (`3EE3A8EDB00C611A`) and `_REMOVE_MARKER` (`AD5DE3C4D6CD6A2C`), named in the public [GTA VI hash database](https://github.com/NotHGM/gta6-hash-database). Kind [2] is the game's race checkpoint: the tall pink beam with its distance, plus its own map blip ("Checkpoint", or the flag of "Finish Line"). See [below](#the-games-race-checkpoints). (`DB107A3FA834D989` turned out to be `ADD_DECAL`.) | Yes |
 | Countdown, race HUD | No named scaleform or movie natives. The title holds no race strings in the clear. | No |
@@ -59,7 +59,10 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    or beside the start line, and what to show: checkpoints, car, time, weather, ghost). Races whose
    spots are within 4 m share one. The host makes each ped itself when its player comes within 120 m
    (a script's ped, which the shared population leaves alone), frees it to settle, then freezes it,
-   unhurt and deaf to the world; it goes past 160 m. Within 3 m, E browses that organizer's races
+   unhurt and deaf to the world; it goes past 160 m. The organizer is then the race's marker: its blip
+   (the race look, an `organizer` mark: "Race: airport", or "Races: 2" for a shared one) is on the
+   person, and nothing stands on the ground at the start. A race without an organizer, or a host that
+   cannot stand them, keeps the blip and pink cylinder at its start. Within 3 m, E browses that organizer's races
    (the game gets no keys meanwhile): Up/Down choose, E starts or joins the one chosen, Esc leaves.
    Where the host has the game's prompts and list menu (`race.prompt`, `race.focused`, `race.menu`), it
    goes as with the game's own people instead: near them, the game's prompt to focus on them (the aim
@@ -235,6 +238,7 @@ the spawn message every build already reads.
 | With it | Older | The script runs; no map markers. It still races, with the distance in the panel. |
 | With it | Without `race.organizers` | No organizers: E at the start line opens the race. The extra fields in `race:starts` are ignored. |
 | Older than organizers | With `race.organizers` | No `organizer` in the starts: nobody stands anywhere, and E at the start line opens the race as before. |
+| With it | With `race.organizers` but no `organizer` mark | The organizer mark is refused once; from then on each start has its blip and cylinder as before. |
 | With it | Without `race.menu` or `race.prompt` | The organizer is talked to through sixm's panel: E near them, Up/Down to choose. |
 | With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
 | With it | Without `race.hud` (or not drawing with egui) | The text panel through the race: time, checkpoints, the distance to the next one, the standings. |
