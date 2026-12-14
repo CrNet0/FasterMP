@@ -330,6 +330,22 @@ pub fn enabled(m: &Mod) -> bool {
     !(may_turn_off() && off_file(m).exists())
 }
 
+/// Whether the climb has reached its top step, or there is no climb: the
+/// player may leave the start then. Before that the camera still looks at
+/// the start, whose world empties once the player is far from it.
+pub fn risen() -> bool {
+    sky().as_ref().is_none_or(|s| {
+        s.ending.is_some()
+            || !matches!(s.phase, Phase::Rise { .. })
+            || at_top(&s.hop, s.since.elapsed())
+    })
+}
+
+/// Whether a climb `t` in has cut to its top step.
+pub(crate) fn at_top(hop: &Hop, t: Duration) -> bool {
+    hop.still || t >= EASE_UP + STEP * (hop.steps.len() as u32).saturating_sub(1)
+}
+
 /// Whether the camera is in the sky (not handing back).
 pub fn up() -> bool {
     sky().is_some_and(|s| s.ending.is_none())
@@ -943,6 +959,18 @@ mod tests {
             travel_to: Some([900.0, -400.0, 12.0]),
             heard: None,
         }
+    }
+
+    #[test]
+    fn the_player_leaves_the_start_once_the_top_step_shows() {
+        let ms = Duration::from_millis;
+        // Long: the cut to 1000 m comes 1.3 s + 2 steps in, a step before the climb ends.
+        assert!(!at_top(&LONG, ms(3499)));
+        assert!(at_top(&LONG, ms(3500)));
+        assert!(!at_top(&SHORT, ms(2399)));
+        assert!(at_top(&SHORT, ms(2400)));
+        // The still view has no climb to wait for.
+        assert!(at_top(&STILL, Duration::ZERO));
     }
 
     #[test]

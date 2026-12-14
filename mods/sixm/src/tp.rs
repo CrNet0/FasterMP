@@ -17,8 +17,9 @@ pub(crate) use target::STORY_HINT;
 
 /// How high above the ground the trip goes (m).
 const HIGH: f32 = 600.0;
-/// How long above where we were, above where we go, and set down there
-/// before we are let go.
+/// How long at the start (above it with no sky camera; with one, standing
+/// there until it has climbed to its top), above where we go, and set down
+/// there before we are let go.
 const LEAVE: Duration = Duration::from_secs(3);
 const APPROACH: Duration = Duration::from_secs(5);
 /// The same on a trip shorter than [`crate::sky_cam::SHORT_TRIP`], whose
@@ -440,11 +441,18 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool) -> Result<(
         .filter(|(ped, p, _)| *ped == me && p.distance(from) > 2.5).map(|(_, p, _)| p);
     let mut h = Held { me, body: Body { guid: g, model }, route, public, from, to, clearance, refuge, probe, short,
         hover: high(to), seen: None, carried: false, adjusted: false, stage, started: now, since: now, released: false, detached: None, rescued: false };
-    // Before the move: the sky camera takes over from the view there.
-    if stage == Stage::Leaving { crate::sky_cam::rise(m, from, if short { crate::sky_cam::SHORT } else { crate::sky_cam::LONG }); }
+    // Before the move: the sky camera takes over from the view there. Under
+    // it the player stays put while it climbs, so the start keeps its detail.
+    let hop = if short { crate::sky_cam::SHORT } else { crate::sky_cam::LONG };
+    let camera = stage == Stage::Leaving && crate::sky_cam::rise(m, from, hop);
+    let first = match stage {
+        Stage::Leaving if camera => from,
+        Stage::Leaving => high(from),
+        _ => to,
+    };
     // No stage starts without a positive freeze readback. A dispatch whose
     // readback failed may still need undoing at the verified origin.
-    if !freeze(m, g, true) || !place(m, g, if stage == Stage::Leaving { high(from) } else { to }) {
+    if !freeze(m, g, true) || !place(m, g, first) {
         if !finish(m, &mut h, true) { *held() = Some(h); }
         return Err("could not confirm teleport; returning".into());
     }
@@ -721,8 +729,9 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
     }
     let elapsed = h.since.elapsed();
     if h.stage != Stage::Leaving { request(m, h.to); }
+    let leave = if h.short { LEAVE_SHORT } else { LEAVE };
     let (next, at) = match h.stage {
-        Stage::Leaving if elapsed >= if h.short { LEAVE_SHORT } else { LEAVE } => (Stage::Above, high(h.to)),
+        Stage::Leaving if elapsed >= leave && crate::sky_cam::risen() => (Stage::Above, high(h.to)),
         Stage::Above if h.probe && elapsed >= LOOK => {
             // A roof or mountain above MID, if it shows from up here already.
             let top = game::coords(m, h.body.guid)
