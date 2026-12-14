@@ -1280,7 +1280,9 @@ pub fn tick(m: &Mod) {
     let local = game::player_ped(m).and_then(|p| world::model_of(m, p)).unwrap_or(world::PLAYER_MODEL_FALLBACK);
     let shared = objects::vehicles(&view);
     // Each part timed: a 7 s tick (2026-12-11) could not say which part.
-    let action = view.id.and_then(|_| combat::action(m, client));
+    // Observe death, loss and respawn before draining any prior contact.
+    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view)));
+    let action = combat::action(m, client, body);
     let mut hits = crate::timed(m, "net/puppets", || puppets::fighting_tick(m, &view, local, &shared, action, firing));
     puppets::unseen::flush(client);
     crate::timed(m, "net/nameplates", || crate::nameplates::draw(m, &view));
@@ -1290,8 +1292,9 @@ pub fn tick(m: &Mod) {
         if !crate::story::active(m) {
             hits.extend(crate::timed(m, "net/npc_clones", || puppets::tick_npcs(m, &view)));
         }
-        combat::hits_given(m, client, &hits);
-        crate::timed(m, "net/combat", || combat::tick(m, client, &view));
+        if combat::still_alive(m, body) {
+            combat::hits_given(m, client, &hits);
+        }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));

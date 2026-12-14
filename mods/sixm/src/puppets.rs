@@ -1189,6 +1189,11 @@ pub fn local_changed() {
     let mut all = puppets();
     all.contacts.clear();
     for p in all.by_player.values_mut() {
+        // The next positive reserve sample must start a fresh baseline.
+        p.base = None;
+        p.hurt = 0;
+        p.hurt_by_vehicle = false;
+        p.impact = None;
         p.firing = None;
         p.reaction_action = None;
         p.struck_at = None;
@@ -5047,7 +5052,10 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     let Some(at) = game::coords(m, ped) else { return };
     let weapon = if by_vehicle { 0 } else { world::weapon(m, me) };
     let kind = if matches!(target, EntityRef::Player(_)) {
-        let Some(kind) = fight_contacts::source(by_vehicle, p.action.is_some(), weapon, p.firing.is_some_and(|at| at.elapsed() < Duration::from_millis(400))) else { return };
+        let shot = p.firing.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        let far = !by_vehicle && !shot && p.action.is_none()
+            && game::coords(m, me).is_some_and(|c| c.distance(at) > MELEE_RANGE);
+        let Some(kind) = fight_contacts::source(true, by_vehicle, p.action.is_some(), shot, far) else { return };
         kind
     } else if by_vehicle {
         ImpactKind::Vehicle

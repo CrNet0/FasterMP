@@ -72,6 +72,7 @@ impl Contacts {
                 ImpactKind::Melee if action.is_some() && !self.sent => {
                     add(&mut self.melee, now, i, hp)
                 }
+                ImpactKind::Melee if action.is_none() => hits.push(i),
                 ImpactKind::Melee => (),
                 _ => hits.push(i),
             }
@@ -89,18 +90,15 @@ impl Contacts {
     }
 }
 
-pub(super) fn source(car: bool, active: bool, weapon: u64, shot: bool) -> Option<ImpactKind> {
-    if car {
-        return Some(ImpactKind::Vehicle);
-    }
-    match weapon {
-        0 => None,
-        crate::world::UNARMED => active.then_some(ImpactKind::Melee),
-        _ if shot => Some(ImpactKind::Bullet),
-        // No verified weapon class for this sample. Never convert an
-        // arbitrary held object or a fire/fall tick into an unarmed hit.
-        _ => None,
-    }
+// Called only after attribution to our ped or vehicle. A sampled shot
+// takes priority over an overlapping action. Without either signal retain
+// the old label and immediate delivery, never invent an action window.
+pub(super) fn source(ours: bool, car: bool, active: bool, shot: bool, far: bool) -> Option<ImpactKind> {
+    if !ours { return None; }
+    if car { return Some(ImpactKind::Vehicle); }
+    if shot { return Some(ImpactKind::Bullet); }
+    if active { return Some(ImpactKind::Melee); }
+    Some(if far { ImpactKind::Bullet } else { ImpactKind::Melee })
 }
 
 #[cfg(test)]
@@ -149,7 +147,7 @@ mod tests {
         let now = Instant::now();
         let mut c = Contacts::default();
         let mut out = Vec::new();
-        let car = source(true, true, 7, true).unwrap();
+        let car = source(true, true, true, true, false).unwrap();
         assert_eq!(car, ImpactKind::Vehicle);
         c.tick(now, Some(1), 8, Some(hit(car, 3)), &mut out);
         c.tick(now, None, 8, Some(hit(car, 5)), &mut out);
@@ -171,14 +169,26 @@ mod tests {
     }
 
     #[test]
-    fn contact_kind_never_uses_distance() {
-        assert_eq!(source(false, false, world::UNARMED, false), None);
-        assert_eq!(
-            source(false, true, world::UNARMED, false),
-            Some(ImpactKind::Melee)
-        );
-        assert_eq!(source(false, true, 7, true), Some(ImpactKind::Bullet));
-        assert_eq!(source(false, false, 0, false), None);
-        assert_eq!(source(true, false, 0, false), Some(ImpactKind::Vehicle));
+    fn contact_attribution_equipped_blows_shots_and_environment() {
+        // Item identity is metadata, never a reason to discard a melee loss.
+        for held in [world::UNARMED, 1, 2, 3] { // fists, bat, knife, gun butt (symbolic fixtures)
+            let mut c = Contacts::default();
+            let mut out = Vec::new();
+            let mut blow = hit(source(true,false,true,false,false).unwrap(), 8);
+            blow.weapon = held;
+            assert_eq!(blow.kind, ImpactKind::Melee);
+            let now = Instant::now();
+            c.tick(now, Some(1), 50, Some(blow), &mut out);
+            c.tick(now, None, 50, None, &mut out);
+            assert_eq!(out, [blow]);
+        }
+        assert_eq!(source(true,false,true,true,false), Some(ImpactKind::Bullet));
+        assert_eq!(source(true,false,false,false,true), Some(ImpactKind::Bullet));
+        assert_eq!(source(false,false,true,false,false), None); // fire without local attribution
+        let mut c = Contacts::default();
+        let mut out = Vec::new();
+        let uncertain = hit(source(true,false,false,false,false).unwrap(),3);
+        c.tick(Instant::now(),None,20,Some(uncertain),&mut out);
+        assert_eq!(out,[uncertain]); // 189 fallback without a shot hint
     }
 }

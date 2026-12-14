@@ -332,8 +332,8 @@ fn owner_death_requires_positive_evidence() {
 }
 
 /// Every tick while connected: deaths, respawns, the world.
-pub fn tick(m: &Mod, client: &Client, view: &View) {
-    let Some(player) = game::player_ped(m) else { return };
+pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
+    let player = game::player_ped(m)?;
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
     let mut c = combat();
@@ -393,6 +393,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         crate::stats::event(line);
     }
     apply_world(m, view);
+    // Skip the transition frame itself (including an in-tick resurrection).
+    (life == Some(false) && !changed).then_some(player)
 }
 
 /// Sends our player's swings: the start of each melee action, with the
@@ -443,14 +445,50 @@ fn melee_edge_expires_without_inventing_a_target() {
     assert_eq!(edge.sample(t + Duration::from_millis(350), false, Some(9)), Some(None));
 }
 
-pub fn action(m: &Mod, client: &Client) -> Option<u64> {
-    let Some(player) = game::player_ped(m) else {
-        combat().swing_edge = SwingEdge::default();
+fn continuity(previous: Option<Guid>, observed: Option<Guid>) -> bool {
+    observed.is_some() && previous == observed
+}
+
+fn invalidate_body() {
+    {
+        let mut c = combat();
+        c.body = None;
+        c.swing_edge = SwingEdge::default();
+    }
+    puppets::local_changed();
+}
+
+pub fn still_alive(m: &Mod, sampled: Option<Guid>) -> bool {
+    let current = game::player_ped(m);
+    if continuity(sampled, current)
+        && current.is_some_and(|ped| life_sample(m, ped, game::health(m, ped)) == Some(false))
+    {
+        return true;
+    }
+    invalidate_body();
+    false
+}
+
+#[test]
+fn contact_life_requires_continuous_positive_observation() {
+    let body = Some(Guid { low: 3, high: 7 });
+    assert!(continuity(body, body));
+    assert!(!continuity(body, None));
+    assert!(!continuity(None, body)); // even the same handle after loss
+    assert!(!continuity(None, None));
+    assert!(!continuity(body, Some(Guid { low: 4, high: 7 })));
+    assert_eq!(owner_dead(None, Some(20)), None);
+    assert_eq!(owner_dead(Some(false), None), None);
+}
+
+pub fn action(m: &Mod, client: &Client, observed: Option<Guid>) -> Option<u64> {
+    let Some(player) = observed else {
+        invalidate_body();
         return None;
     };
     let active = world::in_melee_action(m, player);
     let mut c = combat();
-    if c.body != Some(player) {
+    if !continuity(c.body, observed) {
         c.body = Some(player);
         c.swing_edge = SwingEdge::default();
         drop(c);
