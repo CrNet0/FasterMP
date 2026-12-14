@@ -1336,7 +1336,7 @@ pub fn player_of(ped: Guid) -> Option<u32> {
     puppets().by_player.iter().find(|(_, p)| p.ped.guid() == Some(ped)).map(|(id, _)| *id)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PendingSwing {
     body: Option<Guid>,
     target: Option<Guid>,
