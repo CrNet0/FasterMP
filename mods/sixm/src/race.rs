@@ -490,6 +490,10 @@ fn d2(a: Pos, b: Pos) -> f32 {
 
 /// The game's marker standing at each saved race's start, as each mark
 /// asked for it, and its handle.
+/// How far above the ground found the start's cylinder stands: on it
+/// exactly, its foot sinks into the road a little.
+const START_UP: f32 = 0.3;
+
 struct StartMarker {
     at: Pos,
     handle: Option<i32>,
@@ -563,7 +567,7 @@ impl RaceMarks {
         }
         self.drop_starts(m);
         for at in wanted {
-            let handle = crate::script_markers::model_marker(m, crate::script_markers::MODEL_CYLINDER_PINK, vec(at), [0.0; 3]);
+            let handle = crate::script_markers::model_marker(m, crate::script_markers::MODEL_CYLINDER_PINK, vec([at[0], at[1], at[2] + START_UP]), [0.0; 3]);
             self.starts.push(StartMarker { at, handle });
         }
     }
