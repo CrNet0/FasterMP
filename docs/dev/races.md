@@ -68,7 +68,10 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    be, neither is touched and that organizer is left out. The host keeps them in the order of the
    script's list, which is how the script numbers them, and drops a press from before the list
    changed. A person still on the way when their organizer is no longer wanted (or the resource
-   stops) is looked out for and removed when they come, for up to 6 s. It frees it to settle, then freezes it,
+   stops) is looked out for and removed when they come, for up to 6 s. A person is only ever deleted
+   1.5 s or more after they were found, and only if no other part of sixm has them by then (another
+   player's copy can be registered a moment late): one that turns out to be is let go as the game
+   had them, at any time while held, and never deleted. It frees it to settle, then freezes it,
    unhurt and deaf to the world; it goes past 160 m. The organizer is then the race's marker: its blip
    (the race look, an `organizer` mark: "Race: airport", or "Races: 2" for a shared one) is on the
    person, and nothing stands on the ground at the start. A race without an organizer, or a host that
