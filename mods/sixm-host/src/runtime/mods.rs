@@ -1672,11 +1672,22 @@ fn readable_asks_page_by_page() {
 
 /// An ASCII string of 3 or more printable bytes at `at`, if there is one.
 fn text_at(at: usize) -> Option<String> {
-    if !readable(at, 64) {
+    if at < 0x10000 {
         return None;
     }
-    // SAFETY: 64 readable bytes, checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
+    // A copy, not a slice of the title's memory: 64 bytes can reach into
+    // another allocation, which a slice must not.
+    let mut bytes = [0u8; 64];
+    let mut got = 0usize;
+    // SAFETY: 64 bytes into our own buffer, from this process: an address that
+    // cannot be read fails the call.
+    let ok = unsafe {
+        use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), bytes.len(), &mut got) != 0
+    };
+    if !ok || got != bytes.len() {
+        return None;
+    }
     let len = bytes.iter().position(|&b| b == 0)?;
     (len >= 3 && bytes[..len].iter().all(|b| b.is_ascii_graphic() || *b == b' ')).then(|| String::from_utf8_lossy(&bytes[..len]).into_owned())
 }
