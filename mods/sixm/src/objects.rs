@@ -702,20 +702,91 @@ fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
 /// Whether a car's copy here is of one that is elsewhere by now: nobody has
 /// told us of the car for a while, and the states its driver sends everyone
 /// now and then have it past where others' things are shown.
-fn gone_far(unheard: Option<Duration>, driver_off: Option<f32>) -> bool {
-    unheard.is_none_or(|t| t >= Duration::from_secs(2)) && driver_off.is_some_and(|d| d > puppets::SHOWN)
+///
+/// `past` is how far that is: [`puppets::SHOWN`] for a copy not made yet,
+/// [`puppets::SHOWN_KEEP`] for one that is here.
+fn gone_far(unheard: Option<Duration>, driver_off: Option<f32>, past: f32) -> bool {
+    unheard.is_none_or(|t| t >= Duration::from_secs(2)) && driver_off.is_some_and(|d| d > past)
+}
+
+/// A copy this long without a state of its own may be far off rather than
+/// late: within reach they come every 60 to 135 ms.
+const FAR_UNHEARD: Duration = Duration::from_millis(600);
+/// Its driver's own state is used no older than this: they come once a
+/// second out there ([`larp_net::server::FAR_EVERY`]).
+const FAR_DRIVER_AGE: Duration = Duration::from_millis(1500);
+/// And only for a driver this far from us (m): short of where the server
+/// stops sending the car, which it measures from where it last had us both.
+const FAR_FROM: f32 = larp_net::server::RELEVANT - 100.0;
+
+/// Where a car past the server's reach is, by its driver's own state.
+///
+/// Past [`larp_net::server::RELEVANT`] the server sends a car's states to
+/// nobody, and its driver's own once a second: that one has the car's
+/// place, turn and velocity too. A copy kept that far (to
+/// [`puppets::SHOWN_KEEP`]) had nothing to go by and stood on the road where
+/// it last was heard, its driver 350 m on, until we drove up to it
+/// (2026-12-14). `unheard` is how long since the car's own state, `driver`
+/// its owner's newest state and that one's age. The answer is that state
+/// moved on by its age, or none when the car is to be steered as usual.
+fn far_place(id: u32, unheard: Option<Duration>, driver: Option<(&PlayerState, Duration)>, here: Option<Vector3>) -> Option<PlayerState> {
+    let ((s, age), unheard) = (driver?, unheard?);
+    if unheard < FAR_UNHEARD || age >= unheard || age > FAR_DRIVER_AGE || !at_the_wheel(s, age, id) {
+        return None;
+    }
+    let at = puppets::by_now(s, age);
+    let off = here?.distance(at);
+    (off.is_finite() && off >= FAR_FROM).then_some(PlayerState { pos: [at.x, at.y, at.z], ..*s })
+}
+
+#[test]
+fn a_car_past_the_servers_reach_goes_by_its_drivers_own_state() {
+    let ms = Duration::from_millis;
+    let here = Some(Vector3::new(0.0, 0.0, 0.0));
+    let driver = PlayerState {
+        pos: [450.0, 0.0, 10.0], velocity: [50.0, 0.0, 0.0], speed: 50.0, heading: 270.0,
+        seat_parent: 7, seat: -1, flags: larp_net::flags::DRIVER, ..Default::default()
+    };
+    // Unheard for two seconds, its driver heard 400 ms ago: where they are by now.
+    let far = far_place(7, Some(ms(2000)), Some((&driver, ms(400))), here).expect("moved by its driver's state");
+    assert_eq!(far.pos, [470.0, 0.0, 10.0]);
+    assert_eq!((far.heading, far.velocity), (270.0, [50.0, 0.0, 0.0]));
+    // Heard a moment ago: steered by its own states as ever.
+    assert!(far_place(7, Some(ms(100)), Some((&driver, ms(40))), here).is_none());
+    // Its own state is the newer of the two.
+    assert!(far_place(7, Some(ms(700)), Some((&driver, ms(900))), here).is_none());
+    // The driver's state too old to go by, or not there, or of another car.
+    assert!(far_place(7, Some(ms(5000)), Some((&driver, ms(1600))), here).is_none());
+    assert!(far_place(7, Some(ms(5000)), None, here).is_none());
+    assert!(far_place(8, Some(ms(2000)), Some((&driver, ms(400))), here).is_none());
+    // A passenger's state is not the car's.
+    let passenger = PlayerState { seat: 0, flags: 0, ..driver };
+    assert!(far_place(7, Some(ms(2000)), Some((&passenger, ms(400))), here).is_none());
+    // Within the server's reach a silence is the network's, not the distance's.
+    let near = PlayerState { pos: [200.0, 0.0, 10.0], ..driver };
+    assert!(far_place(7, Some(ms(2000)), Some((&near, ms(400))), here).is_none());
+    // Never heard at all, or we are nowhere: nothing to say.
+    assert!(far_place(7, None, Some((&driver, ms(400))), here).is_none());
+    assert!(far_place(7, Some(ms(2000)), Some((&driver, ms(400))), None).is_none());
 }
 
 #[test]
 fn a_copy_goes_only_when_its_driver_is_known_to_be_far() {
     let (old, new) = (Some(Duration::from_secs(3)), Some(Duration::from_millis(60)));
-    assert!(gone_far(old, Some(600.0)));
-    assert!(gone_far(None, Some(600.0)));
-    assert!(!gone_far(new, Some(600.0)));
-    assert!(!gone_far(old, Some(300.0)));
+    let (shown, kept) = (puppets::SHOWN, puppets::SHOWN_KEEP);
+    assert!(gone_far(old, Some(600.0), shown));
+    assert!(gone_far(None, Some(600.0), shown));
+    assert!(!gone_far(new, Some(600.0), shown));
+    assert!(!gone_far(old, Some(300.0), shown));
+    // Not made past 450 m, and one that is here kept a little past that:
+    // not made and taken away by turns as its driver crosses the one line.
+    assert!(gone_far(old, Some(shown + 1.0), shown));
+    assert!(!gone_far(old, Some(shown + 1.0), kept));
+    assert!(!gone_far(old, Some(kept), kept));
+    assert!(gone_far(old, Some(kept + 1.0), kept));
     // Nobody drives it, or the driver was not heard: it stays.
-    assert!(!gone_far(old, None));
-    assert!(!gone_far(old, Some(f32::NAN)));
+    assert!(!gone_far(old, None, shown));
+    assert!(!gone_far(old, Some(f32::NAN), shown));
 }
 
 /// Copies taken away at a time to make room for a player's car, how often,
@@ -958,13 +1029,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         } else {
             let unheard = motion.map(|(_, at)| at.elapsed());
             let driver_off = here.filter(|_| owner_driving).and_then(|here| view.states.get(&net.owner)
-                .map(|(s, _)| here.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2]))));
+                .map(|(s, at)| here.distance(puppets::by_now(s, at.elapsed()))));
             // Do not admit a new spawn at the last-known departure. A
             // creation already in flight keeps its ticket until resolved.
-            let far = gone_far(unheard, driver_off);
             if l.away || matches!(l.slot, Slot::None) {
-                l.away = suppress_spawn(l.away, far, unheard);
-            } else if far
+                l.away = suppress_spawn(l.away, gone_far(unheard, driver_off, puppets::SHOWN), unheard);
+            } else if gone_far(unheard, driver_off, puppets::SHOWN_KEEP)
                 && let Some(g) = l.slot.guid()
                 && puppets::car_is_clear(m, g)
             {
@@ -1213,6 +1283,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     client.take(*id);
                     l.asked_take = Some(Instant::now());
                 }
+            } else if let Some(far) = far_place(*id, motion.map(|(_, at)| at.elapsed()),
+                    view.states.get(&net.owner).map(|(s, at)| (s, at.elapsed())), here)
+                && puppets::place_far(m, veh, *id, &far, &mut l.copied)
+            {
+                l.doing = "far off: moved by its driver's state";
+                l.steered = Some(Instant::now());
             } else if let Some(s) = state {
                 // Marked as parked, but its owner sits at the wheel: a player's
                 // car like any other, not street traffic.
