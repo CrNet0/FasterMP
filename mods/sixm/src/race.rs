@@ -492,7 +492,7 @@ fn d2(a: Pos, b: Pos) -> f32 {
 /// asked for it, and its handle.
 /// How far above the ground found the start's cylinder stands: on it
 /// exactly, its foot sinks into the road a little.
-const START_UP: f32 = 0.3;
+const START_UP: f32 = 0.12;
 
 struct StartMarker {
     at: Pos,
