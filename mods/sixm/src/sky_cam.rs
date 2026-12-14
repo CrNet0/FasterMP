@@ -191,12 +191,12 @@ pub(crate) fn shot(hop: &Hop, phase: &Phase, t: Duration, heading: f32) -> Shot 
                     heading: turn(start.heading, heading, k),
                 }
             } else {
-                // A cut up a step at a time, drifting up a little within each
-                // step but the top.
+                // A cut up a step at a time, drifting up within each, the top
+                // too: the drop's mirror, which looked better (2026-12-14).
                 let into = (s - ease) / step;
                 let i = (into as usize).min(top);
-                let within = if i == top { 0.0 } else { into.fract() };
-                down(above(at, steps[i] * (1.0 + 0.06 * within)))
+                let within = (into - i as f32).clamp(0.0, 1.0);
+                down(above(at, steps[i] * (1.0 + 0.1 * within)))
             }
         }
         Phase::Travel { from, to } => {
@@ -811,8 +811,14 @@ mod tests {
         let first = shot(&LONG, &rise(), EASE_UP, 1.0);
         assert_eq!(first.pos, [10.0, 22.0, 30.0 + LONG.steps[0]]);
         assert_eq!(first.pitch, DOWN);
-        let top = shot(&LONG, &rise(), EASE_UP + STEP * 3 + STEP / 2, 1.0);
+        let top = shot(&LONG, &rise(), EASE_UP + STEP * 3, 1.0);
         assert_eq!(top.pos, [10.0, 22.0, 30.0 + LONG.steps[3]]);
+        // It drifts up through the top step as the drop drifts down through
+        // its last, and holds where that left it.
+        let end = shot(&LONG, &rise(), EASE_UP + STEP * 4, 1.0);
+        assert!((end.pos[2] - (30.0 + LONG.steps[3] * 1.1)).abs() < 0.5);
+        let later = shot(&LONG, &rise(), EASE_UP + STEP * 9, 1.0);
+        assert!((later.pos[2] - end.pos[2]).abs() < 0.01);
         assert!(
             done(&LONG, &rise(), EASE_UP + STEP * 4) && !done(&LONG, &rise(), EASE_UP + STEP * 3)
         );
@@ -892,7 +898,7 @@ mod tests {
     fn a_short_hop_goes_partway_up_and_sooner_down() {
         let top = SHORT.steps[SHORT.steps.len() - 1];
         assert_eq!(
-            shot(&SHORT, &rise(), EASE_UP + STEP + STEP / 2, 1.0).pos[2],
+            shot(&SHORT, &rise(), EASE_UP + STEP, 1.0).pos[2],
             30.0 + top
         );
         assert!(top < LONG.steps[3] && SHORT.travel < LONG.travel);
