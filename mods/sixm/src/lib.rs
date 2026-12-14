@@ -144,10 +144,11 @@ mod leftovers;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_main(api: &'static larp_mod_api::Api) {
+    let provider = api.log as *const ();
     story::host(api);
     let api = native_task_order::wrap(api);
     if let Some(m) = Mod::new(api, "sixm") {
-        main(m);
+        main(m, provider);
     } else {
         (api.log)(c"sixm".as_ptr(), c"larp is older than this mod's larp-mod-api; not started".as_ptr());
     }
@@ -266,7 +267,7 @@ pub(crate) fn timed<R>(m: &Mod, what: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
-fn main(m: Mod) {
+fn main(m: Mod, provider: *const ()) {
     // First: a watcher thread an older copy left behind wakes in freed code.
     let ended = titlecrash::end_old_watchers();
     if ended > 0 {
@@ -357,7 +358,7 @@ fn main(m: Mod) {
         #[cfg(windows)]
         rig::drive::tick(&ticker);
     });
-    update::start(&m);
+    update::start(&m, provider);
     m.on_unload(update::stop);
     m.on_unload(titlecrash::stop);
     ending::start(&m);

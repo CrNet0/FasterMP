@@ -158,11 +158,17 @@ fn ask(s: &mut State, manual: bool) -> String {
         }
     }
 }
-pub fn start(m: &Mod) {
+#[cfg(windows)]
+#[path = "host_update.rs"]
+mod helper;
+
+pub fn start(m: &Mod, _provider: *const ()) {
     std::sync::LazyLock::force(&LOADED);
     if off(m) {
         return say(m, "updates are off (no-update.txt)".into());
     }
+    #[cfg(windows)]
+    helper::start(m, _provider);
     ask(&mut state(), false);
 }
 // A check includes the download. Only forward progress buys more time;
