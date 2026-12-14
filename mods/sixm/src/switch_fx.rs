@@ -30,7 +30,7 @@ const SOUND_EVENT_ENTRY: [u8; 15] = [
 ];
 
 /// Posts the switch's sound event `name`; false when the title's function
-/// is not the one expected.
+/// is not the one expected, or the camera set-up is not this build's.
 pub fn sound(name: &str, kind: i32, value: i32) -> bool {
     let Some(at) = crate::pool::title().map(|t| t + SOUND_EVENT) else {
         return false;
@@ -46,8 +46,7 @@ pub fn sound(name: &str, kind: i32, value: i32) -> bool {
     // arguments its own switch code passes it: a string, two 32-bit values.
     let post: extern "system" fn(*const std::ffi::c_char, i32, i32) =
         unsafe { std::mem::transmute(at) };
-    crate::sky_cam::with_ready(|| post(name.as_ptr(), kind, value));
-    true
+    crate::sky_cam::with_ready(|| post(name.as_ptr(), kind, value)).is_some()
 }
 
 /// `skycam sound <name> [type value]`.

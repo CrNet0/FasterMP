@@ -12,11 +12,13 @@
 //!   [`READY`] is 1 (title+0x5A734C6 and title+0x5B7ECDA test it). The title
 //!   sets it at the end of its start-up (title+0x670E67), which this port's
 //!   start skips, and other systems test it too: it is set for the length of
-//!   one camera call at a time ([`with_ready`]), never left set.
+//!   one camera call at a time ([`with_ready`]), never left set. Only when
+//!   both those tests are found as expected ([`READY_TESTS`]): a build that
+//!   differs gets no camera, and its teleports go as they always have.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Mod, Vector3, game, script::camera, script::entity};
@@ -25,6 +27,8 @@ use crate::script_markers::joaat;
 
 /// The ready byte (see the module doc).
 const READY: usize = 0xAB7_F998;
+/// Where the title tests it: `cmp byte ptr [rip+d], 1` aimed at [`READY`].
+const READY_TESTS: [usize; 2] = [0x5A7_34C6, 0x5B7_ECDA];
 /// How long each step of the climb and of the drop is shown.
 const STEP: Duration = Duration::from_millis(1100);
 /// The first step eases from the player's view.
@@ -376,19 +380,46 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Runs `f` with the ready byte set, then puts back what it was.
-pub(crate) fn with_ready<T>(f: impl FnOnce() -> T) -> T {
-    let at = crate::pool::title()
-        .map(|t| t + READY)
-        .filter(|a| crate::pool::readable(*a, 1));
-    let Some(at) = at else { return f() };
+/// Whether `code`, read at `at` in the title, is its test of the ready byte:
+/// `80 3D d32 01`, `cmp byte ptr [rip+d32], 1`, with the target [`READY`].
+pub(crate) fn tests_ready(code: &[u8], at: usize) -> bool {
+    let [0x80, 0x3D, a, b, c, d, 1] = *code else {
+        return false;
+    };
+    let target = (at as i64 + 7).checked_add(i64::from(i32::from_le_bytes([a, b, c, d])));
+    target == Some(READY as i64)
+}
+
+/// Whether the ready byte is where this build is known to keep it: the
+/// title's own tests of it read as expected, and it can be read.
+pub(crate) fn ready_known() -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    let Some(t) = crate::pool::title() else {
+        return false;
+    };
+    *KNOWN.get_or_init(|| {
+        crate::pool::readable(t + READY, 1)
+            && READY_TESTS.iter().all(|&at| {
+                let mut code = [0u8; 7];
+                crate::pool::copy(t + at, &mut code) && tests_ready(&code, at)
+            })
+    })
+}
+
+/// Runs `f` with the ready byte set, then puts back what it was; `None`,
+/// without running it, when the byte isn't known ([`ready_known`]).
+pub(crate) fn with_ready<T>(f: impl FnOnce() -> T) -> Option<T> {
+    if !ready_known() {
+        return None;
+    }
+    let at = crate::pool::title()? + READY;
     // SAFETY: a byte in the title's writable data, readable just above; the
     // game thread is the one here, as for every native call.
     let was = unsafe { std::ptr::read_volatile(at as *const u8) };
     unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
     let out = f();
     unsafe { std::ptr::write_volatile(at as *mut u8, was) };
-    out
+    Some(out)
 }
 
 fn vector(p: [f32; 3]) -> Vector3 {
@@ -429,6 +460,13 @@ pub fn rise(m: &Mod, at: Vector3, hop: Hop) -> bool {
 }
 
 fn rise_anyway(m: &Mod, at: Vector3, hop: Hop) -> bool {
+    if !ready_known() {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            m.log("skycam: not this game build's camera set-up; teleports go as before");
+        }
+        return false;
+    }
     if up() {
         return true;
     }
@@ -437,6 +475,7 @@ fn rise_anyway(m: &Mod, at: Vector3, hop: Hop) -> bool {
     let Some(start) = view(m) else { return false };
     let cam =
         with_ready(|| camera::create_camera(m, joaat("DEFAULT_SCRIPTED_CAMERA") as i32, true))
+            .flatten()
             .unwrap_or(-1);
     if cam == -1 || cam == 0 {
         m.log(&format!("skycam: the game made no camera ({cam})"));
@@ -596,6 +635,24 @@ fn here(m: &Mod) -> Option<Vector3> {
     game::player_ped(m).and_then(|me| entity::get_entity_coords(m, me, true))
 }
 
+/// A server switch begins with the camera up: it holds until the new server
+/// is joined. Nothing the trip before it asked for (a drop, a pan, a way
+/// back) is still to come, and a drop under way stops where it is.
+fn switch_over(s: &mut Sky, now: Instant) {
+    s.switch = Some(Switch {
+        asked: now,
+        joined: None,
+    });
+    s.land_at = None;
+    s.travel_to = None;
+    s.back = false;
+    if !matches!(s.phase, Phase::Rise { .. }) {
+        s.phase = Phase::Hold { at: s.last.pos };
+        s.since = now;
+    }
+    s.started = now;
+}
+
 pub fn tick(m: &Mod) {
     let now = Instant::now();
     if std::mem::take(&mut *SWITCHING.lock().unwrap_or_else(PoisonError::into_inner))
@@ -603,10 +660,7 @@ pub fn tick(m: &Mod) {
         && rise(m, at, LONG)
         && let Some(s) = sky().as_mut()
     {
-        s.switch = Some(Switch {
-            asked: now,
-            joined: None,
-        });
+        switch_over(s, now);
     }
     // Off a server, nobody is its admin (a switch has already gone up).
     if !crate::net::joined() {
@@ -840,6 +894,91 @@ mod tests {
         ));
         let travel = Phase::Travel { from: AT, to: AT };
         assert!(done(&STILL, &travel, ms(0)) && due(&STILL, &rise(), None, ms(5000)).count() == 0);
+    }
+
+    #[test]
+    fn only_the_titles_own_test_of_the_ready_byte_passes() {
+        // title+0x5A734C6 and title+0x5B7ECDA in the build this was made for.
+        assert!(tests_ready(
+            &[0x80, 0x3D, 0xCB, 0xC4, 0x10, 0x05, 0x01],
+            READY_TESTS[0]
+        ));
+        assert!(tests_ready(
+            &[0x80, 0x3D, 0xB7, 0x0C, 0x00, 0x05, 0x01],
+            READY_TESTS[1]
+        ));
+        // Another target, another compare, another value, or cut short.
+        assert!(!tests_ready(
+            &[0x80, 0x3D, 0xCB, 0xC4, 0x10, 0x05, 0x01],
+            READY_TESTS[1]
+        ));
+        assert!(!tests_ready(
+            &[0x80, 0x3E, 0xCB, 0xC4, 0x10, 0x05, 0x01],
+            READY_TESTS[0]
+        ));
+        assert!(!tests_ready(
+            &[0x80, 0x3D, 0xCB, 0xC4, 0x10, 0x05, 0x00],
+            READY_TESTS[0]
+        ));
+        assert!(!tests_ready(
+            &[0x80, 0x3D, 0xCB, 0xC4, 0x10, 0x05],
+            READY_TESTS[0]
+        ));
+    }
+
+    fn up_over(phase: Phase) -> Sky {
+        let then = Instant::now();
+        Sky {
+            cam: 1,
+            phase,
+            since: then,
+            started: then,
+            heading: 1.0,
+            last: START,
+            switch: None,
+            land_at: Some([900.0, -400.0, 12.0]),
+            back: true,
+            ending: None,
+            hop: LONG,
+            travel_to: Some([900.0, -400.0, 12.0]),
+            heard: None,
+        }
+    }
+
+    #[test]
+    fn a_switch_forgets_where_the_trip_before_it_was_going() {
+        for phase in [
+            Phase::Hold { at: AT },
+            Phase::Land {
+                at: [900.0, -400.0, 12.0],
+            },
+            Phase::Travel {
+                from: AT,
+                to: [900.0, -400.0, 12.0],
+            },
+        ] {
+            let mut s = up_over(phase);
+            let now = Instant::now();
+            switch_over(&mut s, now);
+            assert!(
+                s.land_at.is_none() && s.travel_to.is_none() && !s.back,
+                "{phase:?}"
+            );
+            assert_eq!(
+                s.phase,
+                Phase::Hold { at: START.pos },
+                "held where it is: {phase:?}"
+            );
+            assert!(
+                s.switch
+                    .is_some_and(|w| w.asked == now && w.joined.is_none())
+            );
+            assert_eq!(s.started, now, "the watchdog counts from the switch");
+        }
+        // A climb carries on to the top, and holds there.
+        let mut s = up_over(rise());
+        switch_over(&mut s, Instant::now());
+        assert!(matches!(s.phase, Phase::Rise { .. }) && s.land_at.is_none());
     }
 
     #[test]
