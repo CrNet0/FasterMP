@@ -797,7 +797,7 @@ fn finish(m: &Mod, h: &mut Held, cancel: bool) -> bool {
     if h.stage == Stage::Settling { return true; }
     if cancel {
         if h.stage != Stage::Returning {
-            crate::sky_cam::abort(m);
+            crate::sky_cam::back(h.from);
             m.log("tp: interrupted; returning to verified departure");
             h.stage = Stage::Returning;
             h.since = Instant::now();

@@ -184,6 +184,11 @@ struct Sky {
     last: Shot,
     /// A server switch holds the sky until the new server is joined.
     switch: Option<Switch>,
+    /// A drop asked for before the climb or the pan was over: it starts
+    /// once they are, never from halfway across.
+    land_at: Option<[f32; 3]>,
+    /// A trip cut short: down onto the player once it has taken them back.
+    back: bool,
     /// Handed back to the game's camera then: the camera goes once the ease
     /// is over.
     ending: Option<Instant>,
@@ -338,6 +343,8 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
         heading: start.heading,
         last: start,
         switch: None,
+        land_at: None,
+        back: false,
         ending: None,
     });
     true
@@ -353,24 +360,52 @@ pub fn travel(to: Vector3) {
         s.since = Instant::now();
         s.started = s.since;
         s.switch = None;
+        s.land_at = None;
+        s.back = false;
+    }
+}
+
+/// A trip cut short, going back to `from`: across to above it, and down onto
+/// the player once the trip is over.
+pub fn back(from: Vector3) {
+    travel(from);
+    if let Some(s) = sky().as_mut().filter(|s| s.ending.is_none()) {
+        s.back = true;
     }
 }
 
 /// Down onto `at`, then back into the game's camera.
 pub fn land(m: &Mod, at: Vector3) {
-    let heading = camera::get_gameplay_cam_rot(m, 2)
-        .map(|r| r.z)
-        .filter(|h| h.is_finite());
+    let heading = gameplay_heading(m);
     if let Some(s) = sky().as_mut().filter(|s| s.ending.is_none()) {
-        s.phase = Phase::Land { at: xyz(at) };
-        s.since = Instant::now();
         s.switch = None;
-        // Looking the way the game's camera does, behind the player, so the
-        // hand back doesn't turn the view.
-        if let Some(h) = heading {
-            s.heading = h;
+        s.back = false;
+        let now = Instant::now();
+        if matches!(s.phase, Phase::Rise { .. } | Phase::Travel { .. })
+            && !done(&s.phase, now - s.since)
+        {
+            s.land_at = Some(xyz(at));
+            return;
         }
+        drop_onto(s, xyz(at), heading, now);
     }
+}
+
+fn drop_onto(s: &mut Sky, at: [f32; 3], heading: Option<f32>, now: Instant) {
+    s.phase = Phase::Land { at };
+    s.since = now;
+    s.land_at = None;
+    // Looking the way the game's camera does, behind the player, so the hand
+    // back doesn't turn the view.
+    if let Some(h) = heading {
+        s.heading = h;
+    }
+}
+
+fn gameplay_heading(m: &Mod) -> Option<f32> {
+    camera::get_gameplay_cam_rot(m, 2)
+        .map(|r| r.z)
+        .filter(|h| h.is_finite())
 }
 
 /// Back to the game's camera quickly: a trip that was cut short.
@@ -497,6 +532,17 @@ pub fn tick(m: &Mod) {
                 });
                 return;
             }
+        }
+    }
+    if matches!(s.phase, Phase::Hold { .. }) {
+        if let Some(at) = s.land_at {
+            drop_onto(&mut s, at, gameplay_heading(m), now);
+        } else if s.back
+            && !crate::tp::busy()
+            && let Some(at) = here(m)
+        {
+            s.back = false;
+            drop_onto(&mut s, xyz(at), gameplay_heading(m), now);
         }
     }
     let next = shot(&s.phase, now.duration_since(s.since), s.heading);
