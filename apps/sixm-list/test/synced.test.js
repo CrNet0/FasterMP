@@ -21,7 +21,7 @@ function database() {
       let m;
       try { m = JSON.parse(raw); } catch { return; }
       if (m.value?.key !== k || m.until <= +now || rows.get(k)?.value.time >= m.value.time) return;
-      if (!rows.has(k) && rows.size >= +limit) return;
+      if (m.gone && !rows.has(k) && [...rows.values()].filter(x => x.gone).length >= limit - cap) return;
       if (!m.gone) {
         const others = [...rows.values()].filter(x => x.value.key !== k && !x.gone);
         if (others.length >= +cap || (m.owner && others.filter(x => x.owner === m.owner).length >= +per)) return;
@@ -30,6 +30,9 @@ function database() {
     }
     for (const [k, raw] of hash) accept(k, raw);
     for (let i = 0; i < ops.length; i += 2) accept(ops[i], ops[i+1]);
+    const dead = [...rows.values()].filter(x => x.gone)
+      .sort((a, b) => a.until - b.until || (a.value.key < b.value.key ? -1 : 1));
+    for (let i = 0; i < dead.length - (limit - cap); i++) rows.delete(dead[i].value.key);
     if (ops.length) db.commands++;
     if ([...hash.keys()].some(k => !rows.has(k))) db.commands++;
     hash.clear();
@@ -237,11 +240,63 @@ test("made-up goodbyes neither use up the database nor the room for servers", as
   const db = database();
   const store = make(db);
   const time = Math.floor(at.ms / 1000);
-  for (let i = 0; i < 5_000; i++) assert.ok((await store.remove(`made-up${i}`, { beatTime: time })).ok);
+  await store.all();
+  for (let i = 0; i < 5_000; i++) {
+    const result = await store.remove(`made-up${i}`, { beatTime: time });
+    assert.deepEqual(result, i < UNSEEN_GOODBYES ? { ok: true } : { ok: false, reason: "global" });
+  }
   assert.ok(db.calls <= 2, `${db.calls} calls`);
   assert.equal((await beat(store, "real")).ok, true);
   at.ms += SYNC_EVERY_MS + 1;
   await store.all();
   assert.ok(db.hash.size <= UNSEEN_GOODBYES + 1, `${db.hash.size} kept`);
   assert.deepEqual(await names(make(db)), ["real"]);
+});
+
+function markers(db, n) {
+  for (let i = 0; i < n; i++) {
+    const key = "gone" + i;
+    db.hash.set(key, JSON.stringify({ gone: true, owner: "", until: at.ms + 300000,
+      value: { key, time: Math.floor(at.ms / 1000) - 1 } }));
+  }
+}
+
+test("shared markers do not crowd out a remote goodbye; the pending budget refuses excess", async () => {
+  const db = database(), receiver = make(db), writer = make(db);
+  markers(db, UNSEEN_GOODBYES);
+  await receiver.all();
+  for (const k of ["remote", "extra"]) await beat(writer, k);
+  await writer.all();
+  const beatTime = Math.floor(at.ms / 1000) + 1;
+  assert.ok((await receiver.remove("remote", { beatTime })).ok);
+  for (let i = 1; i < UNSEEN_GOODBYES; i++) {
+    assert.ok((await receiver.remove("pending" + i, { beatTime })).ok);
+  }
+  assert.deepEqual(await receiver.remove("extra", { beatTime }), { ok: false, reason: "global" });
+  assert.equal(db.calls, 2);
+  at.ms += SYNC_EVERY_MS + 1;
+  assert.deepEqual(await names(receiver), ["extra"]);
+  assert.equal(db.calls, 3);
+  assert.equal(JSON.parse(db.hash.get("remote")).gone, true);
+});
+
+test("full goodbye allowance leaves every live slot available across instances", async () => {
+  const db = database(), limits = { maxServers: 2, maxServersPerIp: 2 };
+  markers(db, 2000);
+  const one = make(db, limits), two = make(db, limits);
+  await one.all();
+  await two.all();
+  const beatTime = Math.floor(at.ms / 1000) + 1;
+  await one.remove("unknown", { beatTime });
+  await beat(one, "a");
+  await beat(two, "b");
+  at.ms += SYNC_EVERY_MS + 1;
+  await one.all();
+  assert.deepEqual(await names(two), ["a", "b"]);
+  assert.equal(db.hash.size, 2002);
+  assert.equal(db.hash.has("unknown"), false);
+  assert.ok((await two.remove("a", { beatTime })).ok);
+  assert.equal(JSON.parse(db.hash.get("a")).gone, true);
+  assert.equal(db.hash.size, 2001);
+  assert.deepEqual(await names(two), ["b"]);
 });

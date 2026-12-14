@@ -604,7 +604,8 @@ const SYNC_WAIT_MS = 2_000;
 // cjson round trip would turn the listing's empty player array into an object.
 const COPY = `
 local now, cap, per, limit = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
-local old, rows, owners, live, count = {}, {}, {}, 0, 0
+local old, rows, owners, live, dead = {}, {}, {}, 0, 0
+local budget = limit - cap
 local function accept(k, raw)
   local ok, m = pcall(cjson.decode, raw)
   if not ok or type(m) ~= 'table' or type(m.value) ~= 'table' or m.value.key ~= k
@@ -612,7 +613,8 @@ local function accept(k, raw)
     or type(m.owner) ~= 'string' then return end
   local prev = rows[k]
   if prev and prev.value.time >= m.value.time then return end
-  if not prev and count >= limit then return end
+  -- Reserve every live slot. A departure replacing a live row always wins.
+  if m.gone and not prev and dead >= budget then return end
   local active = prev and not prev.gone
   local owner = m.owner
   if not m.gone then
@@ -627,7 +629,8 @@ local function accept(k, raw)
     live = live + 1
     owners[owner] = (owners[owner] or 0) + 1
   end
-  if not prev then count = count + 1 end
+  if prev and prev.gone then dead = dead - 1 end
+  if m.gone then dead = dead + 1 end
   m.raw = raw
   rows[k] = m
 end
@@ -637,6 +640,18 @@ for i = 1, #flat, 2 do
   accept(flat[i], flat[i+1])
 end
 for i = 5, #ARGV, 2 do accept(ARGV[i], ARGV[i+1]) end
+-- Only replacements at capacity can overflow. Compare all versions before
+-- retiring the earliest-expiring markers, so an old write cannot win this pass.
+if dead > budget then
+  local keys = {}
+  for k, m in pairs(rows) do if m.gone then table.insert(keys, k) end end
+  table.sort(keys, function(a, b)
+    local x, y = rows[a]['until'], rows[b]['until']
+    if x == y then return a < b end
+    return x < y
+  end)
+  for i = 1, dead - budget do rows[keys[i]] = nil end
+end
 local set, del, result = {}, {}, {}
 for k, m in pairs(rows) do
   table.insert(result, k)
@@ -661,6 +676,8 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
   const memory = createMemoryStore({ now });
   const changed = new Map();
   const gone = new Map();
+  // A shared snapshot must not spend this instance's pending allowance.
+  const unseen = new Set();
   let next = 0;
   let pause = 0;
   let nextGoodbye = 0;
@@ -674,6 +691,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       for (const map of [gone, changed]) {
         for (const [k, m] of map) if (m.until <= ms) map.delete(k);
       }
+      for (const k of unseen) if (!changed.has(k)) unseen.delete(k);
       return action();
     });
     tail = result.catch(() => {});
@@ -706,6 +724,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       memory.clearRecords();
       gone.clear();
       changed.clear();
+      unseen.clear();
       for (const [k, m] of rows) {
         if (m.gone) gone.set(k, m);
         else memory.merge(k, m);
@@ -724,12 +743,10 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     all: () => queue(async () => { await sync(); return memory.all(); }),
     put: (key, value, seconds, opts = {}) => queue(async () => {
       if (gone.get(key)?.value.time >= value.time) return { ok: false, reason: "old" };
-      if (!gone.has(key) && !memory.record(key) && memory.size() + gone.size >= limit) {
-        return { ok: false, reason: "global" };
-      }
       const done = await memory.put(key, value, seconds, { maxServers, maxServersPerIp, ...opts, beatTime: value.time });
       if (done.ok) {
         gone.delete(key);
+        unseen.delete(key);
         const m = memory.record(key);
         if (m) changed.set(key, m);
       }
@@ -739,10 +756,16 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       const time = opts.beatTime;
       if (!Number.isInteger(time) || gone.get(key)?.value.time >= time) return { ok: false, reason: "old" };
       const seen = memory.record(key) !== null;
-      if (!seen && !gone.has(key) && gone.size >= Math.min(UNSEEN_GOODBYES, limit)) return { ok: true };
+      // Only a live snapshot row or a locally accepted beat gets the fast path.
+      // Bound local churn during outages separately from the shared markers.
+      if (!gone.has(key) && ((!seen && unseen.size >= UNSEEN_GOODBYES) ||
+          gone.size >= 2 * (limit - maxServers) + UNSEEN_GOODBYES)) {
+        return { ok: false, reason: "global" };
+      }
       const done = await memory.remove(key, opts);
       if (done.ok) {
         const m = { gone: true, value: { key, time }, owner: "", until: now() + 600_000 };
+        if (!seen && !gone.has(key)) unseen.add(key);
         gone.set(key, m);
         changed.set(key, m);
         const ms = now();
