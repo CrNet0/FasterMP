@@ -173,6 +173,17 @@ pub(crate) fn after(phase: &Phase, last: Shot) -> Option<Phase> {
     }
 }
 
+/// Whether the switch's screen effects show `t` into `phase`: as the view
+/// leaves the player and in the last step down to them (and on through the
+/// hand back), never while it is up, so the sky shows.
+pub(crate) fn effect_wanted(phase: &Phase, t: Duration) -> bool {
+    match phase {
+        Phase::Rise { .. } => t < EASE_UP + Duration::from_millis(150),
+        Phase::Land { .. } => t >= STEP * 2,
+        Phase::Travel { .. } | Phase::Hold { .. } => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sky {
     cam: i32,
@@ -192,6 +203,8 @@ struct Sky {
     /// Handed back to the game's camera then: the camera goes once the ease
     /// is over.
     ending: Option<Instant>,
+    /// The switch's screen effects are on ([`effect_wanted`]).
+    effect: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,7 +266,7 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             *TEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             Ok("sky camera: up and back down here".into())
         }
-        Some("fx") => crate::switch_fx::command(m),
+        Some("fx") => crate::switch_fx::command(m, &args[1..]),
         Some("stop") => {
             cancel(m);
             Ok("sky camera: back to the game's camera".into())
@@ -348,6 +361,7 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
         land_at: None,
         back: false,
         ending: None,
+        effect: true,
     });
     true
 }
@@ -389,12 +403,11 @@ pub fn land(m: &Mod, at: Vector3) {
             s.land_at = Some(xyz(at));
             return;
         }
-        drop_onto(m, s, xyz(at), heading, now);
+        drop_onto(s, xyz(at), heading, now);
     }
 }
 
-fn drop_onto(m: &Mod, s: &mut Sky, at: [f32; 3], heading: Option<f32>, now: Instant) {
-    crate::switch_fx::play(m);
+fn drop_onto(s: &mut Sky, at: [f32; 3], heading: Option<f32>, now: Instant) {
     s.phase = Phase::Land { at };
     s.since = now;
     s.land_at = None;
@@ -535,20 +548,28 @@ pub fn tick(m: &Mod) {
                 with_ready(|| {
                     camera::render_script_cams(m, false, true, EASE_BACK, true, false, 0)
                 });
-                crate::switch_fx::stop(m);
                 return;
             }
         }
     }
     if matches!(s.phase, Phase::Hold { .. }) {
         if let Some(at) = s.land_at {
-            drop_onto(m, &mut s, at, gameplay_heading(m), now);
+            drop_onto(&mut s, at, gameplay_heading(m), now);
         } else if s.back
             && !crate::tp::busy()
             && let Some(at) = here(m)
         {
             s.back = false;
-            drop_onto(m, &mut s, xyz(at), gameplay_heading(m), now);
+            drop_onto(&mut s, xyz(at), gameplay_heading(m), now);
+        }
+    }
+    let want = effect_wanted(&s.phase, now.duration_since(s.since));
+    if want != s.effect {
+        s.effect = want;
+        if want {
+            crate::switch_fx::play(m);
+        } else {
+            crate::switch_fx::stop(m);
         }
     }
     let next = shot(&s.phase, now.duration_since(s.since), s.heading);
@@ -654,6 +675,16 @@ mod tests {
         }
         // The player far below the top.
         const { assert!(STEPS[2] - 600.0 >= 300.0) };
+    }
+
+    #[test]
+    fn the_effects_show_only_leaving_and_coming_back() {
+        assert!(effect_wanted(&rise(), ms(0)) && effect_wanted(&rise(), EASE_UP));
+        assert!(!effect_wanted(&rise(), EASE_UP + STEP));
+        let pan = Phase::Travel { from: AT, to: AT };
+        assert!(!effect_wanted(&pan, ms(0)) && !effect_wanted(&Phase::Hold { at: AT }, ms(0)));
+        let land = Phase::Land { at: AT };
+        assert!(!effect_wanted(&land, STEP) && effect_wanted(&land, STEP * 2 + ms(1)));
     }
 
     #[test]

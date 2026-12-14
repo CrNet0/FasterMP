@@ -1,53 +1,96 @@
-//! The title's own screen effect of its character switch (a blur and a
-//! tint), for the sky camera ([`crate::sky_cam`]).
+//! The title's own screen effects of its character switch, for the sky
+//! camera ([`crate::sky_cam`]): shown as the view leaves the player and as
+//! it comes back down to them, never in between.
 //!
 //! Found by recording (`fxtrace`) the natives the story's scripts call as a
-//! switch begins: it plays the effect [`SWITCH_EFFECT`] by hash (and slows
-//! time to a tenth for a moment). Checked in game 2026-12-14: played this
-//! way it shows, and it stays until stopped. Like the script cameras, it is
-//! played with the title's ready byte set ([`crate::sky_cam::with_ready`]).
+//! switch begins: it plays the effect `9bf22e99` (a blur) by hash. The
+//! title's own switch code (title+0x265B60E) plays "SwitchHUDIn" too. Played
+//! by hash, an effect shows until stopped (checked in game 2026-12-14).
+//! Like the script cameras, they are played with the title's ready byte set
+//! ([`crate::sky_cam::with_ready`]).
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Args, Mod};
 
-/// The effect played as the story's switch begins.
-const SWITCH_EFFECT: u32 = 0x9BF2_2E99;
+use crate::script_markers::joaat;
+
+/// The story's switch's blur.
+const BLUR: u32 = 0x9BF2_2E99;
 /// Play and stop an effect by its hash (`i`).
 const PLAY_EFFECT: u64 = 0x4750_A74C_6472_A2B3;
 const STOP_EFFECT: u64 = 0xABE5_4678_528B_3DD5;
-/// `skycam fx` shows it this long.
+/// `skycam fx` shows them this long.
 const SHOW: Duration = Duration::from_secs(4);
 
-static SHOWING: Mutex<Option<Instant>> = Mutex::new(None);
+/// The effects of a switch.
+fn effects() -> [u32; 2] {
+    [BLUR, joaat("SwitchHUDIn")]
+}
 
-/// The switch's effect on (again, from its start).
-pub fn play(m: &Mod) {
+static SHOWING: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
+
+fn play_these(m: &Mod, hashes: &[u32]) {
     crate::sky_cam::with_ready(|| {
-        let _ = m.call(STOP_EFFECT, &Args::new().uint(SWITCH_EFFECT));
-        let _ = m.call(PLAY_EFFECT, &Args::new().uint(SWITCH_EFFECT));
+        for &h in hashes {
+            let _ = m.call(STOP_EFFECT, &Args::new().uint(h));
+            let _ = m.call(PLAY_EFFECT, &Args::new().uint(h));
+        }
     });
 }
 
-/// The switch's effect off.
-pub fn stop(m: &Mod) {
-    crate::sky_cam::with_ready(|| m.call(STOP_EFFECT, &Args::new().uint(SWITCH_EFFECT)));
+fn stop_these(m: &Mod, hashes: &[u32]) {
+    crate::sky_cam::with_ready(|| {
+        for &h in hashes {
+            let _ = m.call(STOP_EFFECT, &Args::new().uint(h));
+        }
+    });
 }
 
-/// `skycam fx`: the effect for a few seconds, here.
-pub fn command(m: &Mod) -> Result<String, String> {
-    play(m);
-    *SHOWING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-    Ok(format!("the switch's effect for {} s", SHOW.as_secs()))
+/// The switch's effects on (again, from their start).
+pub fn play(m: &Mod) {
+    play_these(m, &effects());
+}
+
+/// The switch's effects off.
+pub fn stop(m: &Mod) {
+    stop_these(m, &effects());
+}
+
+/// `skycam fx [name|0xhash …]`: effects for a few seconds, here: the
+/// switch's, or those named.
+pub fn command(m: &Mod, names: &[&str]) -> Result<String, String> {
+    let hashes: Vec<u32> = if names.is_empty() {
+        effects().to_vec()
+    } else {
+        names
+            .iter()
+            .map(|n| match n.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).map_err(|e| format!("{n}: {e}")),
+                None => Ok(joaat(n)),
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let mut showing = SHOWING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, was)) = showing.take() {
+        stop_these(m, &was);
+    }
+    play_these(m, &hashes);
+    let said: Vec<String> = hashes.iter().map(|h| format!("{h:08x}")).collect();
+    *showing = Some((Instant::now(), hashes));
+    Ok(format!(
+        "effects {} for {} s",
+        said.join(" "),
+        SHOW.as_secs()
+    ))
 }
 
 pub fn tick(m: &Mod) {
     let mut showing = SHOWING.lock().unwrap_or_else(PoisonError::into_inner);
-    if showing.is_some_and(|at| at.elapsed() >= SHOW) {
-        *showing = None;
-        if !crate::sky_cam::up() {
-            stop(m);
-        }
+    if showing.as_ref().is_some_and(|(at, _)| at.elapsed() >= SHOW)
+        && let Some((_, was)) = showing.take()
+    {
+        stop_these(m, &was);
     }
 }
