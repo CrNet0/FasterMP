@@ -274,6 +274,12 @@ fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// No trip, or one whose ground has carried the player for a moment: the
+/// sky camera may hand back then, with no fall left to see.
+pub fn grounded() -> bool {
+    held().is_none_or(|h| h.stage == Stage::Settling && h.carried)
+}
+
 pub fn busy() -> bool {
     held().is_some() || EXIT.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
@@ -409,6 +415,8 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool) -> Result<(
         .filter(|(ped, p, _)| *ped == me && p.distance(from) > 2.5).map(|(_, p, _)| p);
     let mut h = Held { me, body: Body { guid: g, model }, route, public, from, to, clearance, refuge, probe,
         hover: high(to), seen: None, carried: false, adjusted: false, stage, started: now, since: now, released: false, detached: None, rescued: false };
+    // Before the move: the sky camera takes over from the view there.
+    if stage == Stage::Leaving { crate::sky_cam::rise(m, from); }
     // No stage starts without a positive freeze readback. A dispatch whose
     // readback failed may still need undoing at the verified origin.
     if !freeze(m, g, true) || !place(m, g, if stage == Stage::Leaving { high(from) } else { to }) {
@@ -718,6 +726,11 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
     };
     if !place(m, h.body.guid, at) { return !finish(m, h, true); }
     if next == Stage::Probing { h.hover = at; }
+    match next {
+        Stage::Above => crate::sky_cam::travel(h.to),
+        Stage::Landing => crate::sky_cam::land(m, h.to),
+        _ => {}
+    }
     h.stage = next;
     h.since = Instant::now();
     true
@@ -784,6 +797,7 @@ fn finish(m: &Mod, h: &mut Held, cancel: bool) -> bool {
     if h.stage == Stage::Settling { return true; }
     if cancel {
         if h.stage != Stage::Returning {
+            crate::sky_cam::abort(m);
             m.log("tp: interrupted; returning to verified departure");
             h.stage = Stage::Returning;
             h.since = Instant::now();

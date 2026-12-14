@@ -13,7 +13,10 @@ zone or `/w #12 hello` for player 12. Whispers still pass through the server.
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. If `/players` shows them but the roster doesn't, compare
 the zones in `/players` and game mode. When you're both visible, try `/tp #12`. This puts
-you **near** them, not in their car. Wait for a fresh position and for
+you **near** them, not in their car. A long move (150 m or more), and a
+switch from one server to another, goes through the sky: the view rises
+above you, crosses over and drops back onto you. `skycam off` in F9 turns
+that off. Wait for a fresh position and for
 them to be alive and on the ground. Use the number if names are ambiguous.
 A name prefix must match just one visible peer. A recent old number can
 follow the same player to a new number only while they are visible in

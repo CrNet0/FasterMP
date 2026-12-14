@@ -150,6 +150,7 @@ mod list_menu;
 mod game_interaction;
 mod game_prompt;
 mod script_markers;
+mod sky_cam;
 mod game_notice;
 mod unload_release;
 mod leftovers;
@@ -224,7 +225,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | name [n] | rules | players | things [watch 1..60] | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause)";
+update [now] (this build; load a newer one) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|stop] (the sky camera for long teleports and server switches)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -354,6 +355,7 @@ fn main(m: Mod) {
         timed(&ticker, "net", || net::tick(&ticker));
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
+        sky_cam::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
         protection::tick(&ticker);
@@ -407,6 +409,7 @@ fn main(m: Mod) {
         things::stop();
         held::stop(&unloader);
         tp::stop(&unloader);
+        sky_cam::stop(&unloader);
         // The mod going must not leave our own character hidden.
         protection::drain(&unloader);
         skin::stop(&unloader);
@@ -653,6 +656,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
                 tp::go(m, &who)
             }
         }
+        "skycam" => sky_cam::command(m, &w.collect::<Vec<_>>()),
         "fight" => combat::option(w.next(), w.next()),
         "puppets" => match w.next() {
             Some("on") => {
