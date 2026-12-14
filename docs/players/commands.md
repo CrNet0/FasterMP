@@ -202,7 +202,8 @@ admin) calls it off.
    `/race undo` takes the last one back; `/race cp x y z` places one by coordinates.
 3. `/race car tulip` (or a model hash), `/race time 21:30` and `/race weather rain` set the car, time
    and weather. The defaults are the tulip, 12:00 and clear. Weathers: sunny, clear, clouds, overcast,
-   fog, drizzle, rain, thunder, hurricane.
+   fog, drizzle, rain, thunder, hurricane. `/race ghost on` makes it a ghost race: the cars pass through
+   each other the whole way (off by default: they collide from 10 seconds after GO).
 4. `/race save` keeps it, and its start appears on everyone's map. Up to 16 races. Saving ends the
    definition: E goes back to the game until the next `/race new` or `/race edit`.
 

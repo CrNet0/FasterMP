@@ -135,6 +135,40 @@ fn only_admins_define_races_and_they_are_kept() {
 }
 
 #[test]
+fn a_ghost_race_is_kept_and_sent_to_the_racers() {
+    let vm = server();
+    run(&vm, 1, "new oval");
+    run(&vm, 1, "cp 0 0 0");
+    run(&vm, 1, "cp 0 100 0");
+    run(&vm, 1, "ghost maybe");
+    assert!(last_said(&vm, 1).starts_with("/race ghost on:"));
+    run(&vm, 1, "ghost on");
+    assert_eq!(last_said(&vm, 1), "Ghost race: no collisions between the cars.");
+    run(&vm, 1, "save");
+    assert_eq!(
+        last_said(&vm, 1),
+        "Saved oval: 1 checkpoints, car tulip, 12:00, clear, no collisions. Its start is on everyone's map."
+    );
+    assert_eq!(vm.eval("return saved.races.oval.ghost").unwrap(), json!(true));
+    // Edited, it stays one until turned off.
+    run(&vm, 1, "edit oval");
+    assert!(last_said(&vm, 1).contains(", no collisions."));
+    run(&vm, 1, "ghost off");
+    run(&vm, 1, "save");
+    assert_eq!(vm.eval("return saved.races.oval.ghost == nil").unwrap(), json!(true));
+    run(&vm, 1, "edit oval");
+    run(&vm, 1, "ghost on");
+    run(&vm, 1, "save");
+    // The racers are told with the track.
+    vm.load("m", "at(2, 3, 2)").unwrap();
+    open(&vm, 2, "oval");
+    assert_eq!(
+        vm.eval("local t = sent_named('race:track') return t[1][8].ghost").unwrap(),
+        json!(true)
+    );
+}
+
+#[test]
 fn a_race_opened_at_its_start_runs_in_its_own_world() {
     let vm = server();
     define(&vm);
@@ -153,7 +187,7 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
     let track = vm.eval("local t = sent_named('race:track') return {t[1][1], t[1][6], t[1][7], t[1][8]}").unwrap();
     assert_eq!(
         track,
-        json!([2, [0, -6, 0], "airport", {"hour": 21, "minute": 30, "weather": "rain", "traffic": false}])
+        json!([2, [0, -6, 0], "airport", {"hour": 21, "minute": 30, "weather": "rain", "traffic": false, "ghost": false}])
     );
     assert_eq!(vm.eval("local s = sent_named('race:starts') return s[#s][4]").unwrap(), json!("airport"));
     // P3 is in another part of the world and joins by command: the same grid spot.
@@ -552,6 +586,35 @@ fn a_racer_who_gets_out_goes_back_to_their_last_checkpoint() {
     // The race over: no reset point.
     tell(&vm, "race:end", &[json!(1), json!("Everyone has finished.")]);
     assert_eq!(vm.eval("return respawns[#respawns]").unwrap(), json!([false, false]));
+}
+
+#[test]
+fn in_a_ghost_race_the_cars_never_turn_solid() {
+    let vm = client_with(
+        true,
+        "respawns, done, wrecked = {}, 0, 0
+        race.respawn = function(at, now) table.insert(respawns, {at or false, now or false}) return true end
+        race.resets = function() return done, wrecked end",
+    );
+    let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
+    tell(
+        &vm,
+        "race:track",
+        &[json!(1), track, json!(12), json!([0, -6, 0]), json!("airport"), json!({"hour": 12, "minute": 0, "weather": "clear", "ghost": true})],
+    );
+    tell(&vm, "race:car", &[json!(1), json!(102)]);
+    tell(&vm, "race:countdown", &[json!(1), json!(1000)]);
+    frame(&vm, 0.0);
+    frame(&vm, 1.0);
+    // Long past the ten seconds, and after a reset's moment: still ghosts.
+    frame(&vm, 20.0);
+    vm.load("p", "done = 1").unwrap();
+    frame(&vm, 21.0);
+    frame(&vm, 30.0);
+    assert_eq!(vm.eval("return ghosts").unwrap(), json!([true, true]));
+    // The race over: solid again.
+    tell(&vm, "race:end", &[json!(1), json!("Everyone has finished.")]);
+    assert_eq!(vm.eval("return ghosts[#ghosts]").unwrap(), json!(false));
 }
 
 #[test]

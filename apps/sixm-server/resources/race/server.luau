@@ -113,13 +113,15 @@ local function definition(saved)
     local hour = if type(saved.hour) == "number" and saved.hour >= 0 and saved.hour <= 23 then saved.hour // 1 else 12
     local minute = if type(saved.minute) == "number" and saved.minute >= 0 and saved.minute <= 59 then saved.minute // 1 else 0
     local weather = if type(saved.weather) == "string" and known_weather(saved.weather) then saved.weather else "clear"
-    return {points = points, car = car, hour = hour, minute = minute, weather = weather}
+    -- Ghost races: the racers' cars pass through each other the whole way.
+    return {points = points, car = car, hour = hour, minute = minute, weather = weather, ghost = saved.ghost == true}
 end
 
 local function stored(def)
     local pts = {}
     for i, p in def.points do pts[i] = {p.x, p.y, p.z} end
-    return {points = pts, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather}
+    return {points = pts, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather,
+        ghost = if def.ghost then true else nil}
 end
 
 -- Every saved race by name: `races`, then tracks saved before races had
@@ -229,7 +231,7 @@ local function send_track(id)
     for i, p in r.points do pts[i] = {p.x, p.y, p.z} end
     local g = r.racers[id] and grid(r.points)
     net.emit(id, "race:track", r.serial, pts, RADIUS, if g then {g.x, g.y, g.z} else false, r.name,
-        {hour = r.def.hour, minute = r.def.minute, weather = r.def.weather, traffic = false})
+        {hour = r.def.hour, minute = r.def.minute, weather = r.def.weather, traffic = false, ghost = r.def.ghost == true})
     local me = r.racers[id]
     if me and me.car then net.emit(id, "race:car", r.serial, me.car) end
 end
@@ -547,7 +549,7 @@ end)
 -- Commands
 
 local HELP = "Use /race join, /race leave, /race list or /race status. Admins: /race new <name>, /race edit <name>, "
-    .. "/race cp, /race undo, /race car <model>, /race time <hh:mm>, /race weather <name>, /race save, "
+    .. "/race cp, /race undo, /race car <model>, /race time <hh:mm>, /race weather <name>, /race ghost on|off, /race save, "
     .. "/race delete <name>, /race start, /race end."
 
 local function status(src)
@@ -582,8 +584,8 @@ local function drafting(src)
 end
 
 local function describe(d)
-    return string.format("%s: %d checkpoints, car %s, %02d:%02d, %s", d.name, math.max(0, #d.points - 1),
-        d.carName or d.car, d.hour, d.minute, d.weather)
+    return string.format("%s: %d checkpoints, car %s, %02d:%02d, %s%s", d.name, math.max(0, #d.points - 1),
+        d.carName or d.car, d.hour, d.minute, d.weather, if d.ghost then ", no collisions" else "")
 end
 
 local function name_arg(src, args)
@@ -604,7 +606,7 @@ function commands.new(src, args)
     if saved_races()[name] then return tell(src, "There is a race by that name. /race edit " .. name .. " changes it.") end
     drafts[src] = {name = name, points = {}, car = DEFAULT_CAR, carName = "tulip", hour = 12, minute = 0, weather = "clear"}
     tell(src, string.format("Defining the %s race. /race cp (or E) at the start line, then at each "
-        .. "checkpoint in order; /race car, /race time and /race weather set the rest; /race save when done.", name))
+        .. "checkpoint in order; /race car, /race time, /race weather and /race ghost set the rest; /race save when done.", name))
     drafting(src)
 end
 
@@ -616,7 +618,8 @@ function commands.edit(src, args)
     if not def then return tell(src, "No race by that name. /race list shows them.") end
     local points = {}
     for i, p in def.points do points[i] = {x = p.x, y = p.y, z = p.z} end
-    drafts[src] = {name = name, points = points, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather}
+    drafts[src] = {name = name, points = points, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather,
+        ghost = def.ghost}
     tell(src, "Editing " .. describe(drafts[src]) .. ". /race save when done.")
     drafting(src)
 end
@@ -713,6 +716,19 @@ function commands.weather(src, args)
     tell(src, "Weather set: " .. w .. ".")
 end
 
+-- `/race ghost on|off`: the racers' cars pass through each other the whole
+-- race (on), or only off the grid and for a moment after a reset (off).
+function commands.ghost(src, args)
+    local d = draft(src)
+    if not d then return end
+    local v = string.lower(args[2] or "")
+    if v ~= "on" and v ~= "off" then
+        return tell(src, "/race ghost on: the cars pass through each other the whole race; off: they collide after the start.")
+    end
+    d.ghost = v == "on"
+    tell(src, if d.ghost then "Ghost race: no collisions between the cars." else "The cars collide after the start.")
+end
+
 function commands.save(src)
     local d = draft(src)
     if not d then return end
@@ -794,7 +810,7 @@ register_command("race", function(src, args)
         return tell(src, "From the console: race status, race end, race list or race delete <name>.")
     end
     f(src, args)
-end, {help = "car races: /race join, leave, list, status; admins: new, edit, cp, undo, car, time, weather, save, delete, start, end"})
+end, {help = "car races: /race join, leave, list, status; admins: new, edit, cp, undo, car, time, weather, ghost, save, delete, start, end"})
 
 -- Players already here when races (re)start see the starts too.
 send_starts(-1)

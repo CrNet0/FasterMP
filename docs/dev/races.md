@@ -47,7 +47,8 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
 
 1. **Definition.** Only admins (`is_admin`) define races: `/race new <name>` starts a draft, `/race cp`
    adds the admin's position as the next point (20 m apart at least, 64 points at most; point 1 is the
-   start line, the last the finish), `/race car`, `/race time` and `/race weather` set the rest, and
+   start line, the last the finish), `/race car`, `/race time`, `/race weather` and `/race ghost on|off` (a ghost race: no collisions
+   between the racers' cars the whole way, sent as `ghost` in the track's settings) set the rest, and
    `/race save` stores it. Up to 16 races; every change of the list goes to every player (`race:starts`:
    each start line, and the race now taking racers), as does the list on joining. While a definition is
    open, the admin's game is told its name and count (`race:draft`, nil once saved) and shows them; E

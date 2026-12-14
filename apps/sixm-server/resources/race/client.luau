@@ -12,7 +12,7 @@
 -- player in the race's car (and keeps them in it until they finish),
 -- `race.hold` keeps it still until GO, and `race.ghost` lets the racers' cars
 -- (all made on the one grid spot) pass through each other until GHOST_FOR
--- seconds after the start and they are apart. From GO, `race.respawn` gives
+-- seconds after the start and they are apart (a ghost race: the whole way). From GO, `race.respawn` gives
 -- the host the last checkpoint passed: a racer who gets out (stuck, missed a
 -- checkpoint, crashed) is put back there in the car, repaired, and a ghost
 -- for RESET_GHOST seconds. The server can send a racer back the same way.
@@ -378,6 +378,8 @@ net.on("race:track", function(serial, list, radius, grid, name, settings)
         if a and b and flat(a, b) > 0.001 then dx, dy = (b.x - a.x) / flat(a, b), (b.y - a.y) / flat(a, b) end
         teleport.to(current.grid.x - dy * STAND_ASIDE, current.grid.y + dx * STAND_ASIDE, current.grid.z)
     end
+    -- A ghost race: the cars pass through each other the whole way.
+    current.ghostAll = type(settings) == "table" and settings.ghost == true
     lock_world(settings)
     draw_marks()
 end)
@@ -497,7 +499,7 @@ on("tick", function()
             r.resets, r.wrecks = done, wrecked
         end
     end
-    if r.state == "running" and r.goAt and not r.solid and t >= r.goAt + GHOST_FOR then
+    if r.state == "running" and r.goAt and not r.solid and not r.ghostAll and t >= r.goAt + GHOST_FOR then
         -- Each car turns solid once it is out of the others.
         r.solid = true
         if not r.ghostUntil then ghost(false) end
