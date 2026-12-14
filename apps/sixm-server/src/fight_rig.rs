@@ -8,7 +8,8 @@ use std::{
 
 #[derive(clap::Args)]
 pub(super) struct Options {
-    /// Dedicated two-client local test only; ignores ordinary bot options.
+    /// Never use a shared host: loopback does not isolate peers. Spar deals real game damage.
+    /// Dedicated consenting local pair only; pin local game public key in SIXM_FIGHT_PEER.
     #[arg(long)]
     isolated_fight: bool,
     #[arg(long, conflicts_with = "echo_fight")]
@@ -73,6 +74,27 @@ enum Cue {
     Contact,
 }
 
+// Upper bound preserves insertion order for equal deadlines.
+fn schedule(queue: &mut VecDeque<(u128, Cue)>, due: u128, cue: Cue) {
+    let index = queue.partition_point(|(t, _)| *t <= due);
+    queue.insert(index, (due, cue));
+}
+
+fn take_due(queue: &mut VecDeque<(u128, Cue)>, now: u128) -> Option<Cue> {
+    if queue.front()?.0 > now {
+        return None;
+    }
+    queue.pop_front().map(|(_, cue)| cue)
+}
+
+fn verified_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn health_loss(hp: i16, requested: i32) -> i16 {
+    requested.clamp(0, i32::from(hp)) as i16
+}
+
 impl Options {
     pub(super) fn requested(&self) -> bool {
         self.isolated_fight
@@ -86,6 +108,12 @@ impl Options {
         if !self.isolated_fight || self.spar == self.echo_fight || !local(server) {
             return eprintln!(
                 "Need --isolated-fight, a literal loopback socket and exactly one fight mode"
+            );
+        }
+        let expected = std::env::var("SIXM_FIGHT_PEER").unwrap_or_default();
+        if !verified_key(&expected) {
+            return eprintln!(
+                "Pin the consenting local game's verified public key in SIXM_FIGHT_PEER"
             );
         }
         let Ok(identity) = Identity::generate() else {
@@ -133,6 +161,13 @@ impl Options {
             {
                 return;
             }
+            if !v
+                .players
+                .get(&peer)
+                .is_some_and(|info| info.key.eq_ignore_ascii_case(&expected))
+            {
+                return eprintln!("Unexpected peer; refusing fight");
+            }
             let Some(&(p, at)) = v.states.get(&peer) else {
                 if round.is_some() {
                     return;
@@ -162,7 +197,7 @@ impl Options {
                             -1,
                         );
                         if self.echo_fight {
-                            queue.push_back((now + delay, Cue::Swing(target.is_some())))
+                            schedule(&mut queue, now + delay, Cue::Swing(target.is_some()))
                         }
                     }
                     Event::Impact { from, impact: i }
@@ -174,7 +209,9 @@ impl Options {
                         if !self.spar || hp == 0 || i.damage <= 0 {
                             continue;
                         }
-                        hp -= i.damage.min(i32::from(hp)) as i16;
+                        let lost = health_loss(hp, i.damage);
+                        hp -= lost;
+                        println!("HP requested={} lost={} remaining={}", i.damage, lost, hp);
                         log("applied", "bot", i.damage, i.bone);
                         if hp == 0 {
                             queue.clear();
@@ -198,29 +235,30 @@ impl Options {
             }
             if elapsed < 58000 && motion != Some(at) {
                 motion = Some(at);
-                queue.push_back((now + delay, Cue::State(place(p, self.echo_fight, hp))));
+                schedule(
+                    &mut queue,
+                    now + delay,
+                    Cue::State(place(p, self.echo_fight, hp)),
+                );
             }
             if self.echo_fight
                 && let Some((n, data, stamp)) = v.poses.get(&peer)
                 && pose != Some(*stamp)
             {
                 pose = Some(*stamp);
-                queue.push_back((now + delay, Cue::Pose(*n, data.to_vec())));
+                schedule(&mut queue, now + delay, Cue::Pose(*n, data.to_vec()));
             }
             // First 24 seconds: one miss, two contacts. Then defend only.
             if self.spar && next < 9 && elapsed >= 2000 + next * 2500 {
                 if hp > 0 && p.health > 0 {
-                    queue.push_back((now + delay, Cue::Swing(next % 3 != 0)))
+                    schedule(&mut queue, now + delay, Cue::Swing(next % 3 != 0))
                 }
                 next += 1;
             }
             if queue.len() > 512 {
                 return;
             }
-            while queue.front().is_some_and(|(due, _)| *due <= now) {
-                let Some((_, cue)) = queue.pop_front() else {
-                    break;
-                };
+            while let Some(cue) = take_due(&mut queue, now) {
                 if loss.drop_next(self.loss.unwrap_or_default()) {
                     log("drop", "none", 0, -1);
                     if matches!(cue, Cue::Contact) {
@@ -243,8 +281,7 @@ impl Options {
                         if self.spar && hit {
                             armed = true;
                             let due = now + super::SWING_LANDS.as_millis();
-                            let index = queue.partition_point(|(t, _)| *t <= due);
-                            queue.insert(index, (due, Cue::Contact));
+                            schedule(&mut queue, due, Cue::Contact);
                         }
                     }
                     Cue::Contact => {
@@ -289,5 +326,37 @@ mod tests {
     fn deterministic() {
         let mut loss = Loss::default();
         assert_eq!((0..100).filter(|_| loss.drop_next(23)).count(), 23);
+    }
+
+    #[test]
+    fn movement_before_contact() {
+        for lag in [0u128, 200, 1000] {
+            let mut q = VecDeque::new();
+            let mut loss = Loss::default();
+            schedule(&mut q, lag, Cue::Swing(true));
+            assert!(matches!(take_due(&mut q, lag), Some(Cue::Swing(true))));
+            assert!(!loss.drop_next(25));
+            schedule(&mut q, lag + 400, Cue::Contact);
+            for step in [10, 20] {
+                schedule(&mut q, lag + step, Cue::State(PlayerState::default()));
+                assert!(take_due(&mut q, lag + step - 1).is_none());
+                assert!(matches!(take_due(&mut q, lag + step), Some(Cue::State(_))));
+                assert!(!loss.drop_next(25));
+            }
+            schedule(&mut q, lag + 400, Cue::Pose(1, vec![]));
+            assert!(take_due(&mut q, lag + 399).is_none());
+            assert!(matches!(take_due(&mut q, lag + 400), Some(Cue::Contact)));
+            assert!(loss.drop_next(25));
+            assert!(matches!(take_due(&mut q, lag + 400), Some(Cue::Pose(1, _))));
+            assert!(q.is_empty());
+        }
+    }
+    #[test]
+    fn overkill_and_pin() {
+        assert_eq!(health_loss(7, 20), 7);
+        assert_eq!(health_loss(200, 20), 20);
+        assert!(!verified_key(""));
+        assert!(!verified_key("guest:1"));
+        assert!(verified_key(&"ab".repeat(32)));
     }
 }

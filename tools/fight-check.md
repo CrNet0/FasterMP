@@ -1,6 +1,12 @@
 # Local sparring diagnostic
 
 Isolated loopback-only server with a single consenting on-foot tester. No port forwarding.
+Never use a shared host. Spar sends real in-game damage. Before starting, set
+SIXM_FIGHT_PEER to the consenting local game's verified 64-hex public key
+(not private key material). Missing, guest or mismatched identities fail closed.
+The pin checks identity, not physical location. Keep the host isolated.
+HP lines distinguish requested damage from clamped loss; applied rows retain
+requested damage for matching. Ordinary bot options are ignored.
 Run one at a time with a literal loopback socket in place of SOCKET:
 
     sixm-server bot SOCKET --isolated-fight --spar --lag 0 --loss 0
