@@ -4485,15 +4485,42 @@ struct Carrying { car: Guid, carried: Option<Carried>, ended: Option<Instant>, s
 /// By car, for the few that are or were carried: all on the game tick.
 static CARRYING: Mutex<Vec<Carrying>> = Mutex::new(Vec::new());
 
+/// How near `target` nothing else may be for a car to be put there: a car's width.
+const PLACE_CLEAR: f32 = 2.5;
+
 /// Whether a car may be put at `target`: nothing is within a car's width of
-/// it but this car and who is in it. An unread answer is a no.
+/// it but this car and who is in it. The game names only the nearest car and
+/// person: where that is this car or one in it, a second may stand beside
+/// it, so the game's lists are looked through without them. An unread
+/// answer is a no.
 fn place_clear(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3) -> bool {
-    let car_clear = world::closest_vehicle_read(m, target, 2.5, 0).is_some_and(|g| g.is_none_or(|g| g == veh));
-    car_clear && match world::closest_ped_read(m, target, 2.5) {
+    let rider = |g: Guid| Some(g) == driver || world::vehicle_of(m, g) == Some(veh);
+    clear_but(world::closest_vehicle_read(m, target, PLACE_CLEAR, 0), |g| g == veh,
+        || world::others_near(m, target, PLACE_CLEAR, false, |g| g == veh))
+        && clear_but(world::closest_ped_read(m, target, PLACE_CLEAR), rider,
+            || world::others_near(m, target, PLACE_CLEAR, true, rider))
+}
+
+/// Clear of everything but what `ours` names: nothing nearest; or the nearest
+/// ours and `others` (the rest looked through) none. Unread is not clear.
+fn clear_but<G: Copy>(nearest: Option<Option<G>>, ours: impl Fn(G) -> bool, others: impl FnOnce() -> Option<bool>) -> bool {
+    match nearest {
         Some(None) => true,
-        Some(Some(g)) => Some(g) == driver || world::vehicle_of(m, g) == Some(veh),
-        None => false,
+        Some(Some(g)) if ours(g) => others() == Some(false),
+        _ => false,
     }
+}
+
+#[test]
+fn a_place_is_clear_only_with_nothing_but_the_car_and_its_riders() {
+    let mine = |g: u32| g == 1;
+    assert!(clear_but(Some(None), mine, || panic!("not looked through")));
+    assert!(!clear_but(Some(Some(2)), mine, || panic!("not looked through")));
+    assert!(!clear_but::<u32>(None, mine, || panic!("not looked through")));
+    // The nearest is the car itself (or its driver): the rest decides.
+    assert!(clear_but(Some(Some(1)), mine, || Some(false)));
+    assert!(!clear_but(Some(Some(1)), mine, || Some(true)), "a second beside it");
+    assert!(!clear_but(Some(Some(1)), mine, || None), "unread");
 }
 
 /// The cars moved by their driver's far state: the object, since when and

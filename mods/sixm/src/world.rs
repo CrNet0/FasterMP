@@ -248,6 +248,45 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
     Some(near)
 }
 
+/// The game's cars or people and where they are, their places read at most
+/// every 250 ms. `None` when the pool cannot be read.
+fn listed_places(m: &Mod, peds: bool) -> Option<Vec<(Guid, Vector3)>> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Places = Mutex<Option<(Instant, Vec<(Guid, Vector3)>)>>;
+    static CARS: Places = Mutex::new(None);
+    static PEOPLE: Places = Mutex::new(None);
+    let mut listed = (if peds { &PEOPLE } else { &CARS }).lock().unwrap_or_else(|e| e.into_inner());
+    if listed.as_ref().is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(250)) {
+        let all = if peds { crate::pool::peds() } else { crate::pool::vehicles() }?;
+        let places = all.into_iter().filter_map(|g| Some((g, larp_mod_api::game::coords(m, g)?))).collect();
+        *listed = Some((Instant::now(), places));
+    }
+    listed.as_ref().map(|(_, p)| p.clone())
+}
+
+/// Whether anything in `places` but what `skip` names is within `radius` of `at`.
+pub(crate) fn others_within<G: Copy>(places: &[(G, Vector3)], at: Vector3, radius: f32, mut skip: impl FnMut(G) -> bool) -> bool {
+    places.iter().any(|&(g, c)| c.distance(at) <= radius && !skip(g))
+}
+
+/// Whether a car (`peds` false) or a person other than those `skip` names is
+/// within `radius` of `at`, from the game's pools: where the nearest one is
+/// one of those skipped, a second may be beside it. `None`: not readable.
+pub fn others_near(m: &Mod, at: Vector3, radius: f32, peds: bool, skip: impl FnMut(Guid) -> bool) -> Option<bool> {
+    Some(others_within(&listed_places(m, peds)?, at, radius, skip))
+}
+
+#[test]
+fn a_second_thing_beside_one_skipped_is_seen() {
+    let at = Vector3::new(0.0, 0.0, 0.0);
+    let places = [(1u32, Vector3::new(0.5, 0.0, 0.0)), (2, Vector3::new(1.5, 0.0, 0.0)), (3, Vector3::new(9.0, 0.0, 0.0))];
+    assert!(others_within(&places, at, 2.5, |g| g == 1), "the second beside the skipped first");
+    assert!(!others_within(&places, at, 2.5, |g| g == 1 || g == 2));
+    assert!(!others_within(&places[..1], at, 2.5, |g| g == 1));
+    assert!(!others_within::<u32>(&[], at, 2.5, |_| false));
+}
+
 pub fn set_coords(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
     game::teleport(m, entity, to)
 }
