@@ -253,16 +253,17 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             *TEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             Ok("sky camera: up and back down here".into())
         }
+        Some("fx") => crate::switch_fx::command(m),
         Some("stop") => {
             cancel(m);
             Ok("sky camera: back to the game's camera".into())
         }
-        _ => Err("skycam [on|off|status|test|stop]".into()),
+        _ => Err("skycam [on|off|status|test|fx|stop]".into()),
     }
 }
 
 /// Runs `f` with the ready byte set, then puts back what it was.
-fn with_ready<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_ready<T>(f: impl FnOnce() -> T) -> T {
     let at = crate::pool::title()
         .map(|t| t + READY)
         .filter(|a| crate::pool::readable(*a, 1));
@@ -334,6 +335,7 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
     apply(m, cam, start);
     // No ease: the game's view is about to leave with the player.
     with_ready(|| camera::render_script_cams(m, true, false, 0, true, false, 0));
+    crate::switch_fx::play(m);
     let now = Instant::now();
     *sky() = Some(Sky {
         cam,
@@ -387,11 +389,12 @@ pub fn land(m: &Mod, at: Vector3) {
             s.land_at = Some(xyz(at));
             return;
         }
-        drop_onto(s, xyz(at), heading, now);
+        drop_onto(m, s, xyz(at), heading, now);
     }
 }
 
-fn drop_onto(s: &mut Sky, at: [f32; 3], heading: Option<f32>, now: Instant) {
+fn drop_onto(m: &Mod, s: &mut Sky, at: [f32; 3], heading: Option<f32>, now: Instant) {
+    crate::switch_fx::play(m);
     s.phase = Phase::Land { at };
     s.since = now;
     s.land_at = None;
@@ -416,6 +419,7 @@ pub fn abort(m: &Mod) {
         return;
     }
     with_ready(|| camera::render_script_cams(m, false, true, EASE_ABORT, true, false, 0));
+    crate::switch_fx::stop(m);
 }
 
 /// Back to the game's camera at once, the camera gone, nothing waiting.
@@ -429,6 +433,7 @@ pub fn cancel(m: &Mod) {
 /// unloading too.
 pub fn stop(m: &Mod) {
     let Some(s) = sky().take() else { return };
+    crate::switch_fx::stop(m);
     with_ready(|| {
         if s.ending.is_none() {
             let _ = camera::render_script_cams(m, false, false, 0, true, false, 0);
@@ -530,19 +535,20 @@ pub fn tick(m: &Mod) {
                 with_ready(|| {
                     camera::render_script_cams(m, false, true, EASE_BACK, true, false, 0)
                 });
+                crate::switch_fx::stop(m);
                 return;
             }
         }
     }
     if matches!(s.phase, Phase::Hold { .. }) {
         if let Some(at) = s.land_at {
-            drop_onto(&mut s, at, gameplay_heading(m), now);
+            drop_onto(m, &mut s, at, gameplay_heading(m), now);
         } else if s.back
             && !crate::tp::busy()
             && let Some(at) = here(m)
         {
             s.back = false;
-            drop_onto(&mut s, xyz(at), gameplay_heading(m), now);
+            drop_onto(m, &mut s, xyz(at), gameplay_heading(m), now);
         }
     }
     let next = shot(&s.phase, now.duration_since(s.since), s.heading);
