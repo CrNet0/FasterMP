@@ -416,9 +416,10 @@ pub fn make_fightable(m: &Mod, ped: Guid) {
 /// and bits 2 and 4 made no difference. Blows and cars still knock it over.
 const RAGDOLL_BULLET: i32 = 1;
 
-/// `ped` no longer falls over from a bullet.
-pub fn stand_bullets(m: &Mod, ped: Guid) {
-    m.call(n::SET_RAGDOLL_BLOCKING_FLAGS, &Args::new().guid(ped).int(RAGDOLL_BULLET));
+/// Change only the bullet bit. The caller owns the matching rollback.
+pub fn bullet_block(m: &Mod, ped: Guid, on: bool) -> bool {
+    let native = if on { n::SET_RAGDOLL_BLOCKING_FLAGS } else { n::CLEAR_RAGDOLL_BLOCKING_FLAGS };
+    m.call(native, &Args::new().guid(ped).int(RAGDOLL_BULLET)).is_some()
 }
 
 /// `TASK_GO_STRAIGHT_TO_COORD(ped, struct)`: +0 target, +10h speed (1 walk,
