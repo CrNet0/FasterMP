@@ -181,16 +181,23 @@
   // Once a minute, and only while somebody looks: every request counts
   // towards the host's monthly allowance.
   const EVERY_MS = 60_000;
-  let asked = 0;
+  let asked = -Infinity;
+  let loading = false;
 
   async function load() {
-    asked = Date.now();
+    loading = true;
+    asked = performance.now();
     try {
       const r = await fetch("/api/servers", { cache: "no-store" });
-      servers = (await r.json()).servers;
+      if (!r.ok) throw new Error("list unavailable");
+      const data = await r.json();
+      if (!Array.isArray(data?.servers)) throw new Error("invalid server list");
+      servers = data.servers;
     } catch {
       document.getElementById("totals").textContent = "the list could not be reached";
       return;
+    } finally {
+      loading = false;
     }
     renderTags();
     render();
@@ -204,12 +211,12 @@
       render();
     });
   }
-  load();
   const refresh = () => {
-    if (!document.hidden && Date.now() - asked >= EVERY_MS) load();
+    if (!loading && !document.hidden && performance.now() - asked >= EVERY_MS) void load();
   };
   setInterval(refresh, 5_000);
   document.addEventListener("visibilitychange", refresh);
+  refresh();
 </script>
 </body>
 </html>

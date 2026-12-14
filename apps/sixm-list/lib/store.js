@@ -6,7 +6,7 @@
 // (`createSyncedStore`): the free database allows 500,000 commands a month,
 // and one or more for every request used them up within days.
 
-import { DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
+import { readLimits, DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
 
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
@@ -391,6 +391,9 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return { ok: true };
     },
 
+    clearRecords() { servers.clear(); },
+    size() { purgeExpired(now()); return servers.size; },
+
     /** The whole record of `key`, as `merge` takes it. */
     record(key) {
       const m = servers.get(key);
@@ -590,110 +593,167 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
 export const SYNC_EVERY_MS = 60_000;
 /** After the database failed (its monthly allowance used up, say), how long it is left alone. */
 export const SYNC_PAUSE_MS = 15 * 60_000;
+/** A goodbye is copied at once, but not more often than this. */
+export const GOODBYE_EVERY_MS = 10_000;
+/** Goodbyes kept for servers nobody here has seen: anybody can sign one. */
+export const UNSEEN_GOODBYES = 200;
 /** How long a request waits for the database at most. */
 const SYNC_WAIT_MS = 2_000;
 
-/**
- * Answers from memory. At most once every SYNC_EVERY_MS, on a request, it
- * writes what changed here to one hash in the database and reads the hash, so
- * a new instance starts with the list and several agree within a minute.
- * Without the database it goes on from memory: the list is complete again
- * once every server has sent a heartbeat (30 s).
- */
-export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => Date.now(), prefix = DEFAULT_PREFIX }) {
-  const baseUrl = url.replace(/\/+$/, "");
-  const hash = `${prefix}synced`;
+// EVAL compares, expires and admits against one snapshot. Keep raw JSON: a
+// cjson round trip would turn the listing's empty player array into an object.
+const COPY = `
+local now, cap, per, limit = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local old, rows, owners, live, count = {}, {}, {}, 0, 0
+local function accept(k, raw)
+  local ok, m = pcall(cjson.decode, raw)
+  if not ok or type(m) ~= 'table' or type(m.value) ~= 'table' or m.value.key ~= k
+    or type(m.value.time) ~= 'number' or type(m['until']) ~= 'number' or m['until'] <= now
+    or type(m.owner) ~= 'string' then return end
+  local prev = rows[k]
+  if prev and prev.value.time >= m.value.time then return end
+  if not prev and count >= limit then return end
+  local active = prev and not prev.gone
+  local owner = m.owner
+  if not m.gone then
+    if not active and live >= cap then return end
+    if owner ~= '' and (not active or owner ~= prev.owner) and (owners[owner] or 0) >= per then return end
+  end
+  if active then
+    live = live - 1
+    owners[prev.owner] = owners[prev.owner] - 1
+  end
+  if not m.gone then
+    live = live + 1
+    owners[owner] = (owners[owner] or 0) + 1
+  end
+  if not prev then count = count + 1 end
+  m.raw = raw
+  rows[k] = m
+end
+local flat = redis.call('HGETALL', KEYS[1])
+for i = 1, #flat, 2 do
+  old[flat[i]] = flat[i+1]
+  accept(flat[i], flat[i+1])
+end
+for i = 5, #ARGV, 2 do accept(ARGV[i], ARGV[i+1]) end
+local set, del, result = {}, {}, {}
+for k, m in pairs(rows) do
+  table.insert(result, k)
+  table.insert(result, m.raw)
+  if m.raw ~= old[k] then
+    table.insert(set, k)
+    table.insert(set, m.raw)
+  end
+end
+for k in pairs(old) do if not rows[k] then table.insert(del, k) end end
+-- Chunk only oversized migrations/configurations beyond Lua's unpack stack.
+for i = 1, #del, 4000 do redis.call('HDEL', KEYS[1], unpack(del, i, math.min(i+3999, #del))) end
+for i = 1, #set, 4000 do redis.call('HSET', KEYS[1], unpack(set, i, math.min(i+3999, #set))) end
+return result
+`;
+
+export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => Date.now(),
+  prefix = DEFAULT_PREFIX, limits = readLimits() }) {
+  const { maxServers, maxServersPerIp } = limits;
+  // Reserve room for ten minutes of departures without charging them as live.
+  const limit = maxServers + Math.max(maxServers, 2000);
   const memory = createMemoryStore({ now });
-  const changed = new Set();
-  // Gone here, so a copy read back doesn't bring it back: key -> heartbeat time, until (ms).
+  const changed = new Map();
   const gone = new Map();
   let next = 0;
-  let running = null;
+  let pause = 0;
+  let nextGoodbye = 0;
 
-  async function copy(writes) {
-    const set = [];
-    const del = [];
-    for (const key of writes) {
-      const m = memory.record(key);
-      if (m) set.push(key, JSON.stringify(m));
-      else del.push(key);
-    }
-    const commands = [["HGETALL", hash]];
-    if (del.length) commands.unshift(["HDEL", hash, ...del]);
-    if (set.length) commands.unshift(["HSET", hash, ...set]);
-    const r = await fetchImpl(`${baseUrl}/pipeline`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(commands),
-      signal: AbortSignal.timeout(SYNC_WAIT_MS),
-    });
-    if (!r.ok) throw new Error(`database: ${r.status}`);
-    const out = await r.json();
-    for (const o of out) if (o.error) throw new Error(`database: ${o.error}`);
-    const nowMs = now();
-    for (const [key, g] of gone) if (g.until <= nowMs) gone.delete(key);
-    const flat = out[out.length - 1].result || [];
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      let m;
-      try {
-        m = JSON.parse(flat[i + 1]);
-      } catch {
-        m = null;
+  // Serialize operations on this instance, including snapshot installation.
+  // A mutation arriving during a copy must not be erased by its reply.
+  let tail = Promise.resolve();
+  function queue(action) {
+    const result = tail.then(async () => {
+      const ms = now();
+      for (const map of [gone, changed]) {
+        for (const [k, m] of map) if (m.until <= ms) map.delete(k);
       }
-      // Run out, or not ours to read: deleted with the next copy.
-      // (A while after it ran out: another instance may just be renewing it.)
-      if (!(m?.until > nowMs - 2 * SYNC_EVERY_MS)) changed.add(flat[i]);
-      else if (!(gone.get(flat[i])?.time >= m.value?.time)) memory.merge(flat[i], m);
-    }
+      return action();
+    });
+    tail = result.catch(() => {});
+    return result;
   }
 
-  function sync() {
-    if (running) return running;
-    if (now() < next) return null;
-    const before = new Set(changed);
-    changed.clear();
-    running = copy([...before])
-      .then(() => {
-        next = now() + SYNC_EVERY_MS;
-      })
-      .catch((e) => {
-        for (const key of before) changed.add(key);
-        next = now() + SYNC_PAUSE_MS;
-        console.error(`the list goes on from memory: ${e?.message || e}`);
-      })
-      .finally(() => {
-        running = null;
+  async function sync(force = false) {
+    const ms = now();
+    if (ms < pause || (!force && ms < next)) return;
+    try {
+      const cmd = ["EVAL", COPY, "1", prefix + "synced", ...[ms, maxServers, maxServersPerIp, limit].map(String)];
+      // Apply departures first so replacements can use the freed slots.
+      for (const removed of [true, false]) {
+        for (const [k, m] of changed) if (!!m.gone === removed) cmd.push(k, JSON.stringify(m));
+      }
+      const r = await fetchImpl(url.replace(/\/+$/, ""), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(cmd),
+        signal: AbortSignal.timeout(SYNC_WAIT_MS),
       });
-    return running;
+      if (!r.ok) throw new Error(`database: ${r.status}`);
+      const { result, error } = await r.json();
+      if (error || !Array.isArray(result) || result.length % 2 || result.length > limit * 2) {
+        throw new Error("database copy refused");
+      }
+      const rows = [];
+      for (let i = 0; i < result.length; i += 2) rows.push([result[i], JSON.parse(result[i+1])]);
+      // This snapshot includes our writes and excludes entries refused by caps.
+      memory.clearRecords();
+      gone.clear();
+      changed.clear();
+      for (const [k, m] of rows) {
+        if (m.gone) gone.set(k, m);
+        else memory.merge(k, m);
+      }
+      next = now() + SYNC_EVERY_MS;
+    } catch (e) {
+      pause = now() + SYNC_PAUSE_MS;
+      console.error(`the list goes on from memory: ${e?.message || e}`);
+    }
   }
 
   return {
     kind: "synced",
     now,
-    async get(key) {
-      await sync();
-      return memory.get(key);
-    },
-    async put(key, value, seconds, opts) {
-      const done = await memory.put(key, value, seconds, opts);
+    get: (key) => queue(async () => { await sync(); return memory.get(key); }),
+    all: () => queue(async () => { await sync(); return memory.all(); }),
+    put: (key, value, seconds, opts = {}) => queue(async () => {
+      if (gone.get(key)?.value.time >= value.time) return { ok: false, reason: "old" };
+      if (!gone.has(key) && !memory.record(key) && memory.size() + gone.size >= limit) {
+        return { ok: false, reason: "global" };
+      }
+      const done = await memory.put(key, value, seconds, { maxServers, maxServersPerIp, ...opts, beatTime: value.time });
       if (done.ok) {
         gone.delete(key);
-        changed.add(key);
+        const m = memory.record(key);
+        if (m) changed.set(key, m);
       }
       return done;
-    },
-    async remove(key, opts = {}) {
+    }),
+    remove: (key, opts = {}) => queue(async () => {
+      const time = opts.beatTime;
+      if (!Number.isInteger(time) || gone.get(key)?.value.time >= time) return { ok: false, reason: "old" };
+      const seen = memory.record(key) !== null;
+      if (!seen && !gone.has(key) && gone.size >= Math.min(UNSEEN_GOODBYES, limit)) return { ok: true };
       const done = await memory.remove(key, opts);
       if (done.ok) {
-        if (Number.isInteger(opts.beatTime)) gone.set(key, { time: opts.beatTime, until: now() + SYNC_PAUSE_MS });
-        changed.add(key);
+        const m = { gone: true, value: { key, time }, owner: "", until: now() + 600_000 };
+        gone.set(key, m);
+        changed.set(key, m);
+        const ms = now();
+        const atOnce = seen && ms >= nextGoodbye;
+        if (atOnce) nextGoodbye = ms + GOODBYE_EVERY_MS;
+        await sync(atOnce);
+        if (memory.record(key)?.value.time >= time || gone.get(key)?.value.time > time) return { ok: false, reason: "old" };
+        if (!gone.has(key)) return { ok: false, reason: "global" };
       }
       return done;
-    },
-    async all() {
-      await sync();
-      return memory.all();
-    },
+    }),
     takeToken: (...args) => memory.takeToken(...args),
   };
 }

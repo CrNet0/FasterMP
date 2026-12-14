@@ -66,9 +66,16 @@ In the game: `mod sixm site http://127.0.0.1:3000`, `mod sixm servers`, `mod six
 
 
 The listings are answered from the function's memory (`api/[name].js` serves both `/api/servers` and
-`/api/heartbeat`, so that they share it). The database only keeps a copy, written and read at most once a
-minute. When its monthly allowance (500,000 commands on the free plan) runs out, the list goes on from memory
-and is complete again about half a minute after a new start.
+`/api/heartbeat`, so that they share it). Rate limits are per instance. Active listing and per-address
+caps are enforced locally and again at the shared copy. Run the same limits on every instance.
+A request triggers a copy at most once a minute, except that a goodbye copies immediately.
+Each copy uses one EVAL with HGETALL and batched changes (internal commands also count).
+Goodbyes stay for ten minutes. The hash holds at most MAX_SERVERS plus the larger of 2000 or
+MAX_SERVERS records, including goodbyes; at capacity, new keys wait for expiry.
+
+This is best effort while the database refuses requests: each instance uses its own memory and
+waits 15 minutes before trying again. Different instances may show different lists. An instance
+stopping before a copy can lose a heartbeat; the next normally comes in 30 seconds.
 
 ## Deploy to Vercel
 

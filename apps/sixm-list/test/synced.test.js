@@ -3,30 +3,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { SYNC_EVERY_MS, SYNC_PAUSE_MS, createSyncedStore } from "../lib/store.js";
+import { GOODBYE_EVERY_MS, SYNC_EVERY_MS, SYNC_PAUSE_MS, UNSEEN_GOODBYES, createSyncedStore } from "../lib/store.js";
 
-/** A database with hashes only, counting its commands. */
+// Model the database contract; this exercises the client, not a Lua runtime.
 function database() {
   const hash = new Map();
   const db = { hash, commands: 0, broken: false, calls: 0 };
   db.fetchImpl = async (_url, { body }) => {
     db.calls++;
-    const out = JSON.parse(body).map(([name, , ...rest]) => {
-      db.commands++;
-      if (db.broken) return { error: "ERR max requests limit exceeded. Limit: 500000, Usage: 500001." };
-      if (name === "HSET") for (let i = 0; i < rest.length; i += 2) hash.set(rest[i], rest[i + 1]);
-      else if (name === "HDEL") for (const k of rest) hash.delete(k);
-      else if (name === "HGETALL") return { result: [...hash].flat() };
-      else return { error: `unknown ${name}` };
-      return { result: 1 };
-    });
-    return Response.json(out);
+    if (db.broken) return Response.json({ error: "quota" });
+    const [name, script, keys, key, now, cap, per, limit, ...ops] = JSON.parse(body);
+    assert.deepEqual([name, keys, key], ["EVAL", "1", "sixm:synced"]);
+    assert.ok(script.includes("HGETALL"));
+    db.commands += 2;
+    const rows = new Map();
+    function accept(k, raw) {
+      let m;
+      try { m = JSON.parse(raw); } catch { return; }
+      if (m.value?.key !== k || m.until <= +now || rows.get(k)?.value.time >= m.value.time) return;
+      if (!rows.has(k) && rows.size >= +limit) return;
+      if (!m.gone) {
+        const others = [...rows.values()].filter(x => x.value.key !== k && !x.gone);
+        if (others.length >= +cap || (m.owner && others.filter(x => x.owner === m.owner).length >= +per)) return;
+      }
+      rows.set(k, m);
+    }
+    for (const [k, raw] of hash) accept(k, raw);
+    for (let i = 0; i < ops.length; i += 2) accept(ops[i], ops[i+1]);
+    if (ops.length) db.commands++;
+    if ([...hash.keys()].some(k => !rows.has(k))) db.commands++;
+    hash.clear();
+    for (const [k, m] of rows) hash.set(k, JSON.stringify(m));
+    return Response.json({ result: [...hash].flat() });
   };
   return db;
 }
 
 const at = { ms: 1_000_000 };
-const make = (db) => createSyncedStore({ url: "https://db.test", token: "t", fetchImpl: db.fetchImpl, now: () => at.ms });
+const make = (db, limits) => createSyncedStore({ limits, url: "https://db.test", token: "t", fetchImpl: db.fetchImpl, now: () => at.ms });
 const beat = (store, key, opts = {}) => {
   const time = Math.floor(at.ms / 1000);
   return store.put(key, { key, time, seen: time, players: [] }, 180, { ownerIp: "192.0.2.1", beatTime: time, nowSec: time, ...opts });
@@ -90,7 +104,7 @@ test("a server that said goodbye isn't brought back by the copy", async () => {
   assert.deepEqual(await names(one), []);
   at.ms += SYNC_EVERY_MS + 1;
   assert.deepEqual(await names(one), []);
-  assert.equal(db.hash.size, 0);
+  assert.equal(JSON.parse(db.hash.get("a")).gone, true);
   // And it can come back.
   await beat(one, "a");
   assert.deepEqual(await names(one), ["a"]);
@@ -115,4 +129,119 @@ test("an unreadable or foreign record is skipped", async () => {
   db.hash.set("x", "{");
   db.hash.set("y", JSON.stringify({ value: { key: "z", time: 5 }, owner: "", until: at.ms + 60_000 }));
   assert.deepEqual(await names(make(db)), []);
+});
+
+test("legacy rows, equal versions and an old write arriving after a renewal", async () => {
+  const db = database();
+  const old = make(db);
+  const fresh = make(db);
+  const time = at.ms / 1000;
+  db.hash.set("legacy", JSON.stringify({ owner: "", until: at.ms + 180000, value: { key: "legacy", time } }));
+  await beat(old, "a");
+  at.ms += 1000;
+  await beat(fresh, "a");
+  await fresh.all();
+  assert.deepEqual(await names(old), ["a", "legacy"]);
+  assert.equal((await old.get("a")).time, Math.floor(at.ms / 1000));
+  await make(db).remove("a", { beatTime: Math.floor(at.ms / 1000) });
+  assert.deepEqual(await names(make(db)), ["a", "legacy"]);
+});
+
+test("goodbye and renewal in either order; old copies learn of a goodbye", async () => {
+  for (const removeFirst of [true, false]) {
+    const db = database();
+    const one = make(db), two = make(db);
+    await beat(one, "a");
+    await one.all();
+    await two.all();
+    const time = Math.floor(at.ms / 1000) + 1;
+    if (removeFirst) await one.remove("a", { beatTime: time });
+    at.ms += 65000;
+    await beat(two, "a");
+    await two.all();
+    if (!removeFirst) await one.remove("a", { beatTime: time });
+    assert.deepEqual(await names(make(db)), ["a"]);
+    at.ms += GOODBYE_EVERY_MS;
+    await one.remove("a", { beatTime: Math.floor(at.ms / 1000) + 1 });
+    at.ms += 65000;
+    assert.deepEqual(await names(two), []);
+    at.ms += 600000;
+    await two.all();
+    assert.equal(db.hash.size, 0);
+  }
+});
+
+test("a stale copy cannot restore a listing or clean up a newer version", async () => {
+  const db = database();
+  const one = make(db), two = make(db);
+  await beat(one, "a");
+  await two.remove("a", { beatTime: Math.floor(at.ms / 1000) + 1 });
+  assert.deepEqual(await names(one), []);
+  at.ms += 2000;
+  await beat(one, "a");
+  at.ms += 65000;
+  await one.all();
+  at.ms += 120000;
+  await beat(two, "a");
+  await two.all();
+  assert.deepEqual(await names(one), ["a"]);
+  assert.deepEqual(await names(make(db)), ["a"]);
+});
+
+test("shared total and owner caps discard locally admitted excess", async () => {
+  const db = database();
+  const limits = { maxServers: 2, maxServersPerIp: 1 };
+  for (const [key, ownerIp] of [["a","first"], ["b","first"], ["c","second"], ["d","third"]]) {
+    const instance = make(db, limits);
+    assert.ok((await beat(instance, key, { ownerIp })).ok);
+    assert.deepEqual(await names(instance), key < "c" ? ["a"] : ["a","c"]);
+  }
+});
+
+test("an update arriving during a copy survives its reply", async () => {
+  const db = database();
+  const instance = make(db);
+  await Promise.all([instance.all(), beat(instance, "a")]);
+  assert.deepEqual(await names(instance), ["a"]);
+  at.ms += 61000;
+  await instance.all();
+  assert.deepEqual(await names(make(db)), ["a"]);
+});
+
+test("during a refusal departures stay local and stale writes expire", async t => {
+  t.mock.method(console, "error", () => {});
+  const db = database(), one = make(db);
+  db.broken = true;
+  await one.all();
+  await beat(one, "a");
+  await one.remove("a", { beatTime: Math.floor(at.ms / 1000) + 1 });
+  await beat(one, "b");
+  assert.equal(db.calls, 1);
+  db.broken = false;
+  at.ms += SYNC_PAUSE_MS + 1;
+  assert.deepEqual(await names(one), []);
+  assert.equal(db.hash.size, 0);
+  assert.equal(db.commands, 2);
+});
+
+test("a cold goodbye copies once; an older goodbye loses to the shared one", async () => {
+  const db = database();
+  const beatTime = Math.floor(at.ms / 1000);
+  assert.ok((await make(db).remove("a", { beatTime })).ok);
+  assert.equal(db.calls, 1);
+  assert.deepEqual(await make(db).remove("a", { beatTime: beatTime - 1 }), { ok: false, reason: "old" });
+  assert.equal(JSON.parse(db.hash.get("a")).value.time, beatTime);
+});
+
+test("made-up goodbyes neither use up the database nor the room for servers", async () => {
+  const db = database();
+  const store = make(db);
+  const time = Math.floor(at.ms / 1000);
+  for (let i = 0; i < 5_000; i++) assert.ok((await store.remove(`made-up${i}`, { beatTime: time })).ok);
+  assert.ok(db.calls <= 2, `${db.calls} calls`);
+  assert.equal((await beat(store, "real")).ok, true);
+  at.ms += SYNC_EVERY_MS + 1;
+  await store.all();
+  assert.ok(db.hash.size <= UNSEEN_GOODBYES + 1, `${db.hash.size} kept`);
+  assert.deepEqual(await names(make(db)), ["real"]);
 });
