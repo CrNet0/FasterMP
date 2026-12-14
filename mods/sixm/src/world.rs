@@ -248,43 +248,80 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
     Some(near)
 }
 
-/// The game's cars or people and where they are, their places read at most
-/// every 250 ms. `None` when the pool cannot be read.
-fn listed_places(m: &Mod, peds: bool) -> Option<Vec<(Guid, Vector3)>> {
+/// Where the game's cars or people were when last read (at most every
+/// 250 ms; `None` for one whose place could not be read), and how long ago.
+fn last_places(m: &Mod, peds: bool, all: &[Guid]) -> (std::time::Duration, std::collections::HashMap<Guid, Option<Vector3>>) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    type Places = Mutex<Option<(Instant, Vec<(Guid, Vector3)>)>>;
+    type Places = Mutex<Option<(Instant, std::collections::HashMap<Guid, Option<Vector3>>)>>;
     static CARS: Places = Mutex::new(None);
     static PEOPLE: Places = Mutex::new(None);
     let mut listed = (if peds { &PEOPLE } else { &CARS }).lock().unwrap_or_else(|e| e.into_inner());
     if listed.as_ref().is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(250)) {
-        let all = if peds { crate::pool::peds() } else { crate::pool::vehicles() }?;
-        let places = all.into_iter().filter_map(|g| Some((g, larp_mod_api::game::coords(m, g)?))).collect();
+        let places = all.iter().map(|&g| (g, larp_mod_api::game::coords(m, g))).collect();
         *listed = Some((Instant::now(), places));
     }
-    listed.as_ref().map(|(_, p)| p.clone())
+    listed.as_ref().map_or_else(|| (Duration::ZERO, Default::default()), |(t, p)| (t.elapsed(), p.clone()))
 }
 
-/// Whether anything in `places` but what `skip` names is within `radius` of `at`.
-pub(crate) fn others_within<G: Copy>(places: &[(G, Vector3)], at: Vector3, radius: f32, mut skip: impl FnMut(G) -> bool) -> bool {
-    places.iter().any(|&(g, c)| c.distance(at) <= radius && !skip(g))
+/// Metres a second no car or person here goes: how far one may have come
+/// since its place was last read.
+const FASTEST: f32 = 130.0;
+
+/// Whether anything in `all` but what `skip` names is within `radius` of `at`
+/// now: `None` when that cannot be told. `last` is where each was when last
+/// read, `age` ago: one that could not have come within reach since is not
+/// read again; every other place is read now (`now`). One not read before,
+/// or whose place cannot be read now, is not taken for clear.
+pub(crate) fn others_now<G: Copy>(all: &[G], age: std::time::Duration, last: impl Fn(G) -> Option<Vector3>,
+    mut now: impl FnMut(G) -> Option<Vector3>, at: Vector3, radius: f32, mut skip: impl FnMut(G) -> bool) -> Option<bool> {
+    let reach = radius + FASTEST * age.as_secs_f32() + 1.0;
+    for &g in all {
+        if last(g).is_some_and(|c| c.distance(at) > reach) { continue; }
+        match now(g) {
+            Some(c) if c.distance(at) > radius => {}
+            Some(_) if skip(g) => {}
+            Some(_) => return Some(true),
+            None if skip(g) => {}
+            None => return None,
+        }
+    }
+    Some(false)
 }
 
 /// Whether a car (`peds` false) or a person other than those `skip` names is
-/// within `radius` of `at`, from the game's pools: where the nearest one is
-/// one of those skipped, a second may be beside it. `None`: not readable.
+/// within `radius` of `at` now, from the game's pools: where the nearest one
+/// is one of those skipped, a second may be beside it. `None`: not known.
 pub fn others_near(m: &Mod, at: Vector3, radius: f32, peds: bool, skip: impl FnMut(Guid) -> bool) -> Option<bool> {
-    Some(others_within(&listed_places(m, peds)?, at, radius, skip))
+    let all = if peds { crate::pool::peds() } else { crate::pool::vehicles() }?;
+    let (age, last) = last_places(m, peds, &all);
+    others_now(&all, age, |g| last.get(&g).copied().flatten(), |g| larp_mod_api::game::coords(m, g), at, radius, skip)
 }
 
 #[test]
-fn a_second_thing_beside_one_skipped_is_seen() {
+fn a_second_thing_beside_one_skipped_is_seen_where_it_is_now() {
+    use std::time::Duration;
     let at = Vector3::new(0.0, 0.0, 0.0);
-    let places = [(1u32, Vector3::new(0.5, 0.0, 0.0)), (2, Vector3::new(1.5, 0.0, 0.0)), (3, Vector3::new(9.0, 0.0, 0.0))];
-    assert!(others_within(&places, at, 2.5, |g| g == 1), "the second beside the skipped first");
-    assert!(!others_within(&places, at, 2.5, |g| g == 1 || g == 2));
-    assert!(!others_within(&places[..1], at, 2.5, |g| g == 1));
-    assert!(!others_within::<u32>(&[], at, 2.5, |_| false));
+    let v = |x: f32| Some(Vector3::new(x, 0.0, 0.0));
+    let age = Duration::from_millis(250);
+    // 1 is the car itself; 2 beside it; 3 far off.
+    let here = |g: u32| match g { 1 => v(0.5), 2 => v(1.5), _ => v(500.0) };
+    assert_eq!(others_now(&[1, 2, 3], age, here, here, at, 2.5, |g| g == 1), Some(true), "the second beside it");
+    assert_eq!(others_now(&[1, 2, 3], age, here, here, at, 2.5, |g| g == 1 || g == 2), Some(false));
+    // 2 was 20 m off when last read and has driven into the spot since: read again.
+    let before = |g: u32| match g { 2 => v(20.0), _ => here(g) };
+    assert_eq!(others_now(&[1, 2, 3], age, before, here, at, 2.5, |g| g == 1), Some(true), "moved in since");
+    // One that could not have come so far since is not read again.
+    let mut asked = Vec::new();
+    assert_eq!(others_now(&[1, 3], age, here, |g| { asked.push(g); here(g) }, at, 2.5, |g| g == 1), Some(false));
+    assert_eq!(asked, vec![1]);
+    // A place that cannot be read now, or was never read, is not clear.
+    let unread = |g: u32| if g == 2 { None } else { here(g) };
+    assert_eq!(others_now(&[1, 2], age, here, unread, at, 2.5, |g| g == 1), None, "unreadable now");
+    assert_eq!(others_now(&[1, 2], age, unread, unread, at, 2.5, |g| g == 1), None, "never read");
+    // The car itself unreadable is no matter.
+    let own_unread = |g: u32| if g == 1 { None } else { here(g) };
+    assert_eq!(others_now(&[1, 3], age, own_unread, own_unread, at, 2.5, |g| g == 1), Some(false));
 }
 
 pub fn set_coords(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
