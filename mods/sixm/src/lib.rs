@@ -358,8 +358,8 @@ fn main(m: Mod) {
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         sky_cam::tick(&ticker);
-    fx_trace::tick(&ticker);
-    switch_fx::tick(&ticker);
+        fx_trace::tick(&ticker);
+        switch_fx::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
         protection::tick(&ticker);
