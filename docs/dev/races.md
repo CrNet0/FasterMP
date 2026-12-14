@@ -54,7 +54,14 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    open, the admin's game is told its name and count (`race:draft`, nil once saved) and shows them; E
    (or D-pad left) there sends `race:cp`, which the server takes as `/race cp` at the admin's position on the
    server, from admins with an open definition only.
-2. **Opening.** At a start line a client shows "Press E to start it" (within 8 m). E sends `race:open`;
+2. **Opening.** Where the host has `race.organizers`, a person stands at each race's organizer spot
+   (`race:starts` gives each start its `organizer` {x, y, z, heading}, where `/race organizer` put it
+   or beside the start line, and what to show: checkpoints, car, time, weather, ghost). Races whose
+   spots are within 4 m share one. The host makes each ped itself when its player comes within 120 m
+   (a script's ped, which the shared population leaves alone), frees it to settle, then freezes it,
+   unhurt and deaf to the world; it goes past 160 m. Within 3 m, E browses that organizer's races
+   (the game gets no keys meanwhile): Up/Down choose, E starts or joins the one chosen, Esc leaves.
+   Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
    the server checks the sender is within 70 m of that start by its own position (10 m and the usual
    60 m of slack), that no other race is on, and opens it. It tells everyone in chat, and again 15 s
    before the count. Pressing E at the open race's start, or `/race join` anywhere, joins it.
@@ -221,6 +228,8 @@ the spawn message every build already reads.
 | With it | With `race.world` and start marks | Races with the next two checkpoints as beams, cars made on the one grid spot without ghosts, and the racer gets in themselves. |
 | With it | With four-mark `race.marks` only | Races with checkpoint markers but no start blips (the script falls back to the race's own four marks); the time, weather and traffic are the server's. A start is found with `/race list` and its place. |
 | With it | Older | The script runs; no map markers. It still races, with the distance in the panel. |
+| With it | Without `race.organizers` | No organizers: E at the start line opens the race. The extra fields in `race:starts` are ignored. |
+| Older than organizers | With `race.organizers` | No `organizer` in the starts: nobody stands anywhere, and E at the start line opens the race as before. |
 | With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
 | With it | Without `race.hud` (or not drawing with egui) | The text panel through the race: time, checkpoints, the distance to the next one, the standings. |
 

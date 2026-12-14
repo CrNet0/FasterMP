@@ -6,8 +6,10 @@
 -- through `race.marks`. A client without it still races, with the distance
 -- to the next checkpoint in the HUD panel.
 --
--- Out of a race, each saved race's start is on the map; at one, E opens it
--- (or joins it, if it is the one open). In a race, `race.world` holds this
+-- Out of a race, each saved race's start is on the map. Where the host has
+-- `race.organizers`, a person stands at each race's organizer spot (races
+-- whose spots are close share one): E there browses their races, and opens
+-- one (or joins it, if it is the one open). Elsewhere E at a start does. In a race, `race.world` holds this
 -- game's time, weather and traffic to the race's, `race.seat` puts the
 -- player in the race's car (and keeps them in it until they finish),
 -- `race.hold` keeps it still until GO, and `race.ghost` lets the racers' cars
@@ -18,6 +20,8 @@
 -- for RESET_GHOST seconds. The server can send a racer back the same way.
 
 local PROMPT_REACH = 8     -- metres from a start where E opens the race
+local ORGANIZER_REACH = 3  -- metres from an organizer where E talks to them
+local SHARED_DESK = 4      -- races whose organizers stand this close share one
 local STAND_ASIDE = 3      -- metres beside the grid spot a racer is put, by their car's door
 local engine = type(race) == "table" and type(race.marks) == "function"
 local locks = type(race) == "table" and type(race.world) == "function"
@@ -33,6 +37,7 @@ local notices = type(ui) == "table" and type(ui.game_notice) == "function"
 -- game's race HUD (progress, place, clock); the text panel stays for the
 -- lobby, and for hosts without it.
 local looks = type(race) == "table" and type(race.hud) == "function"
+local organizing = type(race) == "table" and type(race.organizers) == "function"
 
 -- Says something with the game's own notice of `kind` (big, toast, tip, card
 -- or banner) where the game has them, else as `plain` (or the title) in
@@ -51,7 +56,9 @@ local lastHud = -1
 local lastCount = nil
 local starts = {}          -- saved races' start lines: {name, x, y, z}
 local lobby = nil          -- the name of the race open to join, if any
-local near = nil           -- the start this player is standing at
+local near = nil           -- the start (or organizer) this player is standing at
+local desks = {}           -- organizers: {x, y, z, heading, races = {start, ...}}
+local browsing = nil       -- talking to an organizer: {desk, pick}
 local asked = -10          -- when E was last sent
 local defining = nil       -- an admin's race being defined: {name, checkpoints, started}
 local pointed = -10        -- when E (or D-pad left) last asked for a point
@@ -264,7 +271,16 @@ local function respawn(r, now)
     end
 end
 
+-- Stops browsing an organizer's races, giving the game its keys back.
+local function stop_browsing()
+    if browsing then
+        browsing = nil
+        input.capture(false)
+    end
+end
+
 local function clear()
+    stop_browsing()
     if current then seat(nil) ghost(false) hold(false) respawn(nil) end
     current, lastCount = nil, nil
     lock_world(nil)
@@ -293,9 +309,96 @@ local function define()
     end
 end
 
+local function pressed(key, pad)
+    return input.pressed(key) or (type(input.pad_pressed) == "function" and input.pad_pressed(pad))
+end
+
+-- What can be done with a race from its organizer, now.
+local function verb_for(name)
+    return if lobby == name then "join" elseif lobby then nil else "start"
+end
+
+-- Talking to an organizer: their races, one chosen with its details, and
+-- E (or A) to start or join it.
+local function browse(desk)
+    local b = browsing
+    local count = #desk.races
+    if count == 0 then return stop_browsing() end
+    if pressed("escape", "b") or pressed("backspace", "b") then
+        stop_browsing()
+        return
+    end
+    if pressed("up", "up") then b.pick = (b.pick - 2) % count + 1 end
+    if pressed("down", "down") then b.pick = b.pick % count + 1 end
+    b.pick = math.clamp(b.pick, 1, count)
+    local chosen = desk.races[b.pick]
+    local verb = verb_for(chosen.name)
+    local rows = {{band = "title", spans = {{0, "Race organizer", "heading"}}}}
+    for i, s in desk.races do
+        local open = if lobby == s.name then "open" else ""
+        table.insert(rows, {spans = {{0, (if i == b.pick then "> " else "  ") .. s.name, if i == b.pick then "accent" else "value"},
+            {24, open, "dim"}}})
+    end
+    table.insert(rows, {spans = {{0, "", "dim"}}})
+    table.insert(rows, {spans = {{0, "Checkpoints", "dim"}, {14, tostring(chosen.checkpoints or "?"), "value"}}})
+    if chosen.car then table.insert(rows, {spans = {{0, "Car", "dim"}, {14, chosen.car, "value"}}}) end
+    if chosen.time then
+        table.insert(rows, {spans = {{0, "Time", "dim"}, {14, chosen.time .. (if chosen.weather then ", " .. chosen.weather else ""), "value"}}})
+    end
+    if chosen.ghost then table.insert(rows, {spans = {{0, "No collisions", "dim"}}}) end
+    table.insert(rows, {spans = {{0, "", "dim"}}})
+    table.insert(rows, {spans = {{0, if verb then "E to " .. verb .. " it" else "Another race is on", if verb then "accent" else "dim"}}})
+    table.insert(rows, {spans = {{0, if count > 1 then "Up/Down to choose, Esc to leave" else "Esc to leave", "dim"}}})
+    ui.show("hud", 30, rows)
+    if verb and now() - asked > 0.3 and pressed("e", "a") then
+        asked = now()
+        stop_browsing()
+        net.emit("race:open", chosen.name)
+    end
+end
+
+-- At an organizer, out of a race: the prompt to talk to them, then their
+-- races.
+local function organizer_prompt(pos)
+    local at = nil
+    if pos then
+        for _, d in desks do
+            if flat(pos, d) <= ORGANIZER_REACH and math.abs(pos.z - d.z) <= 4 then at = d break end
+        end
+    end
+    if not at or (browsing and browsing.desk ~= at) then
+        stop_browsing()
+    end
+    if not at then
+        if near then near = nil ui.hide("hud") end
+        return
+    end
+    near = at
+    if browsing then return browse(at) end
+    local open = nil
+    for _, s in at.races do
+        if lobby == s.name then open = s.name end
+    end
+    local rows = {{band = "title", spans = {{0, "Race organizer", "heading"}}}}
+    table.insert(rows, {spans = {{0, "Press E to browse races", "accent"}}})
+    table.insert(rows, {spans = {{0, if open then "The " .. open .. " race is open"
+        elseif #at.races == 1 then "1 race here" else #at.races .. " races here", "dim"}}})
+    ui.show("hud", 30, rows)
+    if now() - asked > 0.5 and not input.overlay_busy() and pressed("e", "a") then
+        asked = now()
+        browsing = {desk = at, pick = 1}
+        for i, s in at.races do
+            if lobby == s.name then browsing.pick = i end
+        end
+        input.capture(true)
+    end
+end
+
 -- At a race's start, out of a race: the prompt to open or join it.
 local function prompt()
     local pos = mine()
+    -- A server from before organizers sends none: E at the start line, as before.
+    if organizing and #desks > 0 then return organizer_prompt(pos) end
     local at = nil
     if pos then
         for _, s in starts do
@@ -307,7 +410,7 @@ local function prompt()
         return
     end
     near = at
-    local verb = if lobby == at.name then "join" elseif lobby then nil else "start"
+    local verb = verb_for(at.name)
     local rows = {{band = "title", spans = {{0, "Race", "heading"}, {14, at.name, "value"}}}}
     if verb then
         table.insert(rows, {spans = {{0, "Press E to " .. verb .. " it", "accent"}}})
@@ -331,17 +434,62 @@ local function points(list)
     return out
 end
 
+-- Each race's organizer spot, races sharing one where they are close; the
+-- host told who stands where.
+local function place_organizers()
+    desks = {}
+    for _, s in starts do
+        local o = s.organizer
+        if o then
+            local desk = nil
+            for _, d in desks do
+                if flat(d, o) <= SHARED_DESK and math.abs(d.z - o.z) <= 4 then desk = d break end
+            end
+            if not desk then
+                desk = {x = o.x, y = o.y, z = o.z, heading = o.heading, races = {}}
+                table.insert(desks, desk)
+            end
+            table.insert(desk.races, s)
+        end
+    end
+    if browsing then
+        -- Still there, by place: the list may have changed under it.
+        local was = browsing.desk
+        browsing.desk = nil
+        for _, d in desks do
+            if flat(d, was) <= 0.1 then browsing.desk = d end
+        end
+        if not browsing.desk then stop_browsing() end
+    end
+    if organizing then
+        local list = {}
+        for _, d in desks do table.insert(list, {x = d.x, y = d.y, z = d.z, heading = d.heading}) end
+        pcall(race.organizers, list)
+    end
+end
+
+local function number(v) return type(v) == "number" and v == v and math.abs(v) < 1e7 end
+
 net.on("race:starts", function(list, open)
     starts = {}
     if type(list) == "table" then
         for _, s in list do
             if type(s) == "table" and type(s.name) == "string" and type(s.x) == "number"
                 and type(s.y) == "number" and type(s.z) == "number" then
-                table.insert(starts, {name = s.name, x = s.x, y = s.y, z = s.z})
+                local o = s.organizer
+                local organizer = if type(o) == "table" and number(o.x) and number(o.y) and number(o.z)
+                    then {x = o.x, y = o.y, z = o.z, heading = if number(o.heading) then o.heading else 0} else nil
+                table.insert(starts, {name = s.name, x = s.x, y = s.y, z = s.z, organizer = organizer,
+                    checkpoints = if type(s.checkpoints) == "number" then s.checkpoints else nil,
+                    car = if type(s.car) == "string" then s.car else nil,
+                    time = if type(s.time) == "string" then s.time else nil,
+                    weather = if type(s.weather) == "string" then s.weather else nil,
+                    ghost = s.ghost == true})
             end
         end
     end
     lobby = if type(open) == "string" then open else nil
+    place_organizers()
     draw_marks()
 end)
 
@@ -360,6 +508,7 @@ net.on("race:track", function(serial, list, radius, grid, name, settings)
     if not current or current.serial ~= serial then
         current = {serial = serial, state = "lobby", next = 2, me = m and m.id}
         near = nil
+        stop_browsing()
         -- The racers' cars are all made on one spot: ghosts until the start.
         ghost(true)
         local joined = string.format("You joined the %s race.", tostring(name))

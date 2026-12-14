@@ -111,7 +111,11 @@ fn only_admins_define_races_and_they_are_kept() {
     // Everyone is told where it starts, and nothing is open.
     assert_eq!(
         vm.eval("local s = sent_named('race:starts') return {s[#s][1], s[#s][3], s[#s][4]}").unwrap(),
-        json!([-1, [{"name": "airport", "x": 0, "y": 0, "z": 0}], false])
+        json!([-1, [{"name": "airport", "x": 0, "y": 0, "z": 0,
+            // Its organizer stands to the right of the start line as the race
+            // sets off, facing it, with what is shown of the race there.
+            "organizer": {"x": 6, "y": 0, "z": 0, "heading": 90},
+            "checkpoints": 2, "car": "abc123", "ghost": false, "time": "21:30", "weather": "rain"}], false])
     );
     // A track saved by the first version is a race too, with the defaults.
     vm.load("old", "saved.tracks = {docks = {{0, 500, 0}, {0, 700, 0}}}").unwrap();
@@ -694,6 +698,137 @@ fn the_client_uses_the_games_own_notices_where_there_are_some() {
     vm.load("p", "ui.game_notice = function() return false end").unwrap();
     tell(&vm, "race:end", &[json!(1), json!("Everyone has finished.")]);
     assert_eq!(vm.eval("return notes").unwrap(), json!(["Everyone has finished."]));
+}
+
+#[test]
+fn an_admin_places_a_races_organizer_and_can_put_them_back() {
+    let vm = server();
+    define(&vm);
+    run(&vm, 1, "edit airport");
+    vm.load("p", "at(1, -10, 0)").unwrap();
+    run(&vm, 1, "organizer");
+    assert_eq!(last_said(&vm, 1), "The organizer stands here, facing the start line. /race organizer start puts them back beside it.");
+    run(&vm, 1, "save");
+    assert_eq!(vm.eval("return saved.races.airport.organizer").unwrap(), json!([-10, 0, 0]));
+    // Facing the start line, to the east.
+    assert_eq!(
+        vm.eval("local s = sent_named('race:starts') return s[#s][3][1].organizer").unwrap(),
+        json!({"x": -10, "y": 0, "z": 0, "heading": 270})
+    );
+    run(&vm, 1, "edit airport");
+    assert!(last_said(&vm, 1).contains(", its organizer placed."));
+    run(&vm, 1, "organizer start");
+    run(&vm, 1, "save");
+    assert_eq!(vm.eval("return saved.races.airport.organizer == nil").unwrap(), json!(true));
+    // Only while defining a race.
+    run(&vm, 1, "organizer");
+    assert!(last_said(&vm, 1).contains("/race new"));
+}
+
+/// A client whose host makes organizers, with every key it reads faked.
+fn organizer_client() -> Vm {
+    client_with(
+        true,
+        "organizers, keys, captured = {}, {}, false
+        race.organizers = function(l) table.insert(organizers, l) return true end
+        input.pressed = function(k) return keys[k] == true end
+        input.capture = function(on) captured = on end",
+    )
+}
+
+#[test]
+fn the_client_stands_organizers_and_browses_their_races() {
+    let vm = organizer_client();
+    tell(
+        &vm,
+        "race:starts",
+        &[
+            json!([
+                {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90},
+                    "checkpoints": 3, "car": "tulip", "time": "21:30", "weather": "rain", "ghost": true},
+                {"name": "docks", "x": 0, "y": 60, "z": 0, "organizer": {"x": 7, "y": 51, "z": 0, "heading": 0},
+                    "checkpoints": 5, "car": "tulip", "time": "12:00", "weather": "clear"},
+                {"name": "hills", "x": 500, "y": 0, "z": 0, "organizer": {"x": 505, "y": 0, "z": 0, "heading": 180}}
+            ]),
+            json!(false),
+        ],
+    );
+    // One person for the two races whose organizers stand close, one for the other.
+    assert_eq!(
+        vm.eval("return organizers[#organizers]").unwrap(),
+        json!([{"x": 6, "y": 50, "z": 0, "heading": 90}, {"x": 505, "y": 0, "z": 0, "heading": 180}])
+    );
+    // At the start line, not the organizer: nothing.
+    vm.load("p", "pos = {x=0, y=50, z=0}").unwrap();
+    frame(&vm, 1.0);
+    assert_eq!(vm.eval("return hud == nil").unwrap(), json!(true));
+    // At the organizer: the prompt; E opens their races, and the game loses its keys.
+    vm.load("p", "pos = {x=6, y=48, z=0}").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return {hud[2].spans[1][2], hud[3].spans[1][2]}").unwrap(), json!(["Press E to browse races", "2 races here"]));
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return captured").unwrap(), json!(true));
+    vm.load("p", "keys.e = false").unwrap();
+    frame(&vm, 3.1);
+    let rows = "local out = {} for i, r in hud do local line = '' for _, s in r.spans do line ..= s[2] end out[i] = line end return out";
+    assert_eq!(
+        vm.eval(rows).unwrap(),
+        json!(["Race organizer", "> airport", "  docks", "", "Checkpoints3", "Cartulip", "Time21:30, rain", "No collisions", "",
+            "E to start it", "Up/Down to choose, Esc to leave"])
+    );
+    // Down chooses the next; E starts it, and gives the keys back.
+    vm.load("p", "keys.down = true").unwrap();
+    frame(&vm, 3.5);
+    vm.load("p", "keys.down = false").unwrap();
+    frame(&vm, 3.6);
+    assert_eq!(vm.eval("return {hud[2].spans[1][2], hud[3].spans[1][2], hud[5].spans[2][2]}").unwrap(), json!(["  airport", "> docks", "5"]));
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "docks"]]));
+    assert_eq!(vm.eval("return captured").unwrap(), json!(false));
+    // Open: browsing starts on it, and says so; Esc leaves.
+    vm.load("p", "keys.e = false").unwrap();
+    tell(&vm, "race:starts", &[vm.eval("return {}").unwrap(), json!(false)]);
+    tell(
+        &vm,
+        "race:starts",
+        &[
+            json!([
+                {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90}},
+                {"name": "docks", "x": 0, "y": 60, "z": 0, "organizer": {"x": 7, "y": 51, "z": 0, "heading": 0}}
+            ]),
+            json!("docks"),
+        ],
+    );
+    frame(&vm, 5.0);
+    assert_eq!(vm.eval("return hud[3].spans[1][2]").unwrap(), json!("The docks race is open"));
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 6.0);
+    vm.load("p", "keys.e = false").unwrap();
+    frame(&vm, 6.1);
+    assert_eq!(vm.eval("return {hud[3].spans[1][2], hud[3].spans[2][2], hud[7].spans[1][2]}").unwrap(), json!(["> docks", "open", "E to join it"]));
+    vm.load("p", "keys.escape = true").unwrap();
+    frame(&vm, 6.5);
+    assert_eq!(vm.eval("return captured").unwrap(), json!(false));
+    // Walking away while browsing gives the keys back too.
+    vm.load("p", "keys.escape = false keys.e = true").unwrap();
+    frame(&vm, 7.0);
+    assert_eq!(vm.eval("return captured").unwrap(), json!(true));
+    vm.load("p", "keys.e = false pos = {x=40, y=48, z=0}").unwrap();
+    frame(&vm, 7.5);
+    assert_eq!(vm.eval("return {captured, hud == nil}").unwrap(), json!([false, true]));
+}
+
+#[test]
+fn a_client_that_makes_organizers_still_opens_races_from_an_older_server() {
+    let vm = organizer_client();
+    tell(&vm, "race:starts", &[json!([{"name": "airport", "x": 0, "y": 50, "z": 0}]), json!(false)]);
+    assert_eq!(vm.eval("return #organizers[#organizers]").unwrap(), json!(0));
+    vm.load("p", "pos = {x=2, y=47, z=0} keys.e = true").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return hud[2].spans[1][2]").unwrap(), json!("Press E to start it"));
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "airport"]]));
 }
 
 #[test]

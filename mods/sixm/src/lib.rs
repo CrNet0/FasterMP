@@ -129,6 +129,7 @@ mod world;
 mod nameplates;
 mod playerblips;
 mod race;
+mod race_organizers;
 mod script_markers;
 mod game_notice;
 mod unload_release;

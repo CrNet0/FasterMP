@@ -202,6 +202,8 @@ struct Shared {
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
+    /// The organizers the race resource asked for (`race.organizers`).
+    race_organizers: Vec<crate::race_organizers::Want>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
@@ -513,6 +515,7 @@ struct Runtime {
     engine_gate: Option<bool>,
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
+    race_organizers: crate::race_organizers::Organizers,
     race_car: crate::race::RaceCar,
     /// The last game notice each resource posted of each kind: a new one
     /// takes its place.
@@ -692,6 +695,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             rt.player_blips.tick(m, enabled, s.view.as_ref());
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
+            rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers);
         }
         {
             let mut s = rt.shared.borrow_mut();
@@ -761,6 +765,7 @@ pub fn stop_all(m: &Mod) {
         }
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
+        rt.race_organizers.clear(m);
         rt.race_car.clear(m);
         crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
@@ -779,7 +784,7 @@ pub fn stop_all(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_organizers.report(), rt.race_car.report()))
 }
 
 pub fn report() -> String {
@@ -1065,12 +1070,14 @@ impl Runtime {
         }
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
+            s.race_organizers.clear();
             s.race_seat = None;
             s.race_ghost = None;
             s.race_hold = None;
             s.race_respawn = None;
             crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
+            self.race_organizers.clear(m);
             self.race_car.clear(m);
             crate::race::set_lock(None);
         }
@@ -1452,6 +1459,15 @@ impl Runtime {
                 let marks = crate::race::parse(&list)?;
                 if !supported { return Ok(false); }
                 shared.borrow_mut().race_marks = marks;
+                Ok(true)
+            })?;
+            // `race.organizers(list)`: a person standing at each
+            // {x, y, z, heading, model} (a hex hash, else a raceway visitor).
+            let shared = self.shared.clone();
+            vm.function("race", "organizers", move |_, list: Table| {
+                let want = crate::race_organizers::parse(&list)?;
+                if !supported { return Ok(false); }
+                shared.borrow_mut().race_organizers = want;
                 Ok(true)
             })?;
             // `race.seat(object)`: put the player in that shared car (the

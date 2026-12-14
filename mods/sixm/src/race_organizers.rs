@@ -1,0 +1,241 @@
+//! The race organizers: a person standing at each spot the race script asks
+//! for (`race.organizers`), where races are browsed and opened. Each game
+//! makes its own, near its player only: a script's ped, which the shared
+//! population leaves alone (`npcs::ambient`). Held where it stands, unhurt,
+//! deaf to the world, and made again if the game takes it away.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use larp_mod_api::natives as n;
+use larp_mod_api::{Args, Guid, Mod, Vector3, game};
+use mlua::{Table, Value};
+
+use crate::world;
+
+/// A raceway visitor (`a_m_x_aa_racewayambrosia_sport_mixed_mid_00`), when
+/// the script names no model.
+pub(crate) const DEFAULT_MODEL: u64 = 0x0c61_2b03_bf8b_de40;
+/// The most organizers asked for at once.
+const MOST: usize = 64;
+/// Made within this many metres of the player, taken away past `FAR`.
+const NEAR: f32 = 120.0;
+const FAR: f32 = 160.0;
+/// How long a made ped is looked for, and how long before a failed one is
+/// asked for again.
+const FIND_FOR: Duration = Duration::from_secs(6);
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How far from its spot a new ped of the model is taken to be ours.
+const FOUND_WITHIN: f32 = 3.0;
+/// Left free this long once found, to settle on the ground, then held.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// One organizer the script asked for: where, facing which way (degrees,
+/// 0 north, counter-clockwise), and who.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Want {
+    pub at: [f32; 3],
+    pub heading: f32,
+    pub model: u64,
+}
+
+/// `race.organizers({{x=, y=, z=, heading=, model="hex"}, ...})`.
+pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Want>> {
+    let mut out = Vec::new();
+    for item in list.sequence_values::<Table>() {
+        let t = item?;
+        let num = |k: &str| -> mlua::Result<f32> {
+            match t.get::<Value>(k)? {
+                Value::Number(v) => Ok(v as f32),
+                Value::Integer(v) => Ok(v as f32),
+                _ => Err(mlua::Error::runtime(format!("an organizer needs a number {k}"))),
+            }
+        };
+        let at = [num("x")?, num("y")?, num("z")?];
+        let heading = match t.get::<Value>("heading")? {
+            Value::Nil => 0.0,
+            _ => num("heading")?,
+        };
+        if !at.iter().chain([&heading]).all(|v| v.is_finite()) {
+            return Err(mlua::Error::runtime("an organizer's place is not a number"));
+        }
+        let model = match t.get::<Value>("model")? {
+            Value::String(s) => {
+                let s = s.to_str()?;
+                u64::from_str_radix(s.trim_start_matches("0x"), 16)
+                    .map_err(|_| mlua::Error::runtime(format!("model {s} is not a hex hash")))?
+            }
+            Value::Nil => DEFAULT_MODEL,
+            _ => return Err(mlua::Error::runtime("an organizer's model is a hex string")),
+        };
+        if out.len() < MOST {
+            out.push(Want { at, heading: heading.rem_euclid(360.0), model });
+        }
+    }
+    Ok(out)
+}
+
+enum State {
+    /// Not here: too far, or waiting its turn.
+    Away,
+    /// Asked of the game; the peds there before.
+    Asked { before: HashSet<Guid>, since: Instant },
+    /// Here, since; held once settled.
+    Here { ped: Guid, since: Instant, held: bool },
+    Failed { since: Instant },
+}
+
+struct Organizer {
+    want: Want,
+    state: State,
+}
+
+#[derive(Default)]
+pub(crate) struct Organizers {
+    list: Vec<Organizer>,
+    made: u32,
+    failed: u32,
+}
+
+fn distance(a: [f32; 3], b: Vector3) -> f32 {
+    ((a[0] - b.x).powi(2) + (a[1] - b.y).powi(2) + (a[2] - b.z).powi(2)).sqrt()
+}
+
+impl Organizers {
+    pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, want: &[Want]) {
+        if !enabled {
+            self.clear(m);
+            return;
+        }
+        // Those no longer asked for go; new ones join.
+        let mut kept = Vec::new();
+        for o in self.list.drain(..) {
+            if want.contains(&o.want) { kept.push(o) } else { take_away(m, o.state) }
+        }
+        for w in want {
+            if !kept.iter().any(|o| o.want == *w) {
+                kept.push(Organizer { want: *w, state: State::Away });
+            }
+        }
+        self.list = kept;
+        if self.list.is_empty() {
+            return;
+        }
+        let Some(me) = game::player_ped(m).and_then(|p| game::coords(m, p)) else { return };
+        // One request in flight at a time: two near each other could not be
+        // told apart.
+        let mut asking = self.list.iter().any(|o| matches!(o.state, State::Asked { .. }));
+        for o in &mut self.list {
+            let gap = distance(o.want.at, me);
+            o.state = match std::mem::replace(&mut o.state, State::Away) {
+                State::Here { ped, .. } if gap > FAR || world::existence(m, ped) == Some(false) => {
+                    take_away(m, State::Here { ped, since: Instant::now(), held: false });
+                    State::Away
+                }
+                State::Here { ped, since, held } => {
+                    if !held && since.elapsed() >= SETTLE {
+                        hold(m, ped, o.want.heading);
+                    }
+                    State::Here { ped, since, held: held || since.elapsed() >= SETTLE }
+                }
+                State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
+                    Some(before) => {
+                        asking = true;
+                        State::Asked { before, since: Instant::now() }
+                    }
+                    None => State::Away,
+                },
+                State::Asked { before, since } => match find(m, &o.want, &before) {
+                    Some(ped) => {
+                        settle(m, ped, o.want.heading);
+                        self.made += 1;
+                        asking = false;
+                        State::Here { ped, since: Instant::now(), held: false }
+                    }
+                    None if since.elapsed() > FIND_FOR => {
+                        self.failed += 1;
+                        asking = false;
+                        m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
+                        State::Failed { since: Instant::now() }
+                    }
+                    None => State::Asked { before, since },
+                },
+                State::Failed { since } if since.elapsed() > RETRY_AFTER => State::Away,
+                other => other,
+            };
+        }
+    }
+
+    pub(crate) fn clear(&mut self, m: &Mod) {
+        for o in self.list.drain(..) {
+            take_away(m, o.state);
+        }
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let here = self.list.iter().filter(|o| matches!(o.state, State::Here { .. })).count();
+        format!("Race organizers: asked {} | here {} | made {} | failed {}", self.list.len(), here, self.made, self.failed)
+    }
+}
+
+/// The model loaded, the peds here noted, and the ped asked for; the noted
+/// peds, or None to try again later.
+fn ask(m: &Mod, w: &Want) -> Option<HashSet<Guid>> {
+    if !world::load_model(m, w.model) {
+        return None;
+    }
+    let before: HashSet<Guid> = crate::pool::ped_snapshot()?.into_iter().collect();
+    let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
+    world::request_ped(m, w.model, at, w.heading).then_some(before)
+}
+
+/// A ped of the model, new since the request, at the spot.
+fn find(m: &Mod, w: &Want, before: &HashSet<Guid>) -> Option<Guid> {
+    let now = crate::pool::ped_snapshot()?;
+    now.into_iter().filter(|g| !before.contains(g)).find(|&g| {
+        world::model_of(m, g) == Some(w.model) && game::coords(m, g).is_some_and(|c| distance(w.at, c) <= FOUND_WITHIN)
+    })
+}
+
+/// Just found: ours, unhurt, keeping to itself, facing its way.
+fn settle(m: &Mod, ped: Guid, heading: f32) {
+    world::make_obedient(m, ped);
+    let _ = game::set_invincible(m, ped, true);
+    let _ = m.call(n::SET_PED_CAN_RAGDOLL, &Args::new().guid(ped).int(0));
+    let _ = world::set_heading(m, ped, heading);
+}
+
+/// Settled on the ground: held there, so no car or player moves it.
+fn hold(m: &Mod, ped: Guid, heading: f32) {
+    let _ = world::set_heading(m, ped, heading);
+    let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
+}
+
+fn take_away(m: &Mod, state: State) {
+    if let State::Here { ped, .. } = state
+        && world::existence(m, ped) == Some(true)
+    {
+        world::delete(m, ped, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn organizers_are_read_with_a_default_model_and_heading() {
+        let lua = mlua::Lua::new();
+        let list: Table = lua
+            .load("return {{x=1, y=2, z=3}, {x=4, y=5, z=6, heading=-90, model='0c5b4035'}}")
+            .eval()
+            .unwrap();
+        let w = parse(&list).unwrap();
+        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL });
+        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035 });
+        let bad: Table = lua.load("return {{x=1, y=2}}").eval().unwrap();
+        assert!(parse(&bad).is_err());
+        let bad: Table = lua.load("return {{x=1, y=2, z=3, model='zz'}}").eval().unwrap();
+        assert!(parse(&bad).is_err());
+    }
+}

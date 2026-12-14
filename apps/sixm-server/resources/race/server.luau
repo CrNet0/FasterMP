@@ -113,15 +113,49 @@ local function definition(saved)
     local hour = if type(saved.hour) == "number" and saved.hour >= 0 and saved.hour <= 23 then saved.hour // 1 else 12
     local minute = if type(saved.minute) == "number" and saved.minute >= 0 and saved.minute <= 59 then saved.minute // 1 else 0
     local weather = if type(saved.weather) == "string" and known_weather(saved.weather) then saved.weather else "clear"
+    -- Where its organizer stands, if an admin placed one (else beside the start).
+    local o = saved.organizer
+    local organizer = if type(o) == "table" and valid(o[1]) and valid(o[2]) and valid(o[3])
+        then {x = o[1], y = o[2], z = o[3]} else nil
     -- Ghost races: the racers' cars pass through each other the whole way.
-    return {points = points, car = car, hour = hour, minute = minute, weather = weather, ghost = saved.ghost == true}
+    return {points = points, car = car, hour = hour, minute = minute, weather = weather, ghost = saved.ghost == true,
+        organizer = organizer}
 end
 
 local function stored(def)
     local pts = {}
     for i, p in def.points do pts[i] = {p.x, p.y, p.z} end
     return {points = pts, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather,
-        ghost = if def.ghost then true else nil}
+        ghost = if def.ghost then true else nil,
+        organizer = if def.organizer then {def.organizer.x, def.organizer.y, def.organizer.z} else nil}
+end
+
+-- How far beside the start line its organizer stands, if not placed.
+local ORGANIZER_ASIDE = 6
+
+-- Where a race's organizer stands, facing its start line: where an admin
+-- placed them, else to the right of the start line as the race sets off.
+-- Heading in degrees, 0 north, counter-clockwise (the game's).
+local function organizer_spot(def)
+    local start, second = def.points[1], def.points[2]
+    local at = def.organizer
+    if not at then
+        local dx, dy = second.x - start.x, second.y - start.y
+        local len = math.sqrt(dx * dx + dy * dy)
+        if len < 0.01 then dx, dy, len = 0, 1, 1 end
+        at = {x = start.x + dy / len * ORGANIZER_ASIDE, y = start.y - dx / len * ORGANIZER_ASIDE, z = start.z}
+    end
+    local fx, fy = start.x - at.x, start.y - at.y
+    local heading = if fx * fx + fy * fy < 0.01 then 0 else math.deg(math.atan2(-fx, fy)) % 360
+    return {x = at.x, y = at.y, z = at.z, heading = heading}
+end
+
+-- A car's name where it has one, else its model hash.
+local function car_name(car)
+    for name, model in CARS do
+        if model == car then return name end
+    end
+    return car
 end
 
 -- Every saved race by name: `races`, then tracks saved before races had
@@ -152,8 +186,13 @@ local function send_starts(to)
     local all = saved_races()
     for _, name in race_names() do
         if #list >= MAX_RACES then break end
-        local p = all[name].points[1]
-        table.insert(list, {name = name, x = p.x, y = p.y, z = p.z})
+        local def = all[name]
+        local p = def.points[1]
+        -- The start line, then where its organizer stands and what to show
+        -- of it there (clients from before organizers read only the first).
+        table.insert(list, {name = name, x = p.x, y = p.y, z = p.z, organizer = organizer_spot(def),
+            checkpoints = #def.points - 1, car = car_name(def.car), ghost = def.ghost,
+            time = string.format("%02d:%02d", def.hour, def.minute), weather = def.weather})
     end
     net.emit(to, "race:starts", list, if race and race.state == "lobby" then race.name else false)
 end
@@ -549,7 +588,7 @@ end)
 -- Commands
 
 local HELP = "Use /race join, /race leave, /race list or /race status. Admins: /race new <name>, /race edit <name>, "
-    .. "/race cp, /race undo, /race car <model>, /race time <hh:mm>, /race weather <name>, /race ghost on|off, /race save, "
+    .. "/race cp, /race undo, /race car <model>, /race time <hh:mm>, /race weather <name>, /race ghost on|off, /race organizer [start], /race save, "
     .. "/race delete <name>, /race start, /race end."
 
 local function status(src)
@@ -584,8 +623,9 @@ local function drafting(src)
 end
 
 local function describe(d)
-    return string.format("%s: %d checkpoints, car %s, %02d:%02d, %s%s", d.name, math.max(0, #d.points - 1),
-        d.carName or d.car, d.hour, d.minute, d.weather, if d.ghost then ", no collisions" else "")
+    return string.format("%s: %d checkpoints, car %s, %02d:%02d, %s%s%s", d.name, math.max(0, #d.points - 1),
+        d.carName or d.car, d.hour, d.minute, d.weather, if d.ghost then ", no collisions" else "",
+        if d.organizer then ", its organizer placed" else "")
 end
 
 local function name_arg(src, args)
@@ -606,7 +646,7 @@ function commands.new(src, args)
     if saved_races()[name] then return tell(src, "There is a race by that name. /race edit " .. name .. " changes it.") end
     drafts[src] = {name = name, points = {}, car = DEFAULT_CAR, carName = "tulip", hour = 12, minute = 0, weather = "clear"}
     tell(src, string.format("Defining the %s race. /race cp (or E) at the start line, then at each "
-        .. "checkpoint in order; /race car, /race time, /race weather and /race ghost set the rest; /race save when done.", name))
+        .. "checkpoint in order; /race car, /race time, /race weather, /race ghost and /race organizer set the rest; /race save when done.", name))
     drafting(src)
 end
 
@@ -619,7 +659,7 @@ function commands.edit(src, args)
     local points = {}
     for i, p in def.points do points[i] = {x = p.x, y = p.y, z = p.z} end
     drafts[src] = {name = name, points = points, car = def.car, hour = def.hour, minute = def.minute, weather = def.weather,
-        ghost = def.ghost}
+        ghost = def.ghost, organizer = def.organizer}
     tell(src, "Editing " .. describe(drafts[src]) .. ". /race save when done.")
     drafting(src)
 end
@@ -729,6 +769,19 @@ function commands.ghost(src, args)
     tell(src, if d.ghost then "Ghost race: no collisions between the cars." else "The cars collide after the start.")
 end
 
+function commands.organizer(src, args)
+    local d = draft(src)
+    if not d then return end
+    if string.lower(args[2] or "") == "start" then
+        d.organizer = nil
+        return tell(src, "The organizer stands beside the start line.")
+    end
+    local p = player(src)
+    if not present(p) then return tell(src, "Your position isn't known yet. Try again in a moment.") end
+    d.organizer = {x = p.pos.x, y = p.pos.y, z = p.pos.z}
+    tell(src, "The organizer stands here, facing the start line. /race organizer start puts them back beside it.")
+end
+
 function commands.save(src)
     local d = draft(src)
     if not d then return end
@@ -810,7 +863,7 @@ register_command("race", function(src, args)
         return tell(src, "From the console: race status, race end, race list or race delete <name>.")
     end
     f(src, args)
-end, {help = "car races: /race join, leave, list, status; admins: new, edit, cp, undo, car, time, weather, ghost, save, delete, start, end"})
+end, {help = "car races: /race join, leave, list, status; admins: new, edit, cp, undo, car, time, weather, ghost, organizer, save, delete, start, end"})
 
 -- Players already here when races (re)start see the starts too.
 send_starts(-1)
