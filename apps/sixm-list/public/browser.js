@@ -1,28 +1,15 @@
+import { element, monogram, occupancy, watchDirectory } from "./directory.js";
+
 // Keep in step with larp-net's protocol version.
 const PROTOCOL = 11;
-const REFRESH_MS = 15_000;
 const byId = (id) => document.getElementById(id);
 const chosenTags = new Set();
 const cards = new Map();
 let servers = [];
 let received = false;
 let failed = false;
-let loading = false;
-let timer;
-let lastRequest = -Infinity;
 let toastTimer;
 let previousOptions = "";
-
-function element(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-const occupancy = (s) => Number.isInteger(s.player_count)
-  ? Math.max(s.players.length, Math.min(s.max_players, s.player_count))
-  : s.players.length;
 
 const joinLink = (s) => `sixm://join/${encodeURIComponent(s.join)}?fp=${s.fingerprint}`;
 const command = (s) => `mod sixm join ${s.join} ${s.fingerprint}`;
@@ -35,25 +22,36 @@ function toast(message) {
 
 function serverCard(s) {
   const card = element("article", "server");
+  card.dataset.key = s.key;
   const head = element("div", "server-head");
   const info = element("div");
   info.append(element("h3", "", s.name));
   if (s.description) info.append(element("p", "desc", s.description));
-  info.append(element("div", "meta", [`Protocol ${s.version}`, ...s.tags].join("  ·  ")));
+  const badges = element("div", "badges");
+  badges.append(element("span", "badge protocol", `Protocol ${s.version}`));
+  for (const tag of s.tags) badges.append(element("span", "badge", tag));
+  info.append(badges);
   if (s.version !== PROTOCOL) {
     info.append(element("div", "warn", `Requires a protocol ${s.version} game. Current release uses ${PROTOCOL}.`));
   }
 
   const count = occupancy(s);
-  const population = element("div", "count", `${count} / ${s.max_players}`);
-  population.append(element("small", "", count >= s.max_players ? "Players · full" : "Players"));
+  const population = element("div", "count");
+  const bar = element("span", "bar");
+  const fill = element("i");
+  fill.style.width = `${s.max_players > 0 ? Math.min(100, 100 * count / s.max_players) : 0}%`;
+  bar.setAttribute("aria-hidden", "true");
+  bar.append(fill);
+  population.append(element("small", "", count >= s.max_players ? "Full" : "Players"),
+    element("strong", "", `${count}/${s.max_players}`), bar);
 
   const actions = element("div", "actions");
   const join = element("a", "button primary", "Join");
   join.href = joinLink(s);
   const copy = element("button", "button secondary", "Copy command");
-  actions.append(join, copy);
-  head.append(info, population, actions);
+  copy.type = "button";
+  actions.append(copy, join);
+  head.append(monogram(s), info, population);
 
   const details = element("details");
   const fields = element("dl");
@@ -70,7 +68,11 @@ function serverCard(s) {
   field("Address", s.join, true);
   field("Certificate", s.fingerprint, true);
   const manual = field("Command", command(s), true);
-  details.append(element("summary", "", "Server details"), fields);
+  const summary = element("summary", "", "Player roster");
+  const caret = element("i", "disclosure");
+  caret.setAttribute("aria-hidden", "true");
+  summary.append(caret);
+  details.append(summary, fields);
   copy.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(command(s));
@@ -85,7 +87,9 @@ function serverCard(s) {
       toast("Select Copy to copy the highlighted command");
     }
   });
-  card.append(head, details);
+  const foot = element("div", "server-foot");
+  foot.append(details, actions);
+  card.append(head, foot);
   return card;
 }
 
@@ -119,6 +123,7 @@ function updateOptions() {
   if (signature === previousOptions) return;
   previousOptions = signature;
   for (const tag of chosenTags) if (!tags.includes(tag)) chosenTags.delete(tag);
+  byId("tag-field").hidden = tags.length === 0;
   byId("tags").replaceChildren(...tags.map((tag) => {
     const button = element("button", "tag", tag);
     button.type = "button";
@@ -133,7 +138,7 @@ function updateOptions() {
   }));
   const protocol = byId("protocol");
   const selected = protocol.value;
-  protocol.replaceChildren(new Option("All protocols", ""), ...versions.map((v) => new Option(String(v), String(v))));
+  protocol.replaceChildren(new Option("All protocols", ""), ...versions.map((v) => element("option", "", v)));
   if (versions.some((v) => String(v) === selected)) protocol.value = selected;
 }
 
@@ -150,12 +155,18 @@ function render() {
   const rows = filteredServers();
   if (received) {
     const players = servers.reduce((sum, s) => sum + occupancy(s), 0);
-    byId("totals").textContent = `${rows.length} of ${servers.length} servers  ·  ${players} player${players === 1 ? "" : "s"} across all servers`;
+    byId("server-count").textContent = servers.length;
+    byId("player-count").textContent = players;
+    byId("totals").textContent = rows.length === servers.length ? `(${rows.length})` : `(${rows.length} of ${servers.length})`;
   }
   if (!rows.length) {
     const state = element("div", "state");
+    const rack = element("span", "rack");
+    rack.setAttribute("aria-hidden", "true");
+    state.append(rack);
     if (servers.length) {
       const clear = element("button", "button secondary", "Clear filters");
+      clear.type = "button";
       clear.addEventListener("click", resetFilters);
       state.append(element("h3", "", "No matching servers"), element("p", "", "Try another search or clear your filters."), clear);
     } else if (failed) {
@@ -168,6 +179,8 @@ function render() {
     return;
   }
   // Leave stable cards in place when a heartbeat only changes its timestamp.
+  const focused = document.activeElement;
+  const focusedKey = focused.closest(".server")?.dataset.key;
   const nodes = rows.map((s) => {
     const signature = JSON.stringify([s.name, s.description, s.tags, s.version, s.since, s.players,
       occupancy(s), s.max_players, s.join, s.fingerprint]);
@@ -185,47 +198,39 @@ function render() {
   nodes.forEach((node, i) => {
     if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
   });
+  // A changed or reordered listing should keep its keyboard user's place.
+  if (focusedKey && document.activeElement !== focused) {
+    const card = cards.get(focusedKey)?.node;
+    if (card?.isConnected) card.querySelector(focused.localName)?.focus({ preventScroll: true });
+  }
 }
 
-async function refresh() {
-  if (loading || document.hidden) return;
-  clearTimeout(timer);
-  lastRequest = performance.now();
-  loading = true;
-  try {
-    const response = await fetch("/api/servers", { cache: "no-store", signal: AbortSignal.timeout(12_000) });
-    if (!response.ok) throw new Error("Directory unavailable");
-    const data = await response.json();
-    if (!Array.isArray(data?.servers)) throw new Error("Invalid server list");
-    servers = data.servers;
-    const keys = new Set(servers.map((s) => s.key));
-    for (const key of cards.keys()) if (!keys.has(key)) cards.delete(key);
-    received = true;
-    failed = false;
-    updateOptions();
-  } catch {
-    failed = true;
-  } finally {
-    loading = false;
-    schedule();
-  }
-  byId("status").textContent = failed
-    ? (received ? "Refresh failed · showing the last list" : "Connection failed")
-    : "Live · refreshes every 15 s";
-  byId("lamp").className = failed ? "lamp error" : "lamp live";
-  byId("retry").hidden = !failed;
+const refresh = watchDirectory((listings) => {
+  servers = listings;
+  const keys = new Set(servers.map((s) => s.key));
+  for (const key of cards.keys()) if (!keys.has(key)) cards.delete(key);
+  received = true;
+  failed = false;
+  byId("status").textContent = "Live · every 15 s";
+  byId("lamp").className = "lamp live";
+  byId("retry").hidden = true;
+  updateOptions();
   render();
-}
+}, () => {
+  failed = true;
+  byId("status").textContent = received ? "Refresh failed · last list" : "Connection failed";
+  byId("lamp").className = "lamp error";
+  byId("retry").hidden = false;
+  render();
+});
 
-function schedule() {
-  clearTimeout(timer);
-  if (!document.hidden && !loading) {
-    timer = setTimeout(refresh, Math.max(0, REFRESH_MS - (performance.now() - lastRequest)));
-  }
+const compact = matchMedia("(max-width: 700px)");
+function sizeFilters() {
+  byId("filter-panel").open = !compact.matches;
 }
-
+sizeFilters();
+compact.addEventListener("change", sizeFilters);
 byId("filters").addEventListener("submit", (event) => event.preventDefault());
 byId("filters").addEventListener("input", render);
+byId("reset-filters").addEventListener("click", resetFilters);
 byId("retry").addEventListener("click", refresh);
-document.addEventListener("visibilitychange", schedule);
-schedule();

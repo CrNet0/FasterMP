@@ -6,7 +6,7 @@ listings). `sixm-server --list` and the game use it by default. Redeploy with `v
 
 A website where sixm servers list themselves and players find and join them, plus the API both
 use. The [server browser](https://sixm-servers.vercel.app/) stays at the site root.
-The [landing page](https://sixm-servers.vercel.app/welcome.html) covers installing SixM,
+The [landing page](https://sixm-servers.vercel.app/welcome.html) shows a live directory preview and covers installing SixM,
 finding servers, hosting and Fluxer.
 
 Plain files, no dependencies: `public/index.html` (the browser), `public/welcome.html`
