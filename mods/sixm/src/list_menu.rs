@@ -10,7 +10,9 @@
 //!
 //! The method, the natives' arguments and the borrowed labels come from VISE
 //! (github.com/letilav0/VISE, Copyright (c) 2026 letilav0, MIT:
-//! `mods/sixm/VISE-LICENSE`) and the vise-skate mod, which use it for 1.0.2.1.
+//! `mods/sixm/VISE-LICENSE`) and the vise-skate mod (github.com/xdyujx/vise-skate,
+//! Copyright (c) 2026 xdyujx, MIT: `mods/sixm/VISE-SKATE-LICENSE`), which use
+//! it for 1.0.2.1. No code of either is copied: only what the natives take.
 //! Every function is compared with its bytes before the first call; a build
 //! whose bytes differ shows no menu.
 

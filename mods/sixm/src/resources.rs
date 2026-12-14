@@ -216,9 +216,12 @@ struct Shared {
     /// interaction was pressed since the script last looked.
     race_organizer_words: Option<String>,
     race_organizer_pressed: Option<usize>,
+    race_organizer_states: Vec<&'static str>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
+    /// `race.ghost_only` since the last frame: Some(None) clears it.
+    race_ghost_only: Option<Option<Vec<u32>>>,
     race_hold: Option<bool>,
     /// `race.menu` calls since the last frame, and whether the last open failed.
     race_menu: Vec<MenuAsk>,
@@ -774,6 +777,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let mut s = rt.shared.borrow_mut();
             if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
+            if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
             let focus = rt.race_organizers.focused(m);
             if focus.map(|f| f.1) != rt.race_focus_how {
@@ -786,6 +790,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             if let Some(i) = rt.race_organizers.take_pressed() {
                 s.race_organizer_pressed = Some(i + 1);
             }
+            s.race_organizer_states = rt.race_organizers.states(s.race_organizer_words.is_some());
             if let Some(want) = s.race_prompt.take()
                 && want.as_ref() != rt.race_prompt.as_ref().map(|p| &p.1)
             {
@@ -1224,8 +1229,10 @@ impl Runtime {
             s.race_organizers.clear();
             s.race_organizer_words = None;
             s.race_organizer_pressed = None;
+            s.race_organizer_states.clear();
             s.race_seat = None;
             s.race_ghost = None;
+            s.race_ghost_only = None;
             s.race_hold = None;
             s.race_respawn = None;
             s.race_menu.clear();
@@ -1242,6 +1249,15 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
+        // Its notices go with it: one asked for a long time (a tip held
+        // while a menu is open) would otherwise stay with nothing to end it.
+        s.game_notices.retain(|(owner, ..)| owner != name);
+        let posted: Vec<(String, &'static str)> = self.notice_ids.keys().filter(|(owner, _)| owner == name).cloned().collect();
+        for key in posted {
+            if let (Some(id), Some(kind)) = (self.notice_ids.remove(&key), crate::game_notice::kind(key.1)) {
+                crate::game_notice::clear(m, kind, id);
+            }
+        }
         s.release_input(name);
         let ks: Vec<u32> = s.panels.keys().copied().collect();
         for k in ks {
@@ -1651,6 +1667,11 @@ impl Runtime {
                 shared.borrow_mut().race_organizer_words = words.filter(|w| !w.trim().is_empty());
                 Ok(true)
             })?;
+            // `race.organizer_states()`: each organizer asked for, in order:
+            // "ready" (standing, with its interaction where one is asked
+            // for), "failed", or "waiting" (not made yet).
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_states", move |_, ()| Ok(shared.borrow().race_organizer_states.clone()))?;
             // `race.organizer_pressed()`: the organizer (its place in
             // `race.organizers`' list, from 1) whose interaction was pressed
             // since the last call, or nil.
@@ -1728,6 +1749,16 @@ impl Runtime {
             let shared = self.shared.clone();
             vm.function("race", "ghost", move |_, on: bool| {
                 shared.borrow_mut().race_ghost = Some(on);
+                Ok(true)
+            })?;
+            // `race.ghost_only(ids)`: the race's cars (shared object ids),
+            // the only ones `race.ghost` makes ghosts; nil, any here.
+            let shared = self.shared.clone();
+            vm.function("race", "ghost_only", move |_, cars: Option<Vec<u32>>| {
+                shared.borrow_mut().race_ghost_only = Some(cars.map(|mut c| {
+                    c.truncate(64);
+                    c
+                }));
                 Ok(true)
             })?;
             // `race.hold(on)`: the race's car held still (until GO).

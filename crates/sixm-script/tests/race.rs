@@ -237,6 +237,11 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
     // Both made on the one spot (they are ghosts to each other at the start).
     assert_eq!(vm.eval("return {#cars, cars[2][4]}").unwrap(), json!([2, [0, -6, 0]]));
     assert_eq!(vm.eval("local c = sent_named('race:car') return c[#c]").unwrap(), json!([3, "race:car", 1, 103]));
+    // Every racer is told the race's cars, the only ones made ghosts.
+    assert_eq!(vm.eval("local c = sent_named('race:cars') return {c[#c - 1], c[#c]}").unwrap(), json!([[2, "race:cars", 1, [102, 103]], [3, "race:cars", 1, [102, 103]]]));
+    let told = vm.eval("return #sent_named('race:cars')").unwrap();
+    tick(&vm, 2.75);
+    assert_eq!(vm.eval("return #sent_named('race:cars')").unwrap(), told, "only when they change");
     // A reminder, then the count by itself after the wait.
     tick(&vm, 46.0);
     assert_eq!(
@@ -491,6 +496,11 @@ fn the_client_counts_down_marks_checkpoints_and_claims_them() {
     tell(&vm, "race:car", &[json!(1), json!(102)]);
     tell(&vm, "race:car", &[json!(9), json!(555)]);
     assert_eq!(vm.eval("return seats").unwrap(), json!([102]));
+    // Only the race's cars are ghosts to it, as the server says which they are.
+    vm.load("p", "only = {} race.ghost_only = function(c) table.insert(only, c or false) return true end").unwrap();
+    tell(&vm, "race:cars", &[json!(1), json!([102, 103])]);
+    tell(&vm, "race:cars", &[json!(9), json!([555])]);
+    assert_eq!(vm.eval("return only").unwrap(), json!([[102, 103]]));
     assert_eq!(vm.eval("return holds").unwrap(), json!([true]));
     assert_eq!(
         vm.eval("return world").unwrap(),
@@ -1267,4 +1277,128 @@ fn the_server_comes_with_the_gellhorn_race_which_can_be_changed_or_deleted() {
     // And a new one can take its name.
     run(&vm, 1, "new gellhorn");
     assert!(last_said(&vm, 1).starts_with("Defining the gellhorn race"), "{}", last_said(&vm, 1));
+}
+
+#[test]
+fn a_race_stays_open_at_its_start_until_its_organizer_works() {
+    let vm = client_with(
+        true,
+        "organizers, keys, captured, states = {}, {}, false, {'waiting'}
+        race.organizers = function(l) table.insert(organizers, l) return true end
+        race.organizer_states = function() return states end
+        input.pressed = function(k) return keys[k] == true end
+        input.capture = function(on) captured = on end",
+    );
+    tell(
+        &vm,
+        "race:starts",
+        &[json!([{"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 40, "y": 50, "z": 0, "heading": 90}}]), json!(false)],
+    );
+    // Not made yet: E at the start line opens it, as without organizers.
+    vm.load("p", "pos = {x=2, y=48, z=0}").unwrap();
+    frame(&vm, 1.0);
+    assert_eq!(vm.eval("return hud[2].spans[1][2]").unwrap(), json!("Press E to start it"));
+    // Could not be made: the same, and the race is marked at its start again.
+    vm.load("p", "states = {'failed'}").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return hud[2].spans[1][2]").unwrap(), json!("Press E to start it"));
+    assert_eq!(vm.eval(MARK_LIST).unwrap(), json!(["start 0 Race: airport"]));
+    // Standing and working: they are the way in, and the start line asks nothing.
+    vm.load("p", "states = {'ready'}").unwrap();
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return hud == nil").unwrap(), json!(true));
+    assert_eq!(vm.eval(MARK_LIST).unwrap(), json!(["organizer 40 Race: airport"]));
+    vm.load("p", "pos = {x=40, y=48, z=0}").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return hud[2].spans[1][2]").unwrap(), json!("Press E to browse races"));
+}
+
+const MENU_CLIENT: &str = "organizers, keys, captured, menus, lit, offered = {}, {}, false, {}, {}, {}
+    pressed_on, button = nil, nil
+    race.organizers = function(l) table.insert(organizers, l) return true end
+    race.menu = function(rows, hl) table.insert(menus, {rows = rows, hl = hl}) return true end
+    race.menu_highlight = function(n) table.insert(lit, n) return true end
+    race.menu_ok = function() return true end
+    race.focused = function() return nil end
+    race.prompt = function() return true end
+    race.prompt_pressed = function() return false end
+    race.menu_pressed = function() local b = button button = nil return b end
+    race.organizer_prompt = function(w) table.insert(offered, w or false) return true end
+    race.organizer_pressed = function() local p = pressed_on pressed_on = nil return p end
+    input.pressed = function(k) return keys[k] == true end
+    input.capture = function(on) captured = on end";
+
+fn races_at_one_organizer(n: usize) -> Json {
+    Json::Array(
+        (0..n)
+            .map(|i| json!({"name": format!("r{i:02}"), "x": i as f64 * 20.0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90}}))
+            .collect(),
+    )
+}
+
+#[test]
+fn one_press_in_the_games_menu_counts_once() {
+    let vm = client_with(true, MENU_CLIENT);
+    tell(&vm, "race:starts", &[races_at_one_organizer(3), json!(false)]);
+    vm.load("p", "pos = {x=6, y=46, z=0}").unwrap();
+    frame(&vm, 1.0);
+    vm.load("p", "pressed_on = 1").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return menus[1].hl").unwrap(), json!(1));
+    // The menu's button, then the same press read as the key a frame later.
+    vm.load("p", "button = 'down'").unwrap();
+    frame(&vm, 3.0);
+    vm.load("p", "keys = {down = true}").unwrap();
+    frame(&vm, 3.03);
+    vm.load("p", "keys = {}").unwrap();
+    frame(&vm, 3.06);
+    assert_eq!(vm.eval("return lit").unwrap(), json!([2]));
+    // A press of its own, later, counts.
+    vm.load("p", "keys = {down = true}").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return lit").unwrap(), json!([2, 3]));
+}
+
+#[test]
+fn more_races_than_the_games_menu_shows_are_all_listed_in_the_panel() {
+    let vm = client_with(true, MENU_CLIENT);
+    tell(&vm, "race:starts", &[races_at_one_organizer(13), json!(false)]);
+    vm.load("p", "pos = {x=6, y=46, z=0}").unwrap();
+    frame(&vm, 1.0);
+    vm.load("p", "pressed_on = 1").unwrap();
+    frame(&vm, 2.0);
+    // Not the game's menu, which would show 12: the panel, with all 13
+    // (title, 13 races, a gap, checkpoints, a gap, what E does, the keys).
+    assert_eq!(vm.eval("return {#menus, captured, #hud}").unwrap(), json!([0, true, 19]));
+    // The last one can be chosen, and is the one seen.
+    vm.load("p", "keys = {up = true}").unwrap();
+    frame(&vm, 3.0);
+    vm.load("p", "keys = {e = true}").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "r12"]]));
+}
+
+#[test]
+fn a_hosts_own_races_come_before_the_ones_that_came_with_the_server() {
+    // Sixteen of the host's own, all named after gellhorn in the list's order.
+    let vm = Vm::new("race", Limits::SERVER, |_| {}).unwrap();
+    vm.load("fixture", SERVER_FIXTURE).unwrap();
+    vm.load(
+        "p",
+        "saved.races = {}
+        for i = 1, 16 do saved.races[string.format('z%02d', i)] = {points = {{0, i * 10, 0}, {0, i * 10 + 100, 0}}, hour = 12, minute = 0} end",
+    )
+    .unwrap();
+    vm.load("races.luau", BUNDLED).unwrap();
+    vm.load("server.luau", SERVER).unwrap();
+    run(&vm, 1, "list");
+    let shown = vm.eval("local s = sent_named('race:starts') local out = {} for i, r in s[#s][3] do out[i] = r.name end return out").unwrap();
+    let shown: Vec<String> = serde_json::from_value(shown).unwrap();
+    assert_eq!(shown.len(), 16);
+    assert!(shown.iter().all(|n| n.starts_with('z')), "{shown:?}");
+    // The one that came with the server doesn't stop them changing their own.
+    run(&vm, 1, "edit z01");
+    run(&vm, 1, "time 21:00");
+    run(&vm, 1, "save");
+    assert_eq!(vm.eval("return saved.races.z01.hour").unwrap(), json!(21));
 }

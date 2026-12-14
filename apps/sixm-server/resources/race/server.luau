@@ -193,11 +193,23 @@ local function saved_races()
     return out
 end
 
+-- Whether a race was saved on this server (as opposed to one that came with it).
+local function own_race(name)
+    local r = kept("races")[name]
+    if r == false then return false end
+    return (r ~= nil and definition(r) ~= nil) or definition(kept("tracks")[name]) ~= nil
+end
+
+-- Every race's name: the host's own first, then those that came with the
+-- server, each sorted. Only the first MAX_RACES are shown, so one that came
+-- with the server never takes the place of one of the host's own.
 local function race_names()
-    local names = {}
-    for name in saved_races() do table.insert(names, name) end
-    table.sort(names)
-    return names
+    local own, given = {}, {}
+    for name in saved_races() do table.insert(if own_race(name) then own else given, name) end
+    table.sort(own)
+    table.sort(given)
+    for _, name in given do table.insert(own, name) end
+    return own
 end
 
 -- Each saved race's start line, for the map, to one player or everyone.
@@ -520,6 +532,21 @@ local function bring_car(r, id)
     if me.car then net.emit(id, "race:car", r.serial, me.car) end
 end
 
+-- The race's cars (shared object ids) to every racer when they change: the
+-- only cars their games make ghosts. Clients from before ignore it.
+local function send_cars(r)
+    local cars, key = {}, {}
+    for _, id in members() do
+        local car = r.racers[id].car
+        table.insert(key, tostring(id) .. "=" .. tostring(car or ""))
+        if car then table.insert(cars, car) end
+    end
+    local k = table.concat(key, ",")
+    if r.carsKey == k then return end
+    r.carsKey = k
+    for _, id in members() do net.emit(id, "race:cars", r.serial, cars) end
+end
+
 local timer = 0
 set_interval(250, function()
     local r = race
@@ -557,6 +584,7 @@ set_interval(250, function()
     if r.state ~= "running" then
         for _, id in members() do bring_car(r, id) end
     end
+    if race == r then send_cars(r) end
     timer += 1
     if timer % 4 == 0 then send_standings() end
 end)
@@ -829,9 +857,13 @@ function commands.save(src)
     if not d then return end
     if #d.points < 2 then return tell(src, "A race needs a start line and at least one checkpoint.") end
     local all = store.get("races") or {}
+    -- Only the host's own races count: those that came with the server
+    -- give way to them.
     local count = 0
-    for _ in saved_races() do count += 1 end
-    if not saved_races()[d.name] and count >= MAX_RACES then
+    for name in saved_races() do
+        if own_race(name) then count += 1 end
+    end
+    if not own_race(d.name) and count >= MAX_RACES then
         return tell(src, string.format("There are %d races already: /race delete one first.", MAX_RACES))
     end
     all[d.name] = stored(d)

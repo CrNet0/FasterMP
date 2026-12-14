@@ -61,11 +61,17 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    (`race:starts` gives each start its `organizer` {x, y, z, heading}, where `/race organizer` put it
    or beside the start line, and what to show: checkpoints, car, time, weather, ghost). Races whose
    spots are within 4 m share one. The host makes each ped itself when its player comes within 120 m
-   (a script's ped, which the shared population leaves alone), frees it to settle, then freezes it,
+   (a script's ped, which the shared population leaves alone). Its id never comes back from
+   `CREATE_PED`, so it is the one new ped of that model within 1.5 m of the spot that belongs to this
+   script and is no other part of sixm's (another player's copy, a shared person); with two that could
+   be, neither is touched and that organizer is left out. It frees it to settle, then freezes it,
    unhurt and deaf to the world; it goes past 160 m. The organizer is then the race's marker: its blip
    (the race look, an `organizer` mark: "Race: airport", or "Races: 2" for a shared one) is on the
    person, and nothing stands on the ground at the start. A race without an organizer, or a host that
-   cannot stand them, keeps the blip and pink cylinder at its start. Within 3 m, E browses that organizer's races
+   cannot stand them, keeps the blip and pink cylinder at its start. Until an organizer is known to
+   work (`race.organizer_states`: "ready" once standing, with the game's interaction on them where
+   that is used), E at the start line opens their races as before; one that could not be made
+   ("failed") has the marker back at the start. Within 3 m, E browses that organizer's races
    (the game gets no keys meanwhile): Up/Down choose, E starts or joins the one chosen, Esc leaves.
    Where the host has the game's interactions (`race.organizer_prompt`, `race.organizer_pressed`), each
    organizer has the game's own interaction on them, "Browse races", which the game shows as on its own
@@ -74,7 +80,8 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    Otherwise, where the host has the game's prompts and list menu (`race.prompt`, `race.focused`, `race.menu`), it
    goes as with the game's own people instead: near them, the game's prompt to focus on them (the aim
    button); focused, "Browse races" on its use button, which opens their races in the game's list menu
-   (up to 12), chosen with its menu buttons (or the arrows, Enter and Esc), the chosen one's details in
+   (up to 12; an organizer with more lists them all in sixm's panel), chosen with its menu buttons (or
+   the arrows, Enter and Esc; a press read both ways within 0.15 s counts once), the chosen one's details in
    the game's tip. The game keeps its keys. Where any of that is missing or fails, it is sixm's panel.
    Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
    the server checks the sender is within 70 m of that start or of its organizer, wherever they stand,
@@ -95,7 +102,9 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    tells the racer which object it is (`race:car`). Their game puts them in the driver's seat
    (`race.seat`) and starts the engine; until GO, a racer who gets out is put back in it where it is.
    The car is held still until GO (`race.hold`), so nobody jumps the start. From joining until 10 s
-   after GO the other racers' cars are ghosts to theirs (`race.ghost`): they pass through it. After
+   after GO the other racers' cars are ghosts to theirs (`race.ghost`): they pass through it. Only the
+   race's cars: the server sends every racer their object ids whenever they change (`race:cars`), and
+   the host makes only those ghosts (`race.ghost_only`); other cars about stay solid. After
    that each pair turns solid once the two cars are 6 m apart, so nobody is made solid inside another
    car.
 5. **Countdown.** 60 s after opening (or at `/race start` by whoever opened it, or an admin) the server
@@ -250,6 +259,8 @@ the spawn message every build already reads.
 | With it | Without `race.organizers` | No organizers: E at the start line opens the race. The extra fields in `race:starts` are ignored. |
 | Older than organizers | With `race.organizers` | No `organizer` in the starts: nobody stands anywhere, and E at the start line opens the race as before. |
 | With it | With `race.organizers` but no `organizer` mark | The organizer mark is refused once; from then on each start has its blip and cylinder as before. |
+| With it | Without `race.organizer_states` | Organizers are taken to work once the host stands them; E at the start line only where it can't. |
+| With it | Without `race.ghost_only` | Ghosts as before: every shared car here, not only the race's. |
 | With it | Without `race.organizer_prompt` | The game's prompt to focus on the organizer, then "Browse races", as before. |
 | With it | Without `race.menu` or `race.prompt` | The organizer is talked to through sixm's panel: E near them, Up/Down to choose. |
 | With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |

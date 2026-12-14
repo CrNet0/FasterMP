@@ -28,7 +28,7 @@ const FAR: f32 = 160.0;
 const FIND_FOR: Duration = Duration::from_secs(6);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How far from its spot a new ped of the model is taken to be ours.
-const FOUND_WITHIN: f32 = 3.0;
+const FOUND_WITHIN: f32 = 1.5;
 /// Left free this long once found, to settle on the ground, then held.
 const SETTLE: Duration = Duration::from_millis(1500);
 /// How long before an interaction the game would not make is tried again.
@@ -102,11 +102,13 @@ struct Organizer {
     state: State,
     prompt: Option<Prompt>,
     tried: Option<Instant>,
+    /// The last try at its interaction failed (until one works).
+    prompt_failed: bool,
 }
 
 impl Organizer {
     fn new(want: Want) -> Self {
-        Organizer { want, state: State::Away, prompt: None, tried: None }
+        Organizer { want, state: State::Away, prompt: None, tried: None, prompt_failed: false }
     }
 
     fn take_away(self, m: &Mod) {
@@ -176,19 +178,26 @@ impl Organizers {
                     None => State::Away,
                 },
                 State::Asked { before, since } => match find(m, &o.want, &before) {
-                    Some(ped) => {
+                    Found::One(ped) => {
                         settle(m, ped, o.want.heading);
                         self.made += 1;
                         asking = false;
                         State::Here { ped, since: Instant::now(), held: false }
                     }
-                    None if since.elapsed() > FIND_FOR => {
+                    Found::Unsure(n) => {
+                        // Not certain which is ours: none is touched.
+                        self.failed += 1;
+                        asking = false;
+                        m.log(&format!("race: {n} people could be the organizer at {:?}: left out for now", o.want.at));
+                        State::Failed { since: Instant::now() }
+                    }
+                    Found::None if since.elapsed() > FIND_FOR => {
                         self.failed += 1;
                         asking = false;
                         m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
                         State::Failed { since: Instant::now() }
                     }
-                    None => State::Asked { before, since },
+                    Found::None => State::Asked { before, since },
                 },
                 State::Failed { since } if since.elapsed() > RETRY_AFTER => State::Away,
                 other => other,
@@ -216,9 +225,11 @@ impl Organizers {
                 && o.tried.is_none_or(|t| t.elapsed() >= RETRY_PROMPT)
             {
                 o.tried = Some(Instant::now());
+                o.prompt_failed = false;
                 match crate::game_interaction::on(m, ped, w) {
                     Some(id) => o.prompt = Some(Prompt { id, words: w.to_owned(), down: false }),
                     None => {
+                        o.prompt_failed = true;
                         self.prompts_failed += 1;
                         if self.prompts_failed == 1 {
                             m.log("race: the game's interaction could not be put on an organizer");
@@ -235,6 +246,17 @@ impl Organizers {
                 p.down = now;
             }
         }
+    }
+
+    /// Each organizer asked for, in order: `"ready"` (standing, held, and
+    /// with its interaction where one is asked for), `"failed"` (the person
+    /// did not come, or the interaction could not be put on them), or
+    /// `"waiting"` (not made yet: far off, or on the way).
+    pub(crate) fn states(&self, words: bool) -> Vec<&'static str> {
+        self.list
+            .iter()
+            .map(|o| state_name(&o.state, words, o.prompt.is_some(), o.prompt_failed))
+            .collect()
     }
 
     /// The organizer (its place in the list asked for) whose interaction
@@ -307,12 +329,50 @@ fn ask(m: &Mod, w: &Want) -> Option<HashSet<Guid>> {
     world::request_ped(m, w.model, at, w.heading).then_some(before)
 }
 
-/// A ped of the model, new since the request, at the spot.
-fn find(m: &Mod, w: &Want, before: &HashSet<Guid>) -> Option<Guid> {
-    let now = crate::pool::ped_snapshot()?;
-    now.into_iter().filter(|g| !before.contains(g)).find(|&g| {
-        world::model_of(m, g) == Some(w.model) && game::coords(m, g).is_some_and(|c| distance(w.at, c) <= FOUND_WITHIN)
-    })
+fn state_name(state: &State, words: bool, prompted: bool, prompt_failed: bool) -> &'static str {
+    match state {
+        State::Here { held: true, .. } if !words || prompted => "ready",
+        State::Here { .. } if prompt_failed => "failed",
+        State::Failed { .. } => "failed",
+        _ => "waiting",
+    }
+}
+
+/// What the search for the ped asked for found.
+#[derive(Debug, PartialEq)]
+enum Found {
+    None,
+    One(Guid),
+    /// More than one could be it.
+    Unsure(usize),
+}
+
+/// The ped asked for: new since the request, of the model, at the spot, made
+/// by this script and by no other part of sixm (another player's copy, the
+/// shared people, a spawned one). Only when exactly one is: a passer-by is
+/// never this script's, and two that could be are both left alone.
+fn find(m: &Mod, w: &Want, before: &HashSet<Guid>) -> Found {
+    let Some(now) = crate::pool::ped_snapshot() else { return Found::None };
+    let candidates: Vec<Guid> = now
+        .into_iter()
+        .filter(|g| !before.contains(g))
+        .filter(|&g| {
+            world::model_of(m, g) == Some(w.model)
+                && game::coords(m, g).is_some_and(|c| distance(w.at, c) <= FOUND_WITHIN)
+                && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false)).is_some_and(|r| r.bool())
+                && !crate::puppets::is_puppet(g)
+                && !crate::is_ours(g)
+        })
+        .collect();
+    pick(&candidates)
+}
+
+fn pick(candidates: &[Guid]) -> Found {
+    match candidates {
+        [] => Found::None,
+        [one] => Found::One(*one),
+        more => Found::Unsure(more.len()),
+    }
 }
 
 /// Just found: ours, unhurt, keeping to itself, facing its way.
@@ -340,6 +400,29 @@ fn take_away(m: &Mod, state: State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_organizer_is_ready_only_standing_with_its_interaction() {
+        let ped = Guid { low: 1, high: 2 };
+        let now = Instant::now();
+        let held = State::Here { ped, since: now, held: true };
+        assert_eq!(state_name(&held, true, true, false), "ready");
+        assert_eq!(state_name(&held, false, false, false), "ready");
+        assert_eq!(state_name(&held, true, false, false), "waiting");
+        assert_eq!(state_name(&held, true, false, true), "failed");
+        assert_eq!(state_name(&State::Here { ped, since: now, held: false }, false, false, false), "waiting");
+        assert_eq!(state_name(&State::Failed { since: now }, false, false, false), "failed");
+        assert_eq!(state_name(&State::Away, false, false, false), "waiting");
+    }
+
+    #[test]
+    fn an_organizer_is_taken_only_when_exactly_one_could_be_it() {
+        let a = Guid { low: 1, high: 2 };
+        let b = Guid { low: 3, high: 4 };
+        assert_eq!(pick(&[]), Found::None);
+        assert_eq!(pick(&[a]), Found::One(a));
+        assert_eq!(pick(&[a, b]), Found::Unsure(2));
+    }
 
     #[test]
     fn organizers_are_read_with_a_default_model_and_heading() {

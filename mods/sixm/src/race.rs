@@ -692,6 +692,12 @@ pub(crate) fn games_own(population: Option<i32>) -> bool {
     population.is_some_and(|t| (1..7).contains(&t))
 }
 
+/// Whether a shared car may be made a ghost: one of the race's, or any
+/// where the script has not said which are.
+pub(crate) fn may_ghost(only: Option<&std::collections::HashSet<u32>>, id: u32) -> bool {
+    only.is_none_or(|cars| cars.contains(&id))
+}
+
 /// Whether another racer's car stays a ghost: while the start's ghosting is
 /// on, and after it while it was one (`was`) and is still inside (or unknown
 /// against) ours. Once let go, a pair never turns ghost again by driving close.
@@ -717,6 +723,9 @@ pub(crate) struct RaceCar {
     hold: bool,
     held: Option<larp_mod_api::Guid>,
     ghost: bool,
+    /// `race.ghost_only`: the race's cars (shared object ids), the only ones
+    /// made ghosts. None (a script from before it): every shared car here.
+    only: Option<std::collections::HashSet<u32>>,
     /// Pairs (ours, theirs) made ghosts, to make solid again.
     ghosted: Vec<(larp_mod_api::Guid, larp_mod_api::Guid)>,
     /// Since the ghosts were let go: the closest another shared car's middle
@@ -778,6 +787,12 @@ impl RaceCar {
             self.closest = None;
         }
         self.ghost = on;
+    }
+
+    /// `race.ghost_only(ids)`: only these cars are ghosts to ours; nil, any
+    /// shared car here.
+    pub(crate) fn ghost_only(&mut self, cars: Option<Vec<u32>>) {
+        self.only = cars.map(|c| c.into_iter().collect());
     }
 
     /// The resource stopped: everything solid again, nothing to seat.
@@ -845,8 +860,8 @@ impl RaceCar {
         let at = ours.and_then(|g| larp_mod_api::game::coords(m, g));
         let mut now_ghosted = Vec::new();
         if let Some(ours) = ours {
-            for (_, other, _) in crate::objects::vehicles(view) {
-                if other == ours {
+            for (id, other) in crate::objects::vehicle_ids(view) {
+                if other == ours || !may_ghost(self.only.as_ref(), id) {
                     continue;
                 }
                 let gap = at.zip(larp_mod_api::game::coords(m, other)).map(|(a, b)| {
@@ -1193,6 +1208,14 @@ mod tests {
         assert!(!games_own(Some(8)), "a script's");
         assert!(!games_own(Some(0)), "unknown");
         assert!(!games_own(None));
+    }
+
+    #[test]
+    fn only_the_races_cars_are_ghosts_once_the_script_says_which() {
+        let race: std::collections::HashSet<u32> = [4, 9].into_iter().collect();
+        assert!(may_ghost(Some(&race), 9));
+        assert!(!may_ghost(Some(&race), 5), "a car not in the race stays solid");
+        assert!(may_ghost(None, 5), "a script from before names none");
     }
 
     #[test]

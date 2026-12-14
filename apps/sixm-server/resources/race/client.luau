@@ -63,6 +63,13 @@ local lobby = nil          -- the name of the race open to join, if any
 local near = nil           -- the start (or organizer) this player is standing at
 local desks = {}           -- organizers: {x, y, z, heading, races = {start, ...}}
 local stood = false        -- the host stands the organizers (race.organizers took them)
+-- Whether a desk's organizer is known to work: standing, and with the game's
+-- interaction on them where it is used. A host that does not say: as it stands.
+local function working(desk)
+    if desk == nil or not stood then return false end
+    if type(race.organizer_states) ~= "function" then return true end
+    return desk.state == "ready"
+end
 local deskMarks = true     -- the host takes "organizer" marks (false once it refused one)
 local browsing = nil       -- talking to an organizer: {desk, pick}
 local asked = -10          -- when E was last sent
@@ -125,12 +132,15 @@ end
 local function start_marks(list, at_desks)
     if at_desks then
         for _, d in desks do
-            table.insert(list, {x = d.x, y = d.y, z = d.z, kind = "organizer",
-                label = if #d.races == 1 then "Race: " .. d.races[1].name else string.format("Races: %d", #d.races)})
+            if d.state ~= "failed" then
+                table.insert(list, {x = d.x, y = d.y, z = d.z, kind = "organizer",
+                    label = if #d.races == 1 then "Race: " .. d.races[1].name else string.format("Races: %d", #d.races)})
+            end
         end
     end
     for _, s in starts do
-        if not (at_desks and s.organizer) then
+        -- Marked at its organizer unless they could not be stood there.
+        if not (at_desks and s.desk and s.desk.state ~= "failed") then
             table.insert(list, {x = s.x, y = s.y, z = s.z, kind = "start", label = "Race: " .. s.name})
         end
     end
@@ -289,6 +299,11 @@ local function hold(on)
     if holds then pcall(race.hold, on) end
 end
 
+-- The race's cars, the only ones made ghosts (nil: any car here).
+local function ghost_only(cars)
+    if type(race) == "table" and type(race.ghost_only) == "function" then pcall(race.ghost_only, cars) end
+end
+
 -- Where this racer goes back to with `next` as their next checkpoint: the
 -- last one passed, facing the next; before the first, the grid. As the
 -- server's `back_point`.
@@ -396,7 +411,7 @@ end
 
 local function clear()
     leave_desk()
-    if current then seat(nil) ghost(false) hold(false) respawn(nil) end
+    if current then seat(nil) ghost(false) ghost_only(nil) hold(false) respawn(nil) end
     current, lastCount = nil, nil
     lock_world(nil)
     draw_marks()
@@ -428,6 +443,27 @@ local function pressed(key, pad)
     return input.pressed(key) or (type(input.pad_pressed) == "function" and input.pad_pressed(pad))
 end
 
+-- The game's list menu shows this many rows: an organizer with more lists
+-- them in sixm's panel, which shows them all.
+local MENU_ROWS = 12
+
+-- In the game's menu one press can reach us twice: as its button and as the
+-- key, on the same frame or the next. Each action counts once in that time.
+local DOUBLE_WITHIN = 0.15
+local acted = {}
+local function act(action, button, key)
+    if not (button or key) then return false end
+    local t = now()
+    if acted[action] and t - acted[action] < DOUBLE_WITHIN then return false end
+    acted[action] = t
+    return true
+end
+
+-- Whether a desk's races fit the game's menu.
+local function fits_menu(desk)
+    return #desk.races <= MENU_ROWS
+end
+
 -- What can be done with a race from its organizer, now.
 local function verb_for(name)
     return if lobby == name then "join" elseif lobby then nil else "start"
@@ -450,7 +486,7 @@ local function browse(desk)
     local verb = verb_for(chosen.name)
     -- The races in the game's own list menu where this build has it, with
     -- the chosen one's details beside it; else all of it in the panel.
-    if not b.panel and type(race.menu) == "function" and count <= 12 then
+    if not b.panel and type(race.menu) == "function" and count <= MENU_ROWS then
         local names = {}
         for _, s in desk.races do
             table.insert(names, if lobby == s.name then s.name .. " (open)" else s.name)
@@ -500,13 +536,12 @@ local function browse_natively(desk)
     local count = #desk.races
     if count == 0 then return stop_browsing() end
     local button = race.menu_pressed()
-    if button == "back" or pressed("escape", "b") or pressed("backspace", "b") then return stop_browsing() end
-    if button == "up" or pressed("up", "up") then b.pick = (b.pick - 2) % count + 1 end
-    if button == "down" or pressed("down", "down") then b.pick = b.pick % count + 1 end
+    if act("back", button == "back", pressed("escape", "b") or pressed("backspace", "b")) then return stop_browsing() end
+    if act("up", button == "up", pressed("up", "up")) then b.pick = (b.pick - 2) % count + 1 end
+    if act("down", button == "down", pressed("down", "down")) then b.pick = b.pick % count + 1 end
     b.pick = math.clamp(b.pick, 1, count)
     local names = {}
-    for i = 1, math.min(count, 12) do
-        local s = desk.races[i]
+    for _, s in desk.races do
         table.insert(names, if lobby == s.name then s.name .. " (open)" else s.name)
     end
     local shown = table.concat(names, "\n")
@@ -521,7 +556,7 @@ local function browse_natively(desk)
     local chosen = desk.races[b.pick]
     local verb = verb_for(chosen.name)
     tip(chosen, verb)
-    if verb and now() - asked > 0.3 and (button == "accept" or pressed("return", "a")) then
+    if verb and now() - asked > 0.3 and act("accept", button == "accept", pressed("return", "a")) then
         asked = now()
         stop_browsing()
         net.emit("race:open", chosen.name)
@@ -549,10 +584,11 @@ local function organizer_natively(at)
     if focused then game_prompt("Browse races") else game_prompt("Race organizer", "focus") end
     if focused and hit and was == "Browse races|use" and now() - asked > 0.5 then
         asked = now()
-        browsing = {desk = at, pick = 1, native = true}
+        browsing = {desk = at, pick = 1, native = fits_menu(at)}
         for i, s in at.races do
             if lobby == s.name then browsing.pick = i end
         end
+        if not browsing.native then input.capture(true) end
     end
 end
 
@@ -567,7 +603,7 @@ local function organizer_prompt(pos)
         local d = if ok and type(hit) == "number" then desks[hit] else nil
         if d and not browsing and now() - asked > 0.5 then
             asked = now()
-            browsing = {desk = d, pick = 1, native = natively()}
+            browsing = {desk = d, pick = 1, native = natively() and fits_menu(d)}
             for i, s in d.races do
                 if lobby == s.name then browsing.pick = i end
             end
@@ -578,7 +614,7 @@ local function organizer_prompt(pos)
     if pos then
         for _, d in desks do
             local reach = if browsing and browsing.desk == d then BROWSE_REACH else ORGANIZER_REACH
-            if flat(pos, d) <= reach and math.abs(pos.z - d.z) <= 4 then at = d break end
+            if working(d) and flat(pos, d) <= reach and math.abs(pos.z - d.z) <= 4 then at = d break end
         end
     end
     if not at or (browsing and browsing.desk ~= at) then
@@ -586,13 +622,12 @@ local function organizer_prompt(pos)
     end
     if not at then
         if prompting then game_prompt(nil) end
-        if near then near = nil ui.hide("hud") end
-        return
+        return false
     end
-    if (natively() or interacting()) and not (browsing and not browsing.native) then return organizer_natively(at) end
+    if (natively() or interacting()) and not (browsing and not browsing.native) then organizer_natively(at) return true end
     if prompting then game_prompt(nil) end
     near = at
-    if browsing then return browse(at) end
+    if browsing then browse(at) return true end
     local open = nil
     for _, s in at.races do
         if lobby == s.name then open = s.name end
@@ -610,17 +645,34 @@ local function organizer_prompt(pos)
         end
         input.capture(true)
     end
+    return true
 end
 
--- At a race's start, out of a race: the prompt to open or join it.
+-- The host's word on each organizer ("ready", "failed", "waiting"); the map
+-- is drawn again when it changes.
+local function read_desk_states()
+    if not organizing or type(race.organizer_states) ~= "function" or #desks == 0 then return end
+    local ok, states = pcall(race.organizer_states)
+    if not ok or type(states) ~= "table" then return end
+    local changed = false
+    for i, d in desks do
+        local st = if type(states[i]) == "string" then states[i] else "waiting"
+        if d.state ~= st then d.state, changed = st, true end
+    end
+    if changed then draw_marks() end
+end
+
+-- At a race's start, out of a race: the prompt to open or join it. Where the
+-- race's organizer works, they are the way in instead; until then (or a
+-- server from before organizers, which sends none) E at the start line.
 local function prompt()
     local pos = mine()
-    -- A server from before organizers sends none: E at the start line, as before.
-    if organizing and #desks > 0 then return organizer_prompt(pos) end
+    read_desk_states()
+    if organizing and #desks > 0 and organizer_prompt(pos) then return end
     local at = nil
     if pos then
         for _, s in starts do
-            if flat(pos, s) <= PROMPT_REACH and math.abs(pos.z - s.z) <= 10 then at = s break end
+            if not working(s.desk) and flat(pos, s) <= PROMPT_REACH and math.abs(pos.z - s.z) <= 10 then at = s break end
         end
     end
     if not at then
@@ -668,6 +720,7 @@ local function place_organizers()
                 table.insert(desks, desk)
             end
             table.insert(desk.races, s)
+            s.desk = desk
         end
     end
     if browsing then
@@ -759,6 +812,16 @@ net.on("race:car", function(serial, car)
     seat(car)
     -- Still until GO: no jumping the start.
     if r.state ~= "running" then hold(true) end
+end)
+
+net.on("race:cars", function(serial, cars)
+    local r = current
+    if not r or r.serial ~= serial or type(cars) ~= "table" then return end
+    local ids = {}
+    for _, c in cars do
+        if type(c) == "number" then table.insert(ids, c) end
+    end
+    ghost_only(ids)
 end)
 
 net.on("race:countdown", function(serial, ms)
