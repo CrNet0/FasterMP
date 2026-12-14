@@ -193,7 +193,7 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
     // Too far from the start: nothing opens.
     vm.load("m", "at(2, 0, 300)").unwrap();
     open(&vm, 2, "airport");
-    assert_eq!(last_said(&vm, 2), "Go to the race's start to open it.");
+    assert_eq!(last_said(&vm, 2), "Go to the race's organizer to open it.");
     // P2 at the start opens it: the chat tells everyone, P2 is in the race's world.
     vm.load("m", "at(2, 3, 2)").unwrap();
     open(&vm, 2, "airport");
@@ -737,6 +737,27 @@ fn an_admin_places_a_races_organizer_and_can_put_them_back() {
     // Only while defining a race.
     run(&vm, 1, "organizer");
     assert!(last_said(&vm, 1).contains("/race new"));
+}
+
+#[test]
+fn a_race_opens_at_its_organizer_far_from_the_start() {
+    let vm = server();
+    define(&vm);
+    run(&vm, 1, "edit airport");
+    vm.load("p", "at(1, 500, 0)").unwrap();
+    run(&vm, 1, "organizer");
+    run(&vm, 1, "save");
+    // Neither at the start nor the organizer: nothing opens.
+    vm.load("m", "at(2, 250, 0)").unwrap();
+    open(&vm, 2, "airport");
+    assert_eq!(last_said(&vm, 2), "Go to the race's organizer to open it.");
+    // At the organizer: it opens.
+    vm.load("m", "at(2, 503, 2)").unwrap();
+    open(&vm, 2, "airport");
+    assert_eq!(
+        vm.eval("return chat()").unwrap(),
+        json!(["P2 is starting the airport race! Type /race join in the next 60 seconds to take part."])
+    );
 }
 
 /// A client whose host makes organizers, with every key it reads faked.

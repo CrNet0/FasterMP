@@ -558,14 +558,16 @@ on("resource_stopping", function()
 end)
 
 
--- Pressed at a race's start: open it, or join it if it is the one open.
+-- Pressed at a race's start or its organizer (wherever they stand): open
+-- it, or join it if it is the one open.
 net.on("race:open", function(src, name)
     if type(name) ~= "string" then return end
     local def = saved_races()[name]
     if not def then return tell(src, "There is no race by that name.") end
     local p = player(src)
-    if not present(p) or flat(p.pos, def.points[1]) > START_REACH + SLACK then
-        return tell(src, "Go to the race's start to open it.")
+    if not present(p) or (flat(p.pos, def.points[1]) > START_REACH + SLACK
+        and flat(p.pos, organizer_spot(def)) > START_REACH + SLACK) then
+        return tell(src, "Go to the race's organizer to open it.")
     end
     if race then
         if race.name == name and race.state == "lobby" then return join(src) end

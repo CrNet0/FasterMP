@@ -74,8 +74,8 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    (up to 12), chosen with its menu buttons (or the arrows, Enter and Esc), the chosen one's details in
    the game's tip. The game keeps its keys. Where any of that is missing or fails, it is sixm's panel.
    Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
-   the server checks the sender is within 70 m of that start by its own position (10 m and the usual
-   60 m of slack), that no other race is on, and opens it. It tells everyone in chat, and again 15 s
+   the server checks the sender is within 70 m of that start or of its organizer, wherever they stand,
+   by its own position (10 m and the usual 60 m of slack), that no other race is on, and opens it. It tells everyone in chat, and again 15 s
    before the count. Pressing E at the open race's start, or `/race join` anywhere, joins it.
 3. **Joining.** The server notes the racer's zone and moves them to the race's own (`0x52430000` plus the
    race's number): to the network that is leaving one copy of the world for another, so the players not
