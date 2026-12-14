@@ -15,6 +15,7 @@
 //!   one camera call at a time ([`with_ready`]), never left set.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,9 @@ pub(crate) struct Hop {
     rise: &'static [(Duration, &'static str)],
     pan: &'static [(Duration, &'static str)],
     land: &'static [(Duration, &'static str)],
+    /// The view holds still where it was, and cuts to the player once they
+    /// stand at the other end ([`STILL`]).
+    still: bool,
 }
 
 /// A long trip, and a server switch: high enough that the player is a speck
@@ -56,6 +60,7 @@ pub(crate) const LONG: Hop = Hop {
     ],
     pan: &[(Duration::ZERO, "Camera_Move")],
     land: &[(STEP, "Hit_1"), (STEP.saturating_mul(2), "Hit_2")],
+    still: false,
 };
 
 /// A trip under [`SHORT_TRIP`]: only partway up, a shorter pan, and the
@@ -70,6 +75,19 @@ pub(crate) const SHORT: Hop = Hop {
     ],
     pan: &[(Duration::ZERO, "Camera_Move")],
     land: &[(STEP, "Hit_2")],
+    still: false,
+};
+
+/// The sky camera turned off: the trip still goes through the sky, but the
+/// view holds still where the player was, then cuts to them standing at the
+/// other end, so the move looks instant.
+pub(crate) const STILL: Hop = Hop {
+    steps: &[0.0],
+    travel: Duration::ZERO,
+    rise: &[],
+    pan: &[],
+    land: &[],
+    still: true,
 };
 
 /// A trip shorter than this (m, along the ground) takes the [`SHORT`] hop.
@@ -192,6 +210,9 @@ pub(crate) fn shot(hop: &Hop, phase: &Phase, t: Duration, heading: f32) -> Shot 
 /// Whether `phase` has run its course `t` in: the top is reached, the pan is
 /// over, the last step down is shown. A hold never ends by itself.
 pub(crate) fn done(hop: &Hop, phase: &Phase, t: Duration) -> bool {
+    if hop.still {
+        return !matches!(phase, Phase::Hold { .. });
+    }
     let steps = hop.steps.len() as u32;
     match phase {
         // The top shows for a step before the climb is over.
@@ -286,9 +307,23 @@ fn off_file(m: &Mod) -> PathBuf {
     m.data_dir().join(OFF_FILE)
 }
 
-/// Whether the player has the sky camera on.
+/// The server says this player may turn the sky camera off: an admin there
+/// (`teleport.sky_optional`, which the waypoint resource calls).
+static MAY_TURN_OFF: AtomicBool = AtomicBool::new(false);
+
+/// `teleport.sky_optional(admin)`.
+pub fn allow_off(may: bool) {
+    MAY_TURN_OFF.store(may, Ordering::Relaxed);
+}
+
+fn may_turn_off() -> bool {
+    MAY_TURN_OFF.load(Ordering::Relaxed)
+}
+
+/// Whether the player has the sky camera on: turning it off holds only for
+/// a server's admin.
 pub fn enabled(m: &Mod) -> bool {
-    !off_file(m).exists()
+    !(may_turn_off() && off_file(m).exists())
 }
 
 /// Whether the camera is in the sky (not handing back).
@@ -300,12 +335,15 @@ pub fn up() -> bool {
 pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
     match args.first().copied() {
         None | Some("status") => Ok(format!(
-            "sky camera: {} (skycam on|off; skycam test shows it here)",
+            "sky camera: {} (skycam on|off, off for a server's admins; skycam test shows it here)",
             if enabled(m) { "on" } else { "off" }
         )),
         Some("on") => {
             let _ = std::fs::remove_file(off_file(m));
             Ok("sky camera on: long teleports and server switches go through the sky".into())
+        }
+        Some("off") if !may_turn_off() => {
+            Err("Only a server admin can turn the sky camera off.".into())
         }
         Some("off") => {
             std::fs::write(
@@ -314,7 +352,7 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             )
             .map_err(|e| e.to_string())?;
             cancel(m);
-            Ok("sky camera off".into())
+            Ok("sky camera off: a long teleport holds the view, then cuts to you there".into())
         }
         Some("test") => {
             let me = game::player_ped(m).ok_or("no player")?;
@@ -387,7 +425,7 @@ fn view(m: &Mod) -> Option<Shot> {
 /// the camera already up (a server switch, then the save resource's move) it
 /// stays up. False: it is off, or the game made no camera.
 pub fn rise(m: &Mod, at: Vector3, hop: Hop) -> bool {
-    enabled(m) && rise_anyway(m, at, hop)
+    rise_anyway(m, at, if enabled(m) { hop } else { STILL })
 }
 
 fn rise_anyway(m: &Mod, at: Vector3, hop: Hop) -> bool {
@@ -506,8 +544,18 @@ pub fn abort(m: &Mod) {
     } else {
         return;
     }
-    with_ready(|| camera::render_script_cams(m, false, true, EASE_ABORT, true, false, 0));
-    post("Out");
+    hand_back(m, EASE_ABORT);
+}
+
+/// From the camera to the game's, easing over `ease` ms; at once, without a
+/// sound, when the view held still.
+fn hand_back(m: &Mod, ease: i32) {
+    let still = sky().is_some_and(|s| s.hop.still);
+    let ease = if still { 0 } else { ease };
+    with_ready(|| camera::render_script_cams(m, false, ease > 0, ease, true, false, 0));
+    if !still {
+        post("Out");
+    }
 }
 
 /// Back to the game's camera at once, the camera gone, nothing waiting.
@@ -559,6 +607,10 @@ pub fn tick(m: &Mod) {
             asked: now,
             joined: None,
         });
+    }
+    // Off a server, nobody is its admin (a switch has already gone up).
+    if !crate::net::joined() {
+        allow_off(false);
     }
     let test = *TEST.lock().unwrap_or_else(PoisonError::into_inner);
     if test.is_some_and(|at| {
@@ -622,10 +674,7 @@ pub fn tick(m: &Mod) {
                 ));
                 s.ending = Some(now);
                 *sky() = Some(s);
-                with_ready(|| {
-                    camera::render_script_cams(m, false, true, EASE_BACK, true, false, 0)
-                });
-                post("Out");
+                hand_back(m, EASE_BACK);
                 return;
             }
         }
@@ -650,9 +699,11 @@ pub fn tick(m: &Mod) {
         .map(|(_, h)| h);
     due(&s.hop, &s.phase, heard, t).for_each(post);
     s.heard = Some((s.since, t));
-    let next = shot(&s.hop, &s.phase, now.duration_since(s.since), s.heading);
-    apply(m, s.cam, next);
-    s.last = next;
+    if !s.hop.still {
+        let next = shot(&s.hop, &s.phase, now.duration_since(s.since), s.heading);
+        apply(m, s.cam, next);
+        s.last = next;
+    }
     *sky() = Some(s);
 }
 
@@ -777,6 +828,18 @@ mod tests {
         for carried in [600.0_f32, 200.0, 80.0] {
             assert!(SHORT.steps.iter().all(|h| (h - carried).abs() >= 35.0));
         }
+    }
+
+    #[test]
+    fn a_still_view_waits_only_for_the_player() {
+        assert!(done(&STILL, &rise(), ms(0)) && done(&STILL, &Phase::Land { at: AT }, ms(0)));
+        assert!(!done(
+            &STILL,
+            &Phase::Hold { at: AT },
+            Duration::from_secs(600)
+        ));
+        let travel = Phase::Travel { from: AT, to: AT };
+        assert!(done(&STILL, &travel, ms(0)) && due(&STILL, &rise(), None, ms(5000)).count() == 0);
     }
 
     #[test]
