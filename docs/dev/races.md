@@ -173,11 +173,11 @@ instead.
 
 ## On the client
 
-In the lobby, where the host has the game's notices, the game's tip says the race, how many racers are
-in and when it starts ("Waiting for racers · 2 racers in · starts in 40 s", the seconds in fives until
-the last ten; none from a server that sends no time), after the six seconds of the tip that says you
-joined, with the race HUD below at your place among them; elsewhere a text panel at the top right (the
-race, the racers). From the count to the finish it draws the race in the look of the game's race HUD, at the bottom right
+In the lobby, where the host has `race.lobby`, a box at the top right under the game's money, in the
+look VISE's UI kit took from the game (a dark box with a pink bar on its left): the race's name, "Racers:
+2", "Waiting for racers to join", and "Starts in 0:40" over a pink meter filling to the start (no meter
+from a server that sends no time). The game's tip is not used for it: it shows one line only, and
+sounds each time it is posted. Elsewhere a text panel at the top right (the race, the racers). From the count to the finish it draws the race in the look of the game's race HUD, at the bottom right
 ([`race.hud`](../../mods/sixm/src/ui/race_hud.rs)): PROGRESS with its share in a slanted box, the place
 among the racers ("2 / 6") in a chequered box edged in pink, and the clock, which the host runs on by
 itself between the script's updates (five a second). Progress is the checkpoints passed and the way to

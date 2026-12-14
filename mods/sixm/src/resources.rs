@@ -1775,6 +1775,37 @@ impl Runtime {
                             ms: if ms.is_finite() { ms.clamp(0.0, 360_000_000.0) as u64 } else { 0 },
                             running: t.get::<Option<bool>>("running")?.unwrap_or(false),
                             at: std::time::Instant::now(),
+                            lobby: false,
+                            title: String::new(),
+                            total_ms: 0,
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
+            // `race.lobby{title, racers, ms?, total?}` or nil: before the
+            // start, a box at the top right: the race, how many racers are
+            // in, and a meter filling to the start `ms` away (of `total` the
+            // lobby is open), counting down by itself; none without `ms`.
+            let mm = m.clone();
+            vm.function("race", "lobby", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let ms: Option<f64> = t.get("ms")?;
+                        let ms = ms.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 3_600_000.0) as u64);
+                        let total: Option<f64> = t.get("total")?;
+                        let title: String = t.get::<Option<String>>("title")?.unwrap_or_default();
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: 0.0,
+                            place: 1,
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: ms.unwrap_or(0),
+                            running: ms.is_some(),
+                            at: std::time::Instant::now(),
+                            lobby: true,
+                            title: title.chars().filter(|c| !c.is_control()).take(32).collect(),
+                            total_ms: total.filter(|v| v.is_finite()).map_or(0, |v| v.clamp(0.0, 3_600_000.0) as u64),
                         })
                     }
                 };

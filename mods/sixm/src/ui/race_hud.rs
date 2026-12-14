@@ -1,7 +1,10 @@
 //! The race's numbers in the look of the game's own race HUD: PROGRESS and
 //! its share in a slanted box, the place among the racers in a chequered
 //! box edged in the racer's colour, and the race's clock under them, all
-//! against the right edge.
+//! against the right edge. Before the start (the lobby), an info box at the
+//! top right in the look VISE's UI kit took from the game (github.com/
+//! letilav0/VISE, MIT: `mods/sixm/VISE-LICENSE`): the race, who is in, and
+//! a meter filling to the start.
 //!
 //! The type is Bahnschrift, Windows' own DIN face, at its boldest and most
 //! condensed (its `wght` and `wdth` axes), read from the system's fonts
@@ -35,16 +38,28 @@ pub struct RaceHud {
     pub ms: u64,
     pub running: bool,
     pub at: Instant,
+    /// The lobby: `racers` in, and `ms` until the start (counting down while
+    /// `running`; none known when neither) of `total_ms` it stays open.
+    pub lobby: bool,
+    pub title: String,
+    pub total_ms: u64,
 }
 
 impl RaceHud {
     /// The clock now.
     fn clock_ms(&self, now: Instant) -> u64 {
-        if self.running {
-            self.ms.saturating_add(now.saturating_duration_since(self.at).as_millis() as u64)
-        } else {
-            self.ms
+        let gone = now.saturating_duration_since(self.at).as_millis() as u64;
+        match (self.running, self.lobby) {
+            (false, _) => self.ms,
+            (true, false) => self.ms.saturating_add(gone),
+            (true, true) => self.ms.saturating_sub(gone),
         }
+    }
+
+    /// Whether there is a time to show: always in the race; in the lobby,
+    /// only once the start's is known.
+    fn timed(&self) -> bool {
+        !self.lobby || self.running || self.ms > 0
     }
 }
 
@@ -172,6 +187,10 @@ pub fn paint(ui: &egui::Ui, hud: &RaceHud) {
     let l = layout(ui.max_rect());
     let u = l.unit;
 
+    if hud.lobby {
+        return lobby_panel(painter, ui.max_rect(), hud);
+    }
+
     // PROGRESS, and its share in a slanted box.
     slanted(painter, l.progress, 9.0 * u, BOX);
     let share = format!("{:.0}%", (hud.progress.clamp(0.0, 1.0) * 100.0).floor());
@@ -192,7 +211,93 @@ pub fn paint(ui: &egui::Ui, hud: &RaceHud) {
     let place = format!("{} / {}", hud.place.max(1), hud.racers.max(hud.place).max(1));
     centred(painter, l.place.center() - vec2(2.5 * u, 0.0), Align2::CENTER_CENTER, &place, &font(56.0 * u), WHITE);
 
-    // The clock, its laid-out top just under the place box.
+    clock_line(painter, &l, hud);
+}
+
+/// The lobby box's look, in units of a 1080-line screen (VISE's `Look.hud`).
+const PANEL_BOX: Color32 = Color32::from_rgba_premultiplied(27, 27, 37, 217);
+const PANEL_PINK: Color32 = Color32::from_rgb(253, 138, 180);
+const PANEL_TRACK: Color32 = Color32::from_rgba_premultiplied(56, 56, 56, 56);
+const PANEL_W: f32 = 520.0;
+const PANEL_PAD: f32 = 30.0;
+const PANEL_MARGIN: f32 = 56.0;
+/// Under the game's money, at the top right.
+const PANEL_BELOW: f32 = 64.0;
+const TITLE_CAP: f32 = 30.0;
+const LINE_CAP: f32 = 19.0;
+const LINE_STEP: f32 = 40.0;
+const BAR_H: f32 = 8.0;
+
+/// The lobby box's lines, and its meter (how far to the start, and the time
+/// left) once the start's time is known.
+fn lobby_lines(hud: &RaceHud, now: Instant) -> (Vec<String>, Option<(f32, String)>) {
+    let lines = vec![format!("Racers: {}", hud.racers.max(1)), "Waiting for racers to join".to_owned()];
+    if !hud.timed() {
+        return (lines, None);
+    }
+    let left = hud.clock_ms(now);
+    let total = hud.total_ms.max(left).max(1);
+    let secs = left.div_ceil(1000);
+    (lines, Some((1.0 - left as f32 / total as f32, format!("{}:{:02}", secs / 60, secs % 60))))
+}
+
+/// The box's rectangle: at the top right, under the money.
+fn panel_rect(screen: Rect, lines: usize, meter: bool) -> (Rect, f32) {
+    let u = (screen.height() / 1080.0).max(0.5);
+    let top_pad = (PANEL_PAD * 0.73).round();
+    let body_y = top_pad + TITLE_CAP + (PANEL_PAD * 0.53).round();
+    let n = lines as f32;
+    let h = if meter {
+        (body_y - 4.0) + LINE_STEP * n + LINE_CAP + 14.0 + BAR_H + 24.0
+    } else {
+        (body_y - 2.0) + LINE_STEP * n
+    };
+    let right = screen.right() - PANEL_MARGIN * u;
+    let top = screen.top() + (PANEL_MARGIN + PANEL_BELOW) * u;
+    (Rect::from_min_max(pos2(right - PANEL_W * u, top), pos2(right, top + h * u)), u)
+}
+
+/// Text whose capitals' top is at `cap_top`, placed across by `align`
+/// (its left or right edge at `x`).
+fn from_cap_top(painter: &egui::Painter, x: f32, cap_top: f32, align: Align2, s: &str, font: &FontId, colour: Color32) {
+    let galley = painter.layout_no_wrap(s.to_owned(), font.clone(), colour);
+    let baseline = galley.rows.first().and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(galley.size().y * 0.8);
+    let top = cap_top + CAP * font.size - baseline;
+    text(painter, pos2(x, top), align, s, font, colour);
+}
+
+/// The lobby: the race in a box at the top right, who is in, and a meter
+/// filling to the start.
+fn lobby_panel(painter: &egui::Painter, screen: Rect, hud: &RaceHud) {
+    let (lines, meter) = lobby_lines(hud, Instant::now());
+    let (r, u) = panel_rect(screen, lines.len(), meter.is_some());
+    let pad = PANEL_PAD * u;
+    let top_pad = (PANEL_PAD * 0.73).round() * u;
+    let body_y = top_pad + (TITLE_CAP + (PANEL_PAD * 0.53).round()) * u;
+    painter.rect_filled(r, 0.0, PANEL_BOX);
+    painter.rect_filled(Rect::from_min_size(r.min, vec2(6.0 * u, r.height())), 0.0, PANEL_PINK);
+    let title = font(TITLE_CAP / CAP * u);
+    let small = font(LINE_CAP / CAP * u);
+    from_cap_top(painter, r.left() + pad, r.top() + top_pad, Align2::LEFT_TOP, &hud.title.to_uppercase(), &title, WHITE);
+    for (i, line) in lines.iter().enumerate() {
+        from_cap_top(painter, r.left() + pad, r.top() + body_y + i as f32 * LINE_STEP * u, Align2::LEFT_TOP, line, &small, WHITE);
+    }
+    if let Some((fraction, left)) = meter {
+        let y = r.top() + body_y - 4.0 * u + LINE_STEP * u * lines.len() as f32;
+        from_cap_top(painter, r.left() + pad, y, Align2::LEFT_TOP, "Starts in", &small, WHITE);
+        from_cap_top(painter, r.right() - pad, y, Align2::RIGHT_TOP, &left, &small, WHITE);
+        let bar = Rect::from_min_size(pos2(r.left() + pad, y + (LINE_CAP + 14.0) * u), vec2(r.width() - pad * 2.0, BAR_H * u));
+        painter.rect_filled(bar, 0.0, PANEL_TRACK);
+        let fill = fraction.clamp(0.0, 1.0);
+        if fill > 0.0 {
+            painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * fill, bar.height())), 0.0, PANEL_PINK);
+        }
+    }
+}
+
+/// The clock, its laid-out top just under the place box.
+fn clock_line(painter: &egui::Painter, l: &Layout, hud: &RaceHud) {
+    let u = l.unit;
     let reading = clock(hud.clock_ms(Instant::now()));
     let size = painter.layout_no_wrap(reading.clone(), font(CLOCK_SIZE * u), WHITE).size();
     let top = (l.clock.bottom() - size.y).max(l.place.bottom() + 2.0 * u);
@@ -213,10 +318,37 @@ mod tests {
     #[test]
     fn a_running_clock_goes_on_from_when_it_was_given() {
         let at = Instant::now();
-        let mut hud = RaceHud { progress: 0.5, place: 1, racers: 2, ms: 1000, running: true, at };
+        let mut hud = RaceHud { progress: 0.5, place: 1, racers: 2, ms: 1000, running: true, at, lobby: false, title: String::new(), total_ms: 0 };
         assert_eq!(hud.clock_ms(at + std::time::Duration::from_millis(250)), 1250);
         hud.running = false;
         assert_eq!(hud.clock_ms(at + std::time::Duration::from_millis(250)), 1000);
+    }
+
+    #[test]
+    fn the_lobby_counts_down_to_the_start_and_says_who_is_in() {
+        let at = Instant::now();
+        let hud = RaceHud {
+            progress: 0.0, place: 1, racers: 3, ms: 40_000, running: true, at, lobby: true,
+            title: "airport".to_owned(), total_ms: 60_000,
+        };
+        assert_eq!(hud.clock_ms(at + std::time::Duration::from_millis(1500)), 38_500);
+        assert_eq!(hud.clock_ms(at + std::time::Duration::from_secs(90)), 0);
+        let (lines, meter) = lobby_lines(&hud, at + std::time::Duration::from_millis(500));
+        assert_eq!(lines, ["Racers: 3", "Waiting for racers to join"]);
+        let (fill, left) = meter.unwrap();
+        assert_eq!(left, "0:40");
+        assert!((fill - (1.0 - 39.5 / 60.0)).abs() < 0.001, "{fill}");
+        // No time from the server: no meter.
+        assert!(lobby_lines(&RaceHud { ms: 0, running: false, ..hud.clone() }, at).1.is_none());
+    }
+
+    #[test]
+    fn the_lobby_box_sits_at_the_top_right_under_the_money() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let (r, _) = panel_rect(screen, 2, true);
+        assert_eq!((r.left(), r.top(), r.right()), (1920.0 - 56.0 - 520.0, 120.0, 1920.0 - 56.0));
+        assert!(r.bottom() < 400.0);
+        assert!(panel_rect(screen, 2, false).0.height() < r.height());
     }
 
     #[test]

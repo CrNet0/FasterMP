@@ -230,55 +230,26 @@ local function look(r)
     return ok and shown == true
 end
 
--- The lobby in the game's look: the game's tip with the race, who is in and
--- when it starts (posted when that changes, the seconds in fives until the
--- last ten), after the tip that says you joined. False where there is none.
-local JOINED_TIP = 6       -- seconds the "you joined" tip stays before the lobby's
-local lobbyTip, lobbyPosted = nil, -100
-local function lobby_tip(r)
-    if not notices then return false end
-    local t = now()
-    if r.joinedAt and t - r.joinedAt < JOINED_TIP then return true end
+-- The lobby in a box in the game's look at the top right: the race, how many
+-- racers are in, and a meter filling to the start. False where the host has
+-- none.
+local lobbies = type(race) == "table" and type(race.lobby) == "function"
+local function lobby_look(r)
+    if not lobbies then return false end
     local racers = if r.rows and #r.rows > 0 then #r.rows else 1
-    local parts = {"Waiting for racers", string.format("%d %s in", racers, if racers == 1 then "racer" else "racers")}
-    if r.closesAt then
-        local left = math.max(0, math.ceil(r.closesAt - t))
-        if left > 10 then left = math.ceil(left / 5) * 5 end
-        table.insert(parts, string.format("starts in %d s", left))
-    end
-    local line = table.concat(parts, " · ")
-    if line == lobbyTip and t - lobbyPosted < 20 then return true end
-    local ok, shown = pcall(ui.game_notice, "tip", r.name or "Race", line, 30)
-    if not (ok and shown) then return false end
-    lobbyTip, lobbyPosted = line, t
-    return true
-end
-
-local function end_lobby_tip()
-    if lobbyTip then
-        lobbyTip = nil
-        pcall(ui.game_notice, "tip", "", nil)
-    end
+    local ms = if r.closesAt then math.max(0, (r.closesAt - now()) * 1000) else nil
+    local ok, shown = pcall(race.lobby, {title = r.name or "Race", racers = racers, ms = ms,
+        total = if r.lobbyFor then r.lobbyFor * 1000 else nil})
+    return ok and shown == true
 end
 
 local function hud()
     local r = current
     if not r then
-        if looks then pcall(race.hud, nil) end
+        if looks then pcall(race.hud, nil) elseif lobbies then pcall(race.lobby, nil) end
         return ui.hide("hud")
     end
-    if r.state == "lobby" then
-        -- The game's race HUD (your place among those in) and its tip.
-        if lobby_tip(r) then
-            if looks then
-                local place, racers = standing(r)
-                pcall(race.hud, {progress = 0, place = place, racers = racers, ms = 0, running = false})
-            end
-            return ui.hide("hud")
-        end
-    else
-        end_lobby_tip()
-    end
+    if r.state == "lobby" and lobby_look(r) then return ui.hide("hud") end
     if look(r) then return ui.hide("hud") end
     local rows = {{band = "title", spans = {{0, "Race", "heading"}, {14, r.state, "dim"}}}}
     local total = math.max(0, #r.points - 1)
@@ -425,12 +396,11 @@ end
 
 local function clear()
     leave_desk()
-    end_lobby_tip()
     if current then seat(nil) ghost(false) hold(false) respawn(nil) end
     current, lastCount = nil, nil
     lock_world(nil)
     draw_marks()
-    if looks then pcall(race.hud, nil) end
+    if looks then pcall(race.hud, nil) elseif lobbies then pcall(race.lobby, nil) end
     ui.hide("hud")
 end
 
@@ -755,7 +725,7 @@ end)
 net.on("race:track", function(serial, list, radius, grid, name, settings)
     local m = me()
     if not current or current.serial ~= serial then
-        current = {serial = serial, state = "lobby", next = 2, me = m and m.id, joinedAt = now()}
+        current = {serial = serial, state = "lobby", next = 2, me = m and m.id}
         near = nil
         leave_desk()
         -- The racers' cars are all made on one spot: ghosts until the start.
@@ -831,6 +801,8 @@ net.on("race:standings", function(serial, state, rows, closes)
     -- A server from before it sends no time: the lobby shows none.
     if state == "lobby" and type(closes) == "number" and closes == closes then
         r.closesAt = now() + math.clamp(closes, 0, 600)
+        -- How long it is open: the most left that was ever said.
+        r.lobbyFor = math.max(r.lobbyFor or 0, math.clamp(closes, 0, 600))
     end
     if state == "running" and r.state ~= "running" then
         r.state = "running"

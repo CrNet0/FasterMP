@@ -1174,27 +1174,24 @@ fn the_lobby_is_shown_in_the_games_look_with_when_it_starts() {
         true,
         "tips = {}
         race.hud = function(t) look = t return true end
-        ui.game_notice = function(kind, title, line) if kind == 'tip' then table.insert(tips, {title, line or false}) end return true end",
+        race.lobby = function(t) lobby = t return true end
+        ui.game_notice = function(kind, title, line) if kind == 'tip' then table.insert(tips, title) end return true end",
     );
     let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
     tell(&vm, "race:track", &[json!(1), track, json!(12), json!([0, -6, 0]), json!("airport"), json!(false)]);
+    // Before the server says when it starts: who is in, no time.
+    frame(&vm, 0.5);
+    assert_eq!(vm.eval("return {lobby.title, lobby.racers, lobby.ms == nil, hud == nil}").unwrap(), json!(["airport", 1, true, true]));
     let rows = json!([{"place": 1, "id": 7, "name": "P7", "cp": 0}, {"place": 2, "id": 1, "name": "P1", "cp": 0}]);
     tell(&vm, "race:standings", &[json!(1), json!("lobby"), rows, json!(43)]);
-    // At first the tip that says you joined; no text panel, the race HUD at your place.
-    frame(&vm, 1.0);
-    assert_eq!(vm.eval("return {#tips, hud == nil, look.place, look.racers}").unwrap(), json!([1, true, 2, 2]));
-    // Then the lobby's: who is in, and when it starts (in fives until the last ten).
+    // Then the time to the start, of how long it is open; no text panel, and
+    // only the one tip, the one that said you joined.
     frame(&vm, 7.0);
-    assert_eq!(vm.eval("return tips[#tips]").unwrap(), json!(["airport", "Waiting for racers · 2 racers in · starts in 40 s"]));
-    // Unchanged, it is not posted again.
-    frame(&vm, 7.3);
-    assert_eq!(vm.eval("return #tips").unwrap(), json!(2));
-    frame(&vm, 38.0);
-    assert_eq!(vm.eval("return tips[#tips][2]").unwrap(), json!("Waiting for racers · 2 racers in · starts in 5 s"));
-    // Counting down: the tip goes.
+    assert_eq!(vm.eval("return {lobby.racers, lobby.ms, lobby.total, hud == nil, #tips}").unwrap(), json!([2, 36500, 43000, true, 1]));
+    // Counting down: the race HUD instead.
     tell(&vm, "race:countdown", &[json!(1), json!(3000)]);
-    frame(&vm, 38.3);
-    assert_eq!(vm.eval("return tips[#tips]").unwrap(), json!(["", false]));
+    frame(&vm, 7.3);
+    assert_eq!(vm.eval("return look.place").unwrap(), json!(2));
 }
 
 #[test]
