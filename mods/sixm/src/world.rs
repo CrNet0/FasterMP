@@ -248,9 +248,26 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
     Some(near)
 }
 
+/// What was moved at once (`set_coords` and the like), and when: a place read
+/// before that is no guide to where it is. Kept a second.
+static MOVED: std::sync::Mutex<Vec<(Guid, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn moved(entity: Guid) {
+    let now = std::time::Instant::now();
+    let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    moved.retain(|(g, at)| *g != entity && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1));
+    moved.push((entity, now));
+}
+
+/// Where a thing was last read to be (`cached`, read at `read_at`), unless it
+/// was moved at once since (`moved_at`): then it is not known.
+fn known_place(cached: Option<Vector3>, read_at: std::time::Instant, moved_at: Option<std::time::Instant>) -> Option<Vector3> {
+    if moved_at.is_some_and(|t| t >= read_at) { None } else { cached }
+}
+
 /// Where the game's cars or people were when last read (at most every
-/// 250 ms; `None` for one whose place could not be read), and how long ago.
-fn last_places(m: &Mod, peds: bool, all: &[Guid]) -> (std::time::Duration, std::collections::HashMap<Guid, Option<Vector3>>) {
+/// 250 ms; `None` for one whose place could not be read), and when.
+fn last_places(m: &Mod, peds: bool, all: &[Guid]) -> (std::time::Instant, std::collections::HashMap<Guid, Option<Vector3>>) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     type Places = Mutex<Option<(Instant, std::collections::HashMap<Guid, Option<Vector3>>)>>;
@@ -261,7 +278,7 @@ fn last_places(m: &Mod, peds: bool, all: &[Guid]) -> (std::time::Duration, std::
         let places = all.iter().map(|&g| (g, larp_mod_api::game::coords(m, g))).collect();
         *listed = Some((Instant::now(), places));
     }
-    listed.as_ref().map_or_else(|| (Duration::ZERO, Default::default()), |(t, p)| (t.elapsed(), p.clone()))
+    listed.as_ref().map_or_else(|| (Instant::now(), Default::default()), |(t, p)| (*t, p.clone()))
 }
 
 /// Metres a second no car or person here goes: how far one may have come
@@ -270,9 +287,10 @@ const FASTEST: f32 = 130.0;
 
 /// Whether anything in `all` but what `skip` names is within `radius` of `at`
 /// now: `None` when that cannot be told. `last` is where each was when last
-/// read, `age` ago: one that could not have come within reach since is not
-/// read again; every other place is read now (`now`). One not read before,
-/// or whose place cannot be read now, is not taken for clear.
+/// read, `age` ago (`None` for one never read, or moved at once since): one
+/// that could not have driven within reach since is not read again; every
+/// other place is read now (`now`). One whose place cannot be read now is
+/// not taken for clear.
 pub(crate) fn others_now<G: Copy>(all: &[G], age: std::time::Duration, last: impl Fn(G) -> Option<Vector3>,
     mut now: impl FnMut(G) -> Option<Vector3>, at: Vector3, radius: f32, mut skip: impl FnMut(G) -> bool) -> Option<bool> {
     let reach = radius + FASTEST * age.as_secs_f32() + 1.0;
@@ -294,8 +312,11 @@ pub(crate) fn others_now<G: Copy>(all: &[G], age: std::time::Duration, last: imp
 /// is one of those skipped, a second may be beside it. `None`: not known.
 pub fn others_near(m: &Mod, at: Vector3, radius: f32, peds: bool, skip: impl FnMut(Guid) -> bool) -> Option<bool> {
     let all = if peds { crate::pool::peds() } else { crate::pool::vehicles() }?;
-    let (age, last) = last_places(m, peds, &all);
-    others_now(&all, age, |g| last.get(&g).copied().flatten(), |g| larp_mod_api::game::coords(m, g), at, radius, skip)
+    let (read_at, last) = last_places(m, peds, &all);
+    let moved: std::collections::HashMap<Guid, std::time::Instant> =
+        MOVED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    others_now(&all, read_at.elapsed(), |g| known_place(last.get(&g).copied().flatten(), read_at, moved.get(&g).copied()),
+        |g| larp_mod_api::game::coords(m, g), at, radius, skip)
 }
 
 #[test]
@@ -319,18 +340,27 @@ fn a_second_thing_beside_one_skipped_is_seen_where_it_is_now() {
     let unread = |g: u32| if g == 2 { None } else { here(g) };
     assert_eq!(others_now(&[1, 2], age, here, unread, at, 2.5, |g| g == 1), None, "unreadable now");
     assert_eq!(others_now(&[1, 2], age, unread, unread, at, 2.5, |g| g == 1), None, "never read");
+    // Two moves at once into the same spot before the places are read again:
+    // the first car's old place, 300 m off, is no guide once it was moved.
+    let read_at = std::time::Instant::now();
+    let moved_at = Some(read_at + Duration::from_millis(10));
+    let old = |g: u32| known_place(if g == 2 { v(300.0) } else { here(g) }, read_at, if g == 2 { moved_at } else { None });
+    assert_eq!(others_now(&[1, 2, 3], age, old, here, at, 2.5, |g| g == 1), Some(true), "moved here at once since");
+    assert_eq!(known_place(v(300.0), read_at, Some(read_at - Duration::from_millis(10))), v(300.0), "moved before the read");
     // The car itself unreadable is no matter.
     let own_unread = |g: u32| if g == 1 { None } else { here(g) };
     assert_eq!(others_now(&[1, 3], age, own_unread, own_unread, at, 2.5, |g| g == 1), Some(false));
 }
 
 pub fn set_coords(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
+    moved(entity);
     game::teleport(m, entity, to)
 }
 
 /// Moves `entity` to `to` without ground-height adjustment while keeping active tasks
 /// (`SET_ENTITY_COORDS_NO_OFFSET`, `keep_tasks = true`).
 pub fn set_coords_no_offset(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
+    moved(entity);
     let args = Args::new().guid(entity).vector(to).bool(true).bool(false).int(0).float(0.0);
     m.call(n::SET_ENTITY_COORDS_NO_OFFSET, &args).map(|_| ())
 }
@@ -338,6 +368,7 @@ pub fn set_coords_no_offset(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
 /// Aligns `entity` to `to` and `degrees` without ground-height adjustment while keeping tasks
 /// (`_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET`, heading in radians).
 pub fn set_coords_heading_no_offset(m: &Mod, entity: Guid, to: Vector3, degrees: f32) -> Option<()> {
+    moved(entity);
     let args = Args::new()
         .guid(entity)
         .vector(to)
@@ -644,6 +675,7 @@ pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Opt
         empty_vehicle(m, entity)
     } else if game::in_any_vehicle(m, entity)? {
         let at = game::coords(m, entity)?;
+        moved(entity);
         game::teleport(m, entity, Vector3::new(at.x + 2.5, at.y, at.z + 0.5))?;
         Some(true)
     } else {
@@ -1126,6 +1158,7 @@ pub fn empty_vehicle(m: &Mod, vehicle: Guid) -> Option<bool> {
     // from this pass, even when all the moves were accepted.
     let mut detached = Some(true);
     for ped in occupants {
+        moved(ped);
         if game::teleport(m, ped, beside).is_none() { detached = None; }
     }
     detached
