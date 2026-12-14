@@ -184,6 +184,41 @@ pub(crate) fn effect_wanted(phase: &Phase, t: Duration) -> bool {
     }
 }
 
+/// The switch's sound events (`switch_fx::sound`) of `phase`, by when in it
+/// they are posted: a whoosh leaving, a hit on each cut, the camera moving
+/// across. "Out" goes with the hand back.
+pub(crate) fn cues(phase: &Phase) -> &'static [(Duration, &'static str)] {
+    const RISE: &[(Duration, &str)] = &[
+        (Duration::ZERO, "In"),
+        (EASE_UP.saturating_add(STEP), "Hit_1"),
+        (EASE_UP.saturating_add(STEP.saturating_mul(2)), "Hit_2"),
+    ];
+    const TRAVEL: &[(Duration, &str)] = &[(Duration::ZERO, "Camera_Move")];
+    const LAND: &[(Duration, &str)] = &[(STEP, "Hit_1"), (STEP.saturating_mul(2), "Hit_2")];
+    match phase {
+        Phase::Rise { .. } => RISE,
+        Phase::Travel { .. } => TRAVEL,
+        Phase::Land { .. } => LAND,
+        Phase::Hold { .. } => &[],
+    }
+}
+
+/// The cues of `phase` due after `heard` (none heard yet: `None`) up to `t`.
+pub(crate) fn due(
+    phase: &Phase,
+    heard: Option<Duration>,
+    t: Duration,
+) -> impl Iterator<Item = &'static str> {
+    cues(phase)
+        .iter()
+        .filter(move |(at, _)| heard.is_none_or(|h| *at > h) && *at <= t)
+        .map(|(_, name)| *name)
+}
+
+fn post(name: &str) {
+    crate::switch_fx::sound(name, 0, -1);
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sky {
     cam: i32,
@@ -205,6 +240,8 @@ struct Sky {
     ending: Option<Instant>,
     /// The switch's screen effects are on ([`effect_wanted`]).
     effect: bool,
+    /// The phase (by its start) whose cues were heard, up to when.
+    heard: Option<(Instant, Duration)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,11 +304,16 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             Ok("sky camera: up and back down here".into())
         }
         Some("fx") => crate::switch_fx::command(m, &args[1..]),
+        Some("sound") => crate::switch_fx::sound_command(&args[1..]),
+        Some("clear") => {
+            cancel(m);
+            Ok(crate::switch_fx::clear(m))
+        }
         Some("stop") => {
             cancel(m);
             Ok("sky camera: back to the game's camera".into())
         }
-        _ => Err("skycam [on|off|status|test|fx|stop]".into()),
+        _ => Err("skycam [on|off|status|test|fx|sound|clear|stop]".into()),
     }
 }
 
@@ -362,6 +404,7 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
         back: false,
         ending: None,
         effect: true,
+        heard: None,
     });
     true
 }
@@ -432,6 +475,7 @@ pub fn abort(m: &Mod) {
         return;
     }
     with_ready(|| camera::render_script_cams(m, false, true, EASE_ABORT, true, false, 0));
+    post("Out");
     crate::switch_fx::stop(m);
 }
 
@@ -548,6 +592,7 @@ pub fn tick(m: &Mod) {
                 with_ready(|| {
                     camera::render_script_cams(m, false, true, EASE_BACK, true, false, 0)
                 });
+                post("Out");
                 return;
             }
         }
@@ -572,6 +617,13 @@ pub fn tick(m: &Mod) {
             crate::switch_fx::stop(m);
         }
     }
+    let t = now.duration_since(s.since);
+    let heard = s
+        .heard
+        .filter(|(since, _)| *since == s.since)
+        .map(|(_, h)| h);
+    due(&s.phase, heard, t).for_each(post);
+    s.heard = Some((s.since, t));
     let next = shot(&s.phase, now.duration_since(s.since), s.heading);
     apply(m, s.cam, next);
     s.last = next;
@@ -685,6 +737,31 @@ mod tests {
         assert!(!effect_wanted(&pan, ms(0)) && !effect_wanted(&Phase::Hold { at: AT }, ms(0)));
         let land = Phase::Land { at: AT };
         assert!(!effect_wanted(&land, STEP) && effect_wanted(&land, STEP * 2 + ms(1)));
+    }
+
+    #[test]
+    fn each_cue_is_heard_once_and_with_its_cut() {
+        let all: Vec<_> = due(&rise(), None, EASE_UP + STEP * 3).collect();
+        assert_eq!(all, ["In", "Hit_1", "Hit_2"]);
+        assert_eq!(due(&rise(), None, ms(0)).collect::<Vec<_>>(), ["In"]);
+        assert_eq!(due(&rise(), Some(ms(0)), EASE_UP + STEP - ms(1)).count(), 0);
+        assert_eq!(
+            due(&rise(), Some(EASE_UP), EASE_UP + STEP).collect::<Vec<_>>(),
+            ["Hit_1"]
+        );
+        // A cue is where the shot cuts.
+        let before = shot(&rise(), EASE_UP + STEP - ms(1), 1.0).pos[2];
+        let after = shot(&rise(), EASE_UP + STEP, 1.0).pos[2];
+        assert!(after - before > 20.0);
+        let land = Phase::Land { at: AT };
+        assert_eq!(
+            due(&land, None, STEP * 3).collect::<Vec<_>>(),
+            ["Hit_1", "Hit_2"]
+        );
+        assert_eq!(
+            due(&Phase::Travel { from: AT, to: AT }, None, ms(0)).collect::<Vec<_>>(),
+            ["Camera_Move"]
+        );
     }
 
     #[test]
