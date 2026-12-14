@@ -572,6 +572,20 @@ fn back(m: &Mod) {
         set_open(m, false);
     }
 }
+/// "Join Us on Fluxer", from either browser: the community invite opens in
+/// the player's web browser, and the browser's note says so.
+fn open_community() -> Result<(), &'static str> {
+    crate::fluxer::open_browser(crate::fluxer::COMMUNITY)
+        .map(|()| {
+            with(|s| {
+                s.note = Some((
+                    "Opened SixM's Fluxer in your web browser.".into(),
+                    Tone::Good,
+                ))
+            })
+        })
+        .map_err(|_| "Could not open your web browser.")
+}
 fn classic(m: &Mod) {
     crate::directory::hide();
     with(|s| s.classic = true);
@@ -623,16 +637,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 back(m);
                 Ok(())
             }
-            "fluxer" => crate::fluxer::open_browser(crate::fluxer::COMMUNITY)
-                .map(|()| {
-                    with(|s| {
-                        s.note = Some((
-                            "Opened SixM's Fluxer in your web browser.".into(),
-                            Tone::Good,
-                        ))
-                    })
-                })
-                .map_err(|_| "Could not open your web browser."),
+            "fluxer" => open_community(),
             "refresh" => {
                 browse::refresh(m);
                 with(|s| s.read = Some(Instant::now()));
@@ -1313,6 +1318,11 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                     } else {
                         use_name(m, username);
                     }
+                }
+            }
+            Action::FluxerCommunity => {
+                if let Err(why) = open_community() {
+                    with(|s| s.note = Some((why.into(), Tone::RED)));
                 }
             }
         }
