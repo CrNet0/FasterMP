@@ -164,17 +164,31 @@ local function kept(key)
     return if type(all) == "table" then all else {}
 end
 
--- Every saved race by name: `races`, then tracks saved before races had
--- settings (`tracks`).
+-- The races that come with the server (`races.luau`), by name.
+local function bundled()
+    return if type(BUNDLED_RACES) == "table" then BUNDLED_RACES else {}
+end
+
+-- Every race by name: those that come with the server, then tracks saved
+-- before races had settings (`tracks`), then `races`, each over the last. A
+-- bundled race deleted on this server is kept in `races` as false.
 local function saved_races()
     local out = {}
+    for name, saved in bundled() do
+        local def = type(name) == "string" and definition(saved)
+        if def then out[name] = def end
+    end
     for name, saved in kept("tracks") do
         local def = definition(saved)
         if def then out[name] = def end
     end
     for name, saved in kept("races") do
-        local def = definition(saved)
-        if def then out[name] = def end
+        if saved == false then
+            out[name] = nil
+        else
+            local def = definition(saved)
+            if def then out[name] = def end
+        end
     end
     return out
 end
@@ -826,6 +840,12 @@ function commands.delete(src, args)
             all[name] = nil
             store.set(key, all)
         end
+    end
+    -- One that comes with the server stays deleted here.
+    if bundled()[name] ~= nil then
+        local all = kept("races")
+        all[name] = false
+        store.set("races", all)
     end
     tell(src, "Deleted the " .. name .. " race.")
     send_starts(-1)

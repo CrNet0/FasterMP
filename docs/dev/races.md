@@ -34,7 +34,10 @@ The server. Races are the bundled `race` resource ([server](../../apps/sixm-serv
 
 - It needs no change to the protocol: it uses the resource events every build already carries.
 - A host can stop, replace or edit it like any resource. Saved races live in its `store.json` (`races`,
-  and `tracks` from the first version), so they outlast restarts.
+  and `tracks` from the first version), so they outlast restarts. Races that come with the server are in
+  [`races.luau`](../../apps/sixm-server/resources/race/races.luau) (`BUNDLED_RACES`, stored as `/race
+  save` stores them; today Gellhorn Raceway's, `gellhorn`): one saved under the same name replaces it,
+  and `/race delete` keeps it deleted on that server (`races` holds the name as false).
 - Its rules can be tested without the game ([tests](../../crates/sixm-script/tests/race.rs)).
 
 The server holds the saved races, each admin's draft, and the one race being run: its definition, who

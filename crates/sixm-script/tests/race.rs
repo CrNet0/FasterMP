@@ -2,6 +2,7 @@ use serde_json::{Value as Json, json};
 use sixm_script::{Limits, Vm};
 
 const SERVER: &str = include_str!("../../../apps/sixm-server/resources/race/server.luau");
+const BUNDLED: &str = include_str!("../../../apps/sixm-server/resources/race/races.luau");
 const CLIENT: &str = include_str!("../../../apps/sixm-server/resources/race/client.luau");
 
 const SERVER_FIXTURE: &str = r#"
@@ -37,6 +38,16 @@ const ZONE: u64 = 0x5243_0000;
 fn server() -> Vm {
     let vm = Vm::new("race", Limits::SERVER, |_| {}).unwrap();
     vm.load("fixture", SERVER_FIXTURE).unwrap();
+    vm.load("server.luau", SERVER).unwrap();
+    vm
+}
+
+/// A server with the races that come with it (`races.luau`), as the
+/// resource's manifest loads them.
+fn server_with_bundled() -> Vm {
+    let vm = Vm::new("race", Limits::SERVER, |_| {}).unwrap();
+    vm.load("fixture", SERVER_FIXTURE).unwrap();
+    vm.load("races.luau", BUNDLED).unwrap();
     vm.load("server.luau", SERVER).unwrap();
     vm
 }
@@ -1208,4 +1219,29 @@ fn the_lobby_standings_say_when_it_closes() {
     assert_eq!(last[0], json!("lobby"));
     let left = last[1].as_f64().unwrap();
     assert!(left > 0.0 && left <= 60.0, "{left}");
+}
+
+#[test]
+fn the_server_comes_with_the_gellhorn_race_which_can_be_changed_or_deleted() {
+    let vm = server_with_bundled();
+    // On a new server, with nothing stored.
+    run(&vm, 1, "list");
+    assert!(last_said(&vm, 1).starts_with("Races: gellhorn."), "{}", last_said(&vm, 1));
+    assert_eq!(
+        vm.eval("for _, s in sent_named('race:starts') do for _, r in s[3] do if r.name == 'gellhorn' then return {r.checkpoints, r.ghost, r.organizer.x} end end end").unwrap(),
+        json!([49, true, -6729.33])
+    );
+    // Saved again under its name, the saved one is used.
+    run(&vm, 1, "edit gellhorn");
+    run(&vm, 1, "time 21:00");
+    run(&vm, 1, "save");
+    assert_eq!(vm.eval("return saved.races.gellhorn.hour").unwrap(), json!(21));
+    // Deleted, it stays deleted on this server.
+    run(&vm, 1, "delete gellhorn");
+    assert_eq!(vm.eval("return saved.races.gellhorn").unwrap(), json!(false));
+    run(&vm, 1, "list");
+    assert!(!last_said(&vm, 1).contains("gellhorn"), "{}", last_said(&vm, 1));
+    // And a new one can take its name.
+    run(&vm, 1, "new gellhorn");
+    assert!(last_said(&vm, 1).starts_with("Defining the gellhorn race"), "{}", last_said(&vm, 1));
 }
