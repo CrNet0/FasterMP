@@ -98,12 +98,18 @@ struct Layout {
     clock: Rect,
 }
 
+/// The clock's type size, and the height its line takes, in units.
+const CLOCK_SIZE: f32 = 76.0;
+const CLOCK_LINE: f32 = 92.0;
+
 fn layout(screen: Rect) -> Layout {
     // Sized to the screen's height, as the game's own HUD is.
     let unit = (screen.height() / 1080.0).max(0.5);
     let right = screen.right() - (screen.width() * 0.03).max(16.0);
     let bottom = screen.top() + screen.height() * 0.9;
-    let clock = Rect::from_min_max(pos2(right - 300.0 * unit, bottom - 64.0 * unit), pos2(right, bottom));
+    // The clock's line is as tall as its type lays out (76 points' worth),
+    // so its digits never reach up into the place box.
+    let clock = Rect::from_min_max(pos2(right - 300.0 * unit, bottom - CLOCK_LINE * unit), pos2(right, bottom));
     let place = Rect::from_min_max(
         pos2(right - 136.0 * unit, clock.top() - 8.0 * unit - 64.0 * unit),
         pos2(right, clock.top() - 8.0 * unit),
@@ -165,15 +171,11 @@ pub fn paint(ui: &egui::Ui, hud: &RaceHud) {
     let place = format!("{} / {}", hud.place.max(1), hud.racers.max(hud.place).max(1));
     text(painter, l.place.center() - vec2(2.5 * u, 0.0), Align2::CENTER_CENTER, &place, &font(56.0 * u), WHITE);
 
-    // The clock.
-    text(
-        painter,
-        pos2(l.clock.right(), l.clock.center().y),
-        Align2::RIGHT_CENTER,
-        &clock(hud.clock_ms(Instant::now())),
-        &font(76.0 * u),
-        WHITE,
-    );
+    // The clock, its laid-out top just under the place box.
+    let reading = clock(hud.clock_ms(Instant::now()));
+    let size = painter.layout_no_wrap(reading.clone(), font(CLOCK_SIZE * u), WHITE).size();
+    let top = (l.clock.bottom() - size.y).max(l.place.bottom() + 2.0 * u);
+    text(painter, pos2(l.clock.right(), top), Align2::RIGHT_TOP, &reading, &font(CLOCK_SIZE * u), WHITE);
 }
 
 #[cfg(test)]
