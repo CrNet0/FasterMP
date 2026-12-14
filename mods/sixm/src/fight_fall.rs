@@ -82,7 +82,8 @@ pub(crate) fn swing(from:u32, actor:Option<Guid>) {
 }
 
 fn gameplay(m:&Mod, player:Guid) -> bool {
-    !crate::scene::alone() && !crate::story::active(m) && world::screen_faded_in(m)
+    // In story mode too: there are servers for it. A scene of its own is not.
+    !crate::scene::alone() && world::screen_faded_in(m)
         && m.call(n::IS_GAMEPLAY_CAM_RENDERING,&Args::new()).is_some_and(|r|r.bool())
         && game::player_ped(m)==Some(player) && game::in_any_vehicle(m,player)==Some(false)
         && !world::is_in_air(m, player)
