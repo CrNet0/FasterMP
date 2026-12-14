@@ -34,6 +34,65 @@ pub const KILL_WINDOW: Duration = Duration::from_secs(10);
 pub const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CLOCK_SET_EVERY: Duration = Duration::from_secs(1);
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static REACT: AtomicBool = AtomicBool::new(true);
+pub fn reactions() -> bool { REACT.load(Ordering::Relaxed) }
+static PAIR: AtomicBool = AtomicBool::new(false);
+
+
+pub fn option(name: Option<&str>, value: Option<&str>) -> Result<String, String> {
+    let usage = "fight react|pair on|off";
+    let flag = match name {
+        Some("pair") => &PAIR,
+        Some("react") => &REACT,
+        _ => return Err(usage.into()),
+    };
+    let on = match value {
+        Some("on") => true,
+        Some("off") => false,
+        _ => return Err(usage.into()),
+    };
+    flag.store(on, Ordering::Relaxed);
+    Ok(format!("fight {} {}", name.unwrap(), value.unwrap()))
+}
+
+#[derive(Default)]
+struct TraceBudget {
+    recent: [Option<Instant>; 10],
+    next: usize,
+}
+
+impl TraceBudget {
+    fn take(&mut self, now: Instant) -> bool {
+        if self.recent[self.next].is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return false;
+        }
+        self.recent[self.next] = Some(now);
+        self.next = (self.next + 1) % self.recent.len();
+        true
+    }
+}
+
+#[test]
+fn fight_lines_have_a_rolling_limit() {
+    let mut b = TraceBudget::default();
+    let now = Instant::now();
+    for _ in 0..10 { assert!(b.take(now)); }
+    assert!(!b.take(now + Duration::from_millis(999)));
+    assert!(b.take(now + Duration::from_secs(1)));
+}
+
+// Pair mode labels the other endpoint bot only for an isolated rig trial.
+// No action key on 189; never emit shown on receipt or applied on dispatch.
+pub fn trace(m: &Mod, event: &str, target: &str, damage: i32, bone: i32) {
+    static BUDGET: std::sync::LazyLock<Mutex<TraceBudget>> = std::sync::LazyLock::new(Default::default);
+    if !BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) { return; }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let label = if target == "peer" && PAIR.load(Ordering::Relaxed) { "bot" } else { target };
+    m.log(&format!("FIGHT {ms} {event} - {label} {damage} {bone}"));
+}
+
 struct Combat {
     /// Who hit us last, with what, when.
     last_hit: Option<(u32, u64, Instant)>,
@@ -58,6 +117,8 @@ struct Combat {
     /// thrown and replayed (sent by others) since the connection.
     swing_edge: SwingEdge,
     swings_thrown: u32,
+    serial: u64,
+    body: Option<Guid>,
     swings_replayed: u32,
     swings_missed: u32,
     /// When the AI's melee damage was last set to none.
@@ -84,6 +145,8 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     kills: 0,
     swing_edge: SwingEdge { active: false, pending: None },
     swings_thrown: 0,
+    serial: 0,
+    body: None,
     swings_replayed: 0,
     swings_missed: 0,
     ai_damage_off_at: None,
@@ -168,9 +231,11 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             c.hits_taken += 1;
             c.damage_taken += damage;
             drop(c);
-            m.log(&format!("combat: {} hit us for {damage}; attacker_replica={} health now {:?}", name(from), u8::from(source.is_some()), game::health(m, player)));
+            trace(m, "received", "game", damage, impact.bone);
         }
+        Event::Respawned(id) => puppets::life_changed(id, view.id),
         Event::Died { id, killer, .. } => {
+            puppets::life_changed(id, view.id);
             let line = match killer {
                 Some(k) => {
                     if Some(k) == view.id {
@@ -189,17 +254,15 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
                 Some(t) => puppets::ped_of(t),
                 None => None,
             };
-            let done = puppets::swing(m, from, at);
+            let done = puppets::swing(m, view, from, target, at);
             let mut c = combat();
             match &done {
-                Ok(()) => c.swings_replayed += 1,
+                Ok(_) => c.swings_replayed += 1,
                 Err(_) => c.swings_missed += 1,
             }
-            let n = c.swings_replayed + c.swings_missed;
             drop(c);
-            if n <= 20 || n % 50 == 0 {
-                m.log(&format!("combat: {} swings at {}: {}", name(from), target.map_or("nobody".to_owned(), name), done.err().unwrap_or_else(|| "replayed".into())));
-            }
+            let reason = match done { Ok(reason) | Err(reason) => reason };
+            trace(m, "received", reason, 0, -1);
         }
         Event::World(w) => {
             m.log(&format!("combat: world {:02}:{:02} weather {:08x} ambient {}", w.hour, w.minute, w.weather, w.ambient));
@@ -276,7 +339,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let mut c = combat();
     let impacts = c.hits_taken;
     let health_loss = c.health_trace.sample(Instant::now(), player, hp, impacts);
-    let dead_now = life.unwrap_or(c.dead.is_some());
+    let was_dead = c.dead.is_some();
+    let dead_now = life.unwrap_or(was_dead);
     match (c.dead, dead_now) {
         (None, true) => {
             let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
@@ -315,7 +379,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         }
         _ => {}
     }
+    let changed = was_dead != c.dead.is_some();
+    if changed { c.swing_edge = SwingEdge::default(); }
     drop(c);
+    if changed { puppets::local_changed(); }
     if let Some((loss, impact_seen)) = health_loss {
         // Engine damage flags persist; they are hints, not per-hit attribution.
         let flag = |native| m.call(native, &Args::new().guid(player)).map_or(-1, |r| i32::from(r.bool()));
@@ -325,7 +392,6 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         m.log(&line);
         crate::stats::event(line);
     }
-    swings(m, client, player);
     apply_world(m, view);
 }
 
@@ -377,23 +443,38 @@ fn melee_edge_expires_without_inventing_a_target() {
     assert_eq!(edge.sample(t + Duration::from_millis(350), false, Some(9)), Some(None));
 }
 
-fn swings(m: &Mod, client: &Client, player: larp_mod_api::Guid) {
+pub fn action(m: &Mod, client: &Client) -> Option<u64> {
+    let Some(player) = game::player_ped(m) else {
+        combat().swing_edge = SwingEdge::default();
+        return None;
+    };
     let active = world::in_melee_action(m, player);
     let mut c = combat();
+    if c.body != Some(player) {
+        c.body = Some(player);
+        c.swing_edge = SwingEdge::default();
+        drop(c);
+        puppets::local_changed();
+        c = combat();
+    }
+    if active && !c.swing_edge.active { c.serial = c.serial.wrapping_add(1); }
+    let action = active.then_some(c.serial);
     if c.dead.is_some() {
         c.swing_edge = SwingEdge::default();
-        return;
+        return None;
     }
-    if !active && !c.swing_edge.active { return; }
+    if !active && !c.swing_edge.active { return None; }
     let target = if active && (!c.swing_edge.active || c.swing_edge.pending.is_some()) {
         world::melee_target(m, player).and_then(puppets::player_of)
     } else {
         None
     };
-    let Some(target) = c.swing_edge.sample(Instant::now(), active, target) else { return };
+    let Some(target) = c.swing_edge.sample(Instant::now(), active, target) else { return action };
     c.swings_thrown += 1;
     drop(c);
     client.melee(target);
+    trace(m, "throw", if target.is_some() { "peer" } else { "none" }, 0, -1);
+    action
 }
 
 /// Getter keys are canonical, not the script hashes. Equal endpoints are a
@@ -575,10 +656,13 @@ fn apply_world(m: &Mod, view: &View) {
 }
 
 /// Impacts our player gave puppets this tick: to their players.
-pub fn hits_given(client: &Client, hits: &[Impact]) {
+pub fn hits_given(m: &Mod, client: &Client, hits: &[Impact]) {
     let mut c = combat();
     for i in hits {
         client.impact(i.clone());
+        if matches!(i.target, EntityRef::Player(_)) {
+            trace(m, "sent", "peer", i.damage, i.bone);
+        }
         c.hits_given += 1;
         c.damage_given += i.damage;
     }
@@ -595,7 +679,7 @@ pub fn report(view: Option<&View>) -> String {
     });
     let weather = c.weather.report();
     format!(
-        "{state}; gave {} hits ({} health), took {} hits ({} health); {} deaths, {} kills; swung {} times, {} swings of others replayed ({} not)\n{world}\n{weather}",
+        "{state}; gave {} hits ({} health), took {} hits ({} health); {} deaths, {} kills; swung {} times, {} remote swings accepted ({} not)\n{world}\n{weather}",
         c.hits_given, c.damage_given, c.hits_taken, c.damage_taken, c.deaths, c.kills, c.swings_thrown, c.swings_replayed, c.swings_missed
     )
 }

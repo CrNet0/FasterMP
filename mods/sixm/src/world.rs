@@ -931,7 +931,7 @@ pub fn shooting(m: &Mod, ped: Guid) -> bool {
 
 /// Bare hands, and the pistol shown when a shooter's weapon is not known
 /// (weapon hashes from the title's weapon table, `tools/natives/weapons.txt`).
-const UNARMED: u64 = 0x5595_784f;
+pub(crate) const UNARMED: u64 = 0x5595_784f;
 const PISTOL: u64 = 0x362c_337e;
 
 /// A shot that is only seen and heard: from `ped`'s chest to `at`, with no

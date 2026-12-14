@@ -588,6 +588,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
         "voice" => Err("This server isn't running the voice resource.".into()),
         "tp" => tp::go(m, &w.collect::<Vec<_>>().join(" ")),
+        "fight" => combat::option(w.next(), w.next()),
         "puppets" => match w.next() {
             Some("on") => {
                 puppets::set_on(m, true);
