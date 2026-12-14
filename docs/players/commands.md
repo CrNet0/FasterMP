@@ -116,6 +116,7 @@ commands you don't understand.
 | `riders` | none | Inspect NPC riders. |
 | `boats` | none | Show boat diagnostics. |
 | `fight` | `react on`, `react off`, `pair on` or `pair off` | Tests only: how reactions to a hit end, and labels for a two-player fight check. |
+| `fight falls` | `on` or `off` | Send and accept locally checked knockdowns after damaging melee hits (default on). Turning this off leaves ordinary damage in place. |
 | `fights` | none | Show combat state. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |

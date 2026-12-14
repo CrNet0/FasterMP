@@ -29,6 +29,9 @@ use larp_net::{Client, EntityRef, Event, Impact, View, World};
 
 use crate::{puppets, world};
 
+#[path="fight_fall.rs"]
+pub(crate) mod fall;
+
 /// A hit this long before our death makes its player the killer.
 pub const KILL_WINDOW: Duration = Duration::from_secs(10);
 pub const RESPAWN_AFTER: Duration = Duration::from_secs(5);
@@ -36,15 +39,18 @@ const CLOCK_SET_EVERY: Duration = Duration::from_secs(1);
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static FALLS: AtomicBool = AtomicBool::new(true);
+pub(crate) fn falls() -> bool { FALLS.load(Ordering::Relaxed) }
 static REACT: AtomicBool = AtomicBool::new(true);
 pub fn reactions() -> bool { REACT.load(Ordering::Relaxed) }
 static PAIR: AtomicBool = AtomicBool::new(false);
 
 
 pub fn option(name: Option<&str>, value: Option<&str>) -> Result<String, String> {
-    let usage = "fight react|pair on|off";
+    let usage = "fight react|pair|falls on|off";
     let flag = match name {
         Some("pair") => &PAIR,
+        Some("falls") => &FALLS,
         Some("react") => &REACT,
         _ => return Err(usage.into()),
     };
@@ -165,6 +171,7 @@ pub fn dead() -> bool {
 
 /// A new connection: the world is applied afresh.
 pub fn reset() {
+    fall::reset(None);
     let mut c = combat();
     c.applied = None;
     c.weather = LocalWeather::EMPTY;
@@ -225,7 +232,11 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             let source = puppets::ped_of(from);
             // The game's own path: its damage event, with the attacker's
             // puppet as the source, plays the reaction a hit gets here.
+            let baseline = fall::before(m, player, from, source, impact);
             world::apply_damage(m, player, damage, impact.bone, source, impact.weapon);
+            if impact.ragdoll {
+                m.log(fall::after(m, player, from, impact, baseline));
+            }
             let mut c = combat();
             c.last_hit = Some((from, weapon, Instant::now()));
             c.hits_taken += 1;
@@ -254,6 +265,8 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
                 Some(t) => puppets::ped_of(t),
                 None => None,
             };
+            let actor = if target.is_some() && target == view.id { puppets::ped_of(from) } else { None };
+            fall::swing(from, actor);
             let done = puppets::swing(m, view, from, target, at);
             let mut c = combat();
             match &done {
@@ -450,6 +463,7 @@ fn continuity(previous: Option<Guid>, observed: Option<Guid>) -> bool {
 }
 
 fn invalidate_body() {
+    fall::reset(None);
     {
         let mut c = combat();
         c.body = None;
@@ -489,6 +503,7 @@ pub fn action(m: &Mod, client: &Client, observed: Option<Guid>) -> Option<u64> {
     let active = world::in_melee_action(m, player);
     let mut c = combat();
     if !continuity(c.body, observed) {
+        fall::reset(Some(player));
         c.body = Some(player);
         c.swing_edge = SwingEdge::default();
         drop(c);
@@ -697,7 +712,17 @@ fn apply_world(m: &Mod, view: &View) {
 pub fn hits_given(m: &Mod, client: &Client, hits: &[Impact]) {
     let mut c = combat();
     for i in hits {
-        client.impact(i.clone());
+        let mut outgoing = *i;
+        if outgoing.ragdoll {
+            if outgoing.damage <= 0 { continue; }
+            if !falls() {
+                outgoing.ragdoll = false;
+                outgoing.impulse = [0.;3];
+            } else {
+                m.log("ev=fall sent reason=observed");
+            }
+        }
+        client.impact(outgoing);
         if matches!(i.target, EntityRef::Player(_)) {
             trace(m, "sent", "peer", i.damage, i.bone);
         }

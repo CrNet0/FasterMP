@@ -20,11 +20,16 @@ fn add(slot: &mut Option<Sum>, now: Instant, mut hit: Impact, hp: i32) {
     hit.damage = hit.damage.min(hp);
     if let Some(s) = slot {
         let total = s.hit.damage.saturating_add(hit.damage).min(hp);
+        let fall = if s.hit.ragdoll { Some(s.hit.impulse) } else { hit.ragdoll.then_some(hit.impulse) };
         if hit.damage > s.strongest {
             s.strongest = hit.damage;
             s.hit = hit;
         }
         s.hit.damage = total;
+        if let Some(delta) = fall {
+            s.hit.ragdoll = true;
+            s.hit.impulse = delta;
+        }
     } else {
         *slot = Some(Sum {
             at: now,
@@ -34,10 +39,16 @@ fn add(slot: &mut Option<Sum>, now: Instant, mut hit: Impact, hp: i32) {
     }
 }
 
-fn drain(slot: &mut Option<Sum>, hits: &mut Vec<Impact>) {
+fn drain(slot: &mut Option<Sum>, hits: &mut Vec<Impact>) -> bool {
     if let Some(s) = slot.take() {
-        hits.push(s.hit);
+        // A 189 recipient would still execute its damage event and
+        // update last_hit for zero. Keep a shove only with real damage.
+        if s.hit.damage > 0 {
+            hits.push(s.hit);
+            return true;
+        }
     }
+    false
 }
 
 impl Contacts {
@@ -63,10 +74,9 @@ impl Contacts {
             drain(&mut self.car, hits);
         }
         if self.melee.as_ref().is_some_and(due) {
-            drain(&mut self.melee, hits);
-            self.sent = true;
+            self.sent |= drain(&mut self.melee, hits);
         }
-        if let Some(i) = sample.filter(|i| i.damage > 0) {
+        if let Some(i) = sample.filter(|i| i.damage > 0 || (i.damage == 0 && i.ragdoll && i.kind == ImpactKind::Melee)) {
             match i.kind {
                 ImpactKind::Vehicle => add(&mut self.car, now, i, hp),
                 ImpactKind::Melee if action.is_some() && !self.sent => {
@@ -83,8 +93,7 @@ impl Contacts {
             .map_or(0, |s| s.hit.damage)
             .saturating_add(self.car.as_ref().map_or(0, |s| s.hit.damage));
         if total >= hp {
-            self.sent |= self.melee.is_some();
-            drain(&mut self.melee, hits);
+            self.sent |= drain(&mut self.melee, hits);
             drain(&mut self.car, hits);
         }
     }
@@ -166,6 +175,46 @@ mod tests {
         c.tick(now + WINDOW, Some(9), 20, Some(hit(ImpactKind::Melee, 8)), &mut out);
         c.tick(now + WINDOW, None, 20, None, &mut out);
         assert_eq!(out, [hit(ImpactKind::Melee, 8)]);
+    }
+
+    #[test]
+    fn zero_proposal_does_not_consume_later_lethal_same_action() {
+        for car_lethal in [false, true] {
+            let t = Instant::now();
+            let mut c = Contacts::default();
+            let mut out = Vec::new();
+            let mut shove = hit(ImpactKind::Melee, 0);
+            shove.ragdoll = true;
+            c.tick(t, Some(7), 20, Some(shove), &mut out);
+            if car_lethal {
+                let car = hit(ImpactKind::Vehicle, 20);
+                c.tick(t, Some(7), 20, Some(car), &mut out);
+                assert_eq!(out, [car]);
+                out.clear();
+            }
+            let later = t + Duration::from_millis(401);
+            let lethal = hit(ImpactKind::Melee, 20);
+            c.tick(later, Some(7), 20, Some(lethal), &mut out);
+            c.tick(later, Some(7), 20, Some(lethal), &mut out);
+            assert_eq!(out, [lethal]);
+        }
+    }
+
+    #[test]
+    fn zero_damage_shove_and_later_delta_share_one_contact() {
+        for damage in [0, 8] {
+            let now = Instant::now();
+            let mut c = Contacts::default();
+            let mut out = Vec::new();
+            let mut shove = hit(ImpactKind::Melee, 0);
+            shove.impulse = [1., 0., 0.];
+            shove.ragdoll = true;
+            c.tick(now, Some(1), 20, Some(shove), &mut out);
+            c.tick(now, Some(1), 20, Some(hit(ImpactKind::Melee, damage)), &mut out);
+            c.tick(now, None, 20, None, &mut out);
+            shove.damage = damage;
+            if damage > 0 { assert_eq!(out, [shove]); } else { assert!(out.is_empty()); }
+        }
     }
 
     #[test]

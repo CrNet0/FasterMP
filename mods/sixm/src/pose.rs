@@ -953,10 +953,17 @@ fn fresh_assignment(now: Instant, stamp: Option<(Instant, Instant)>, after: Opti
 
 /// Bone assignment is not proof of rendered pixels or a particular move.
 pub fn posed(id: u32, ped: Guid, after: Option<Instant>) -> bool {
-    let Ok(t) = TARGETS.try_read() else { return false };
-    let Some(targets) = t.as_ref() else { return false };
-    targets.values().any(|x| !x.npc && x.ped == ped && x.player == id
-        && x.applied.try_lock().is_ok_and(|last| fresh_assignment(Instant::now(), *last, after)))
+    assignment(id, ped, after) == Some(true)
+}
+
+// A busy cache is not evidence that physics should start a second fall.
+pub fn assignment(id: u32, ped: Guid, after: Option<Instant>) -> Option<bool> {
+    let t = TARGETS.try_read().ok()?;
+    let Some(targets) = t.as_ref() else { return Some(false) };
+    let Some(x) = targets.values().find(|x| !x.npc && x.ped == ped && x.player == id)
+        else { return Some(false) };
+    let stamp = *x.applied.try_lock().ok()?;
+    Some(fresh_assignment(Instant::now(), stamp, after))
 }
 
 #[test]
