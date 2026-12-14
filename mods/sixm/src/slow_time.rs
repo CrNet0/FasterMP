@@ -1,22 +1,30 @@
-//! Online, holding down on the D-pad (the quick menu for the cinematic
-//! view, markers and the camera) no longer slows time; offline and in Story
-//! Mode it slows it as before.
+//! Online, the game's menus and scripts no longer slow time: holding down
+//! on the D-pad (the quick menu for the cinematic view, markers and the
+//! camera), right on the D-pad, and any script's `SET_TIME_SCALE` below 1.0.
+//! Offline and in Story Mode they slow it as before.
 //!
 //! The title keeps seven speeds at title+0x6DD88F0, one for each system
 //! that can slow time, and runs at the slowest of them (kept at
 //! title+0x6DF5B80, worked out again wherever one is set). Traced
-//! 2026-12-14 by holding the menu open: only the third speed
-//! (title+0x6DD88F8) moved, to 0.1 while it was open and back to 1.0.
+//! 2026-12-14 by holding each menu open: down on the D-pad moved only the
+//! third speed (title+0x6DD88F8), right on the D-pad only the second
+//! (title+0x6DD88F4), each to 0.1 while open and back to 1.0.
 //!
-//! The menu's code (title+0x2259160) sets it two ways, and both are hooked:
+//! The down menu's code (title+0x2259160) sets the third speed two ways:
 //! - as it opens, it writes 0.1 straight in (title+0x22592D5);
 //! - its easing (title+0x1F68ED0) moves it from where it was (+4 in its
 //!   caller's object) towards 0.1 or 1.0 (the pair at title+0x615A1E0)
 //!   and stores it (title+0x1F68F75).
 //!
-//! While online, both store 1.0 where they would have slowed time, and the
-//! slowest speed is worked out from that, as before. The other six speeds,
-//! and this one offline, are left alone.
+//! The second speed is the scripts': `SET_TIME_SCALE` (title+0x3E91720)
+//! hands its value to title+0x3E957B0, which stores it (title+0x3E957C2)
+//! and works out the slowest speed from it. Its only other caller asks for
+//! 1.0. Nothing in sixm or its server scripts sets it.
+//!
+//! All three stores are hooked. While online, each stores 1.0 where it
+//! would have slowed time, and the slowest speed is worked out from that,
+//! as before; a script can still ask for time to run faster. The other four
+//! speeds, and these offline, are left alone.
 //!
 //! sixm can be replaced while the game runs (`update now`, a reload). The
 //! hooks stay and keep reading the page the copy before made, so a new copy
@@ -50,12 +58,22 @@ const EASES_EXPECT: [u8; 22] = [
 ];
 /// The speed the menu sets.
 const SPEED: usize = 0x6DD_88F8;
+/// `SET_TIME_SCALE`'s setter: `vmovss [title+0x6DD88F4], xmm0` (the
+/// script's value), then `cmp dword [title+0xAB778B0], 0`, whose flags the
+/// title reads after; it works out the slowest speed from `xmm0`. Nothing
+/// jumps into these 15 bytes.
+const SCRIPTS_AT: usize = 0x3E9_57C2;
+const SCRIPTS_EXPECT: [u8; 15] = [
+    0xC5, 0xFA, 0x11, 0x05, 0x2A, 0x31, 0xF4, 0x02, 0x83, 0x3D, 0xDF, 0x20, 0xCE, 0x06, 0x00,
+];
+/// The speed scripts set.
+const SCRIPT_SPEED: usize = 0x6DD_88F4;
 /// The speeds the menu writes as it opens, and otherwise.
 const SLOW: u32 = 0x3DCC_CCCD;
 const FULL: u32 = 0x3F80_0000;
 
 /// In the hooks' page: times a slower speed was kept off, a 1.0 for the
-/// easing's hook to compare with and store, and the byte that says to keep
+/// easing's and the scripts' hooks to compare with and store, and the byte that says to keep
 /// it off.
 const KEPT_OFF: usize = 0;
 const ONE: usize = 0x10;
@@ -82,7 +100,7 @@ fn base() -> Option<usize> {
     Some(unsafe { GetModuleHandleA(IMAGE.as_ptr()) }).filter(|&b| b != 0)
 }
 
-/// Whether the menu is kept from slowing time: online, in free roam, and
+/// Whether menus and scripts are kept from slowing time: online, in free roam, and
 /// not while the game is switching mode or loading the save again.
 pub fn keeps_full_speed(joined: bool, story: bool, switching: bool) -> bool {
     joined && !story && !switching
@@ -132,11 +150,41 @@ fn opens(page: usize, speed: usize, flag: usize, back: usize) -> Vec<u8> {
     s.push(0x58); // pop rax
     s.push(0x59); // pop rcx
     s.push(0x9D); // popfq
+    compare(&mut s, flag);
+    s.extend_from_slice(&crate::crashfix::jump(back));
+    s
+}
+
+/// The title's `cmp dword [flag], 0`, keeping `rax`.
+fn compare(s: &mut Vec<u8>, flag: usize) {
     s.push(0x50); // push rax
     s.extend_from_slice(&[0x48, 0xB8]); // mov rax, flag
     s.extend_from_slice(&(flag as u64).to_le_bytes());
     s.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
     s.push(0x58); // pop rax
+}
+
+/// The hook on scripts' `SET_TIME_SCALE`. If the byte at `page + KEEP` is
+/// set and the script's value (`xmm0`) is below 1.0, makes it 1.0 and counts
+/// it; then stores it at `speed`, makes the title's compare of the dword at
+/// `flag` with 0 and goes on at `back` with it in `xmm0`. Every other
+/// register is kept.
+fn scripts(page: usize, speed: usize, flag: usize, back: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    head(&mut s, page);
+    let off = unless_kept(&mut s);
+    s.extend_from_slice(&[0xC5, 0xF8, 0x2E, 0x41, ONE as u8]); // vucomiss xmm0, [rcx+ONE]
+    let full = jump_from(&mut s, 0x73); // jae store: not slower
+    s.extend_from_slice(&[0xC5, 0xFA, 0x10, 0x41, ONE as u8]); // vmovss xmm0, [rcx+ONE]
+    s.extend_from_slice(&[0xF0, 0xFF, 0x01]); // lock inc dword [rcx+KEPT_OFF]
+    land(&mut s, off); // store:
+    land(&mut s, full);
+    s.extend_from_slice(&[0x48, 0xB9]); // mov rcx, speed
+    s.extend_from_slice(&(speed as u64).to_le_bytes());
+    s.extend_from_slice(&[0xC5, 0xFA, 0x11, 0x01]); // vmovss [rcx], xmm0
+    s.push(0x59); // pop rcx
+    s.push(0x9D); // popfq
+    compare(&mut s, flag);
     s.extend_from_slice(&crate::crashfix::jump(back));
     s
 }
@@ -189,10 +237,12 @@ struct Site {
     code: Box<dyn Fn(usize) -> Vec<u8>>,
 }
 
-fn sites(base: usize) -> [Site; 2] {
+fn sites(base: usize) -> [Site; 3] {
     let speed = base + SPEED;
     let opens_at = base + OPENS_AT;
     let eases_at = base + EASES_AT;
+    let scripts_at = base + SCRIPTS_AT;
+    let script_speed = base + SCRIPT_SPEED;
     let flag = base + FASTEST_WINS;
     [
         Site {
@@ -206,6 +256,14 @@ fn sites(base: usize) -> [Site; 2] {
             at: eases_at,
             expect: &EASES_EXPECT,
             code: Box::new(move |page| eases(page, speed, eases_at + EASES_EXPECT.len())),
+        },
+        Site {
+            name: "scripts' SET_TIME_SCALE",
+            at: scripts_at,
+            expect: &SCRIPTS_EXPECT,
+            code: Box::new(move |page| {
+                scripts(page, script_speed, flag, scripts_at + SCRIPTS_EXPECT.len())
+            }),
         },
     ]
 }
@@ -270,12 +328,12 @@ fn new_page() -> Option<usize> {
 /// Puts the hooks in, once, on this build of the title only.
 pub fn start(m: &Mod) {
     let Some(base) = base() else {
-        return m.log("slowtime: another build of the title; the D-pad menu slows time online");
+        return m.log("slowtime: another build of the title; menus and scripts slow time online");
     };
     let sites = sites(base);
     let found = sites.iter().find_map(ours);
     let Some(page) = found.or_else(new_page) else {
-        return m.log("slowtime: the D-pad menu slows time online: no memory for the hooks");
+        return m.log("slowtime: menus and scripts slow time online: no memory for the hooks");
     };
     let mut any = false;
     for site in &sites {
@@ -301,14 +359,14 @@ pub fn start(m: &Mod) {
             // SAFETY: the page is ours, and no code reads it.
             unsafe { VirtualFree(page as *mut u8, 0, 0x8000) };
         }
-        return m.log("slowtime: the D-pad menu slows time online");
+        return m.log("slowtime: menus and scripts slow time online");
     }
     SEEN.store(kept_off(page), Ordering::Relaxed);
     PAGE.store(page, Ordering::Release);
-    m.log("slowtime: the D-pad menu doesn't slow time online");
+    m.log("slowtime: menus and scripts don't slow time online");
 }
 
-/// On unload: the menu slows time again, unless a new copy says otherwise.
+/// On unload: menus and scripts slow time again, unless a new copy says otherwise.
 pub fn stop() {
     let page = PAGE.swap(0, Ordering::AcqRel);
     if page != 0 {
@@ -354,7 +412,7 @@ pub fn tick(m: &Mod) {
     }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if starts_a_hold(last.map(|at| at.elapsed())) {
-        m.log("slowtime: the D-pad menu would have slowed time; kept at full speed");
+        m.log("slowtime: a menu or script would have slowed time; kept at full speed");
     }
     *last = Some(Instant::now());
 }
@@ -364,7 +422,7 @@ pub fn tick(m: &Mod) {
 pub fn command(m: &Mod) -> Result<String, String> {
     let page = PAGE.load(Ordering::Acquire);
     let line = if page == 0 {
-        "slowtime: the hooks are not in; the D-pad menu slows time".to_owned()
+        "slowtime: the hooks are not in; menus and scripts slow time".to_owned()
     } else {
         format!(
             "slowtime: hooks in; keeping time at full speed now {} (online only); times kept from slowing so far {}",
@@ -400,8 +458,14 @@ mod tests {
 
     /// Runs `hook` (made to go back to the `ret` it is given) as the title
     /// would: `xmm0`, `xmm1` and `rsi` set, and the zero flag set or not
-    /// before it. Whether the zero flag was set after.
-    fn run(hook: impl Fn(usize) -> Vec<u8>, xmm0: f32, xmm1: f32, rsi: usize, zero: bool) -> bool {
+    /// before it. Whether the zero flag was set after, and `xmm0` after.
+    fn run(
+        hook: impl Fn(usize) -> Vec<u8>,
+        xmm0: f32,
+        xmm1: f32,
+        rsi: usize,
+        zero: bool,
+    ) -> (bool, f32) {
         // SAFETY: executable memory of our own for the hook, a `ret` it goes
         // back to, and a caller that sets rsi and the zero flag around it.
         unsafe {
@@ -413,18 +477,22 @@ mod tests {
             assert!(hook.len() < 0x700);
             std::ptr::copy_nonoverlapping(hook.as_ptr(), code.add(0x100), hook.len());
             // push rsi; mov rsi, r8; cmp r9, 0; mov rax, hook; call rax;
-            // setz al; movzx eax, al; pop rsi; ret
+            // setz al; movzx eax, al; vmovd ecx, xmm0; shl rcx, 32;
+            // or rax, rcx; pop rsi; ret
             let mut caller = vec![0x56, 0x4C, 0x89, 0xC6, 0x49, 0x83, 0xF9, 0x00, 0x48, 0xB8];
             caller.extend_from_slice(&((base + 0x100) as u64).to_le_bytes());
-            caller.extend_from_slice(&[0xFF, 0xD0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0x5E, 0xC3]);
+            caller.extend_from_slice(&[
+                0xFF, 0xD0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC5, 0xF9, 0x7E, 0xC1, 0x48, 0xC1,
+                0xE1, 0x20, 0x48, 0x09, 0xC8, 0x5E, 0xC3,
+            ]);
             std::ptr::copy_nonoverlapping(caller.as_ptr(), code, caller.len());
             let call = std::mem::transmute::<
                 *mut u8,
-                extern "system" fn(f32, f32, usize, usize) -> u32,
+                extern "system" fn(f32, f32, usize, usize) -> u64,
             >(code);
-            let zero_after = call(xmm0, xmm1, rsi, usize::from(!zero));
+            let after = call(xmm0, xmm1, rsi, usize::from(!zero));
             VirtualFree(code, 0, 0x8000);
-            zero_after != 0
+            (after & 1 != 0, f32::from_bits((after >> 32) as u32))
         }
     }
 
@@ -441,7 +509,7 @@ mod tests {
         let p = page.as_mut_ptr() as usize;
         let s = &mut speed as *mut f32 as usize;
         let f = &fastest as *const u32 as usize;
-        let zero = run(|back| opens(p, s, f, back), 0.0, 0.0, 0, fastest != 0);
+        let (zero, _) = run(|back| opens(p, s, f, back), 0.0, 0.0, 0, fastest != 0);
         (speed, zero)
     }
 
@@ -452,7 +520,7 @@ mod tests {
         let mut stored = f32::NAN;
         let p = page.as_mut_ptr() as usize;
         let s = &mut stored as *mut f32 as usize;
-        let zero = run(
+        let (zero, _) = run(
             |back| eases(p, s, back),
             along,
             to,
@@ -460,6 +528,36 @@ mod tests {
             zero,
         );
         (stored, zero)
+    }
+
+    /// A script asking for `value`: what was stored, what the title goes on
+    /// with in `xmm0`, and the zero flag after, for the title's flag
+    /// `fastest`.
+    fn script(page: &mut [u8], value: f32, fastest: u32) -> (f32, f32, bool) {
+        let mut stored = f32::NAN;
+        let p = page.as_mut_ptr() as usize;
+        let s = &mut stored as *mut f32 as usize;
+        let f = &fastest as *const u32 as usize;
+        let (zero, xmm0) = run(|back| scripts(p, s, f, back), value, 0.0, 0, fastest != 0);
+        (stored, xmm0, zero)
+    }
+
+    #[test]
+    fn scripts_keep_time_at_full_speed_only_when_asked() {
+        let mut page = page();
+        // Offline: as the script asked, and the title's compare.
+        assert_eq!(script(&mut page, 0.1, 0), (0.1, 0.1, true));
+        assert_eq!(script(&mut page, 0.1, 1), (0.1, 0.1, false));
+        assert_eq!(page[KEPT_OFF], 0);
+        page[KEEP] = 1;
+        // Online: 1.0, stored and gone on with, counted, the same compare.
+        assert_eq!(script(&mut page, 0.1, 0), (1.0, 1.0, true));
+        assert_eq!(script(&mut page, 0.0, 3), (1.0, 1.0, false));
+        assert_eq!(page[KEPT_OFF], 2);
+        // Full speed or faster: as asked, not counted.
+        assert_eq!(script(&mut page, 1.0, 0), (1.0, 1.0, true));
+        assert_eq!(script(&mut page, 2.0, 0), (2.0, 2.0, true));
+        assert_eq!(page[KEPT_OFF], 2);
     }
 
     #[test]
@@ -515,6 +613,13 @@ mod tests {
             "vmovss [rip+...], xmm1"
         );
         assert_eq!(rel(EASES_AT, 22, &EASES_EXPECT[18..22]), SPEED);
+        assert_eq!(
+            &SCRIPTS_EXPECT[..4],
+            &[0xC5, 0xFA, 0x11, 0x05],
+            "vmovss [rip+...], xmm0"
+        );
+        assert_eq!(rel(SCRIPTS_AT, 8, &SCRIPTS_EXPECT[4..8]), SCRIPT_SPEED);
+        assert_eq!(rel(SCRIPTS_AT, 15, &SCRIPTS_EXPECT[10..14]), FASTEST_WINS);
         for site in sites(0x1_4000_0000) {
             assert!(
                 site.expect.len() >= 14,

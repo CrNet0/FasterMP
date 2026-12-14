@@ -66,10 +66,11 @@ a preference to stop voice altogether; `voice on` restores it.
   behind your car, so a race goes on. Your own cinematic view (the
   cinematic camera button) still works. Offline and in Story Mode the crash
   camera shows as before.
-- On a server, holding down on the D-pad (the quick menu for the cinematic
-  view, markers and the camera) doesn't slow time: the world, and every
-  other player, keep moving at full speed. Offline and in Story Mode it
-  slows time as before.
+- On a server, the game doesn't slow time: not while you hold down on the
+  D-pad (the quick menu for the cinematic view, markers and the camera) or
+  right on the D-pad, and not when a game script asks for slow motion. The
+  world, and every other player, keep moving at full speed. Offline and in
+  Story Mode time slows as before.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
   garments. SixM reads the clothing you wear and sends changes to other
