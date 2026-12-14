@@ -427,6 +427,8 @@ impl Organizers {
         None
     }
 
+    /// Every organizer given up. Those who have stood their time go now:
+    /// sixm unloading (as on every update) has no next tick to do it.
     pub(crate) fn clear(&mut self, m: &Mod) {
         for o in std::mem::take(&mut self.list) {
             if let Some(orphan) = o.take_away(m) {
@@ -434,6 +436,7 @@ impl Organizers {
             }
         }
         self.pressed = None;
+        self.orphans(m);
     }
 
     pub(crate) fn report(&self) -> String {

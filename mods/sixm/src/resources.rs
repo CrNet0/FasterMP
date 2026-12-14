@@ -279,6 +279,12 @@ impl Shared {
         self.capture.contains_key(owner) || self.text.contains_key(owner)
     }
 
+    /// Whether a resource other than `owner` holds the keys or a text box
+    /// (a panel of its own open, say over the game's menu).
+    fn others_hold(&self, owner: &str) -> bool {
+        self.capture.keys().chain(self.text.keys()).any(|o| o != owner)
+    }
+
     /// Whether `owner` holds the keys under a resource that took them since.
     fn covered(&self, owner: &str) -> bool {
         let live: Vec<&String> = self.held.iter().filter(|o| self.holding(o)).collect();
@@ -812,6 +818,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             // The menu's buttons are the game's: while chat or another of
             // sixm's pages has the keyboard, what is typed there is not for it.
             let elsewhere = s.text_switched
+                || s.others_hold(crate::race::RESOURCE)
                 || s.typist().is_some_and(|t| t != crate::race::RESOURCE)
                 || s.covered(crate::race::RESOURCE)
                 || crate::console::is_open()
@@ -1240,6 +1247,7 @@ impl Runtime {
             s.race_organizer_words = None;
             s.race_organizer_pressed = None;
             s.race_organizer_states.clear();
+            s.race_menu_pressed = None;
             s.race_seat = None;
             s.race_ghost = None;
             s.race_ghost_only = None;
@@ -1669,6 +1677,7 @@ impl Runtime {
                 if sh.race_organizers != want {
                     sh.race_organizer_pressed = None;
                     sh.race_organizer_states.clear();
+                    sh.race_menu_pressed = None;
                 }
                 sh.race_organizers = want;
                 Ok(true)
@@ -2132,6 +2141,19 @@ impl Runtime {
 
 #[cfg(test)]
 mod input_tests {
+    #[test]
+    fn the_games_menu_counts_no_key_another_resource_holds() {
+        let mut s = super::Shared::default();
+        assert!(!s.others_hold("race"));
+        s.capture.insert("race".into(), super::Claim::default());
+        assert!(!s.others_hold("race"), "its own hold is no one else's");
+        s.capture.insert("pedpicker".into(), super::Claim::default());
+        assert!(s.others_hold("race"), "a panel over the menu has the keys");
+        s.capture.clear();
+        s.text.insert("chat".into(), super::Claim::default());
+        assert!(s.others_hold("race"));
+    }
+
     #[test]
     fn movement_never_crosses_lives_or_connections() {
         let mut rt = super::Runtime::default();
