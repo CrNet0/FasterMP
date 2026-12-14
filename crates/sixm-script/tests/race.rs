@@ -933,3 +933,55 @@ fn an_older_client_races_without_map_marks() {
         json!([["race:hit", 1, 2]])
     );
 }
+
+#[test]
+fn the_client_browses_an_organizers_races_in_the_games_own_menu() {
+    let vm = client_with(
+        true,
+        "organizers, keys, captured, menus, lit = {}, {}, false, {}, {}
+        race.organizers = function(l) table.insert(organizers, l) return true end
+        race.menu = function(rows, hl) table.insert(menus, {rows = rows, hl = hl}) return true end
+        race.menu_highlight = function(n) table.insert(lit, n) return true end
+        race.menu_ok = function() return true end
+        input.pressed = function(k) return keys[k] == true end
+        input.capture = function(on) captured = on end",
+    );
+    tell(
+        &vm,
+        "race:starts",
+        &[
+            json!([
+                {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90},
+                    "checkpoints": 3, "car": "tulip"},
+                {"name": "docks", "x": 0, "y": 60, "z": 0, "organizer": {"x": 7, "y": 51, "z": 0, "heading": 0},
+                    "checkpoints": 5}
+            ]),
+            json!(false),
+        ],
+    );
+    vm.load("p", "pos = {x=6, y=48, z=0}").unwrap();
+    frame(&vm, 2.0);
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 3.0);
+    vm.load("p", "keys.e = false").unwrap();
+    frame(&vm, 3.1);
+    // The races in the game's menu, once; the card beside it has the chosen one's details.
+    assert_eq!(vm.eval("return menus").unwrap(), json!([{"rows": ["airport", "docks"], "hl": 1}]));
+    let rows = "local out = {} for i, r in hud do local line = '' for _, s in r.spans do line ..= s[2] end out[i] = line end return out";
+    assert_eq!(
+        vm.eval(rows).unwrap(),
+        json!(["airport", "Checkpoints3", "Cartulip", "", "E to start it", "Up/Down to choose, Esc to leave"])
+    );
+    // Down moves the game's highlight, not the rows.
+    vm.load("p", "keys.down = true").unwrap();
+    frame(&vm, 3.5);
+    vm.load("p", "keys.down = false").unwrap();
+    frame(&vm, 3.6);
+    assert_eq!(vm.eval("return {#menus, lit}").unwrap(), json!([1, [2]]));
+    assert_eq!(vm.eval("return hud[1].spans[1][2]").unwrap(), json!("docks"));
+    // E starts it and closes the menu.
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "docks"]]));
+    assert_eq!(vm.eval("return {#menus, menus[2].rows == nil, captured}").unwrap(), json!([2, true, false]));
+}

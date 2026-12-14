@@ -113,6 +113,7 @@ commands you don't understand.
 | `outfit` | `[numeric-player-id]` | Inspect clothing data, not change clothes. |
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `blipstyle` | `<style>[:<sprite>] ...`, `clear`, `remove <handle> ...`, `list [n]`, `dump <handle>` | For testing: make blips of a style (a name or `0x` hash, with a sprite after a colon) ahead of you, or list the game's blips nearest you with their style and sprite. |
+| `listmenu` | `<row> \| <row> ...`, `hl <n>`, `close` | For testing: the game's own list menu with these rows (up to 12) in mid-screen; `hl` moves its highlight (from 0). |
 | `notice` | `<big\|toast\|tip\|card\|banner> <title> [\| line]` | For testing: post one of the game's own HUD notices. |
 | `marker` | `<0\|1\|2\|3\|5> [<offset><type>=<value> ...]`, `clear`, `models` | For testing: make one of the game's script markers 8 m ahead (kind 2 is the race checkpoint, kind 0 one of the game's marker models; see `docs/dev/races.md`), remove those made, or list the marker models. A vector field takes `x,y,z`, `here` or `here+dx,dy,dz`. |
 | `resources` | none | Inspect client resources. |

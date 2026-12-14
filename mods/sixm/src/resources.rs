@@ -168,6 +168,13 @@ fn menu_rows_are_scoped_and_expire() {
 }
 
 /// What a resource's functions share with the runtime (not the VMs).
+/// A `race.menu` call, applied on the game's thread.
+enum MenuAsk {
+    Open(Vec<String>, usize),
+    Highlight(usize),
+    Close,
+}
+
 #[derive(Default)]
 struct Shared {
     menu: MenuPages,
@@ -208,6 +215,9 @@ struct Shared {
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
     race_hold: Option<bool>,
+    /// `race.menu` calls since the last frame, and whether the last open failed.
+    race_menu: Vec<MenuAsk>,
+    race_menu_failed: bool,
     /// `race.respawn(point, now)`, to hand the race's car; and its resets so
     /// far (done, wrecked) for `race.resets()`.
     race_respawn: Option<(Option<([f32; 3], f32)>, bool)>,
@@ -702,6 +712,18 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
+            for ask in std::mem::take(&mut s.race_menu) {
+                match ask {
+                    MenuAsk::Open(rows, hl) => {
+                        if let Err(e) = crate::list_menu::open(m, &rows, hl, None) {
+                            m.log(&format!("race: the game's list menu did not open: {e}"));
+                            s.race_menu_failed = true;
+                        }
+                    }
+                    MenuAsk::Highlight(row) => crate::list_menu::highlight(m, row),
+                    MenuAsk::Close => crate::list_menu::close(m),
+                }
+            }
             if let Some((at, now)) = s.race_respawn.take() { rt.race_car.respawn(at, now); }
             rt.race_car.tick(m, s.view.as_ref());
             s.race_resets = rt.race_car.resets();
@@ -767,6 +789,7 @@ pub fn stop_all(m: &Mod) {
         rt.race_marks.clear(m);
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
+        crate::list_menu::close(m);
         crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
         rt.wanted.clear();
@@ -1075,6 +1098,8 @@ impl Runtime {
             s.race_ghost = None;
             s.race_hold = None;
             s.race_respawn = None;
+            s.race_menu.clear();
+            crate::list_menu::close(m);
             crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
             self.race_organizers.clear(m);
@@ -1469,6 +1494,36 @@ impl Runtime {
                 if !supported { return Ok(false); }
                 shared.borrow_mut().race_organizers = want;
                 Ok(true)
+            })?;
+            // `race.menu({row, ...}, highlight)`: the game's own list menu
+            // with these rows (at most 12), the highlight from 1; nil closes
+            // it. False when this build cannot show it, or an open failed
+            // (then the caller draws its own).
+            let shared = self.shared.clone();
+            vm.function("race", "menu", move |_, (rows, hl): (Option<Vec<String>>, Option<usize>)| {
+                let mut s = shared.borrow_mut();
+                if !crate::list_menu::supported() || s.race_menu_failed {
+                    return Ok(false);
+                }
+                s.race_menu.push(match rows {
+                    Some(rows) if !rows.is_empty() && rows.len() <= crate::list_menu::MOST_ROWS => {
+                        MenuAsk::Open(rows, hl.unwrap_or(1).saturating_sub(1))
+                    }
+                    Some(_) => return Ok(false),
+                    None => MenuAsk::Close,
+                });
+                Ok(true)
+            })?;
+            // `race.menu_ok()`: false once an open of the game's menu failed.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_ok", move |_, ()| Ok(!shared.borrow().race_menu_failed))?;
+            // `race.menu_highlight(row)`: moves the open menu's highlight
+            // (from 1).
+            let shared = self.shared.clone();
+            vm.function("race", "menu_highlight", move |_, row: usize| {
+                let mut s = shared.borrow_mut();
+                s.race_menu.push(MenuAsk::Highlight(row.saturating_sub(1)));
+                Ok(!s.race_menu_failed)
             })?;
             // `race.seat(object)`: put the player in that shared car (the
             // race's) once it is here; nil forgets it.

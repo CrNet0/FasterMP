@@ -274,6 +274,7 @@ end
 -- Stops browsing an organizer's races, giving the game its keys back.
 local function stop_browsing()
     if browsing then
+        if browsing.shown then pcall(race.menu, nil) end
         browsing = nil
         input.capture(false)
     end
@@ -333,13 +334,33 @@ local function browse(desk)
     b.pick = math.clamp(b.pick, 1, count)
     local chosen = desk.races[b.pick]
     local verb = verb_for(chosen.name)
-    local rows = {{band = "title", spans = {{0, "Race organizer", "heading"}}}}
-    for i, s in desk.races do
-        local open = if lobby == s.name then "open" else ""
-        table.insert(rows, {spans = {{0, (if i == b.pick then "> " else "  ") .. s.name, if i == b.pick then "accent" else "value"},
-            {24, open, "dim"}}})
+    -- The races in the game's own list menu where this build has it, with
+    -- the chosen one's details beside it; else all of it in the panel.
+    if not b.panel and type(race.menu) == "function" and count <= 12 then
+        local names = {}
+        for _, s in desk.races do
+            table.insert(names, if lobby == s.name then s.name .. " (open)" else s.name)
+        end
+        local shown = table.concat(names, "\n")
+        if shown ~= b.shown then
+            if race.menu(names, b.pick) then b.shown, b.lit = shown, b.pick else b.panel = true end
+        elseif b.pick ~= b.lit then
+            race.menu_highlight(b.pick)
+            b.lit = b.pick
+        end
+        if type(race.menu_ok) == "function" and not race.menu_ok() then
+            b.panel, b.shown = true, nil
+        end
     end
-    table.insert(rows, {spans = {{0, "", "dim"}}})
+    local rows = {{band = "title", spans = {{0, if b.shown then chosen.name else "Race organizer", "heading"}}}}
+    if not b.shown then
+        for i, s in desk.races do
+            local open = if lobby == s.name then "open" else ""
+            table.insert(rows, {spans = {{0, (if i == b.pick then "> " else "  ") .. s.name, if i == b.pick then "accent" else "value"},
+                {24, open, "dim"}}})
+        end
+        table.insert(rows, {spans = {{0, "", "dim"}}})
+    end
     table.insert(rows, {spans = {{0, "Checkpoints", "dim"}, {14, tostring(chosen.checkpoints or "?"), "value"}}})
     if chosen.car then table.insert(rows, {spans = {{0, "Car", "dim"}, {14, chosen.car, "value"}}}) end
     if chosen.time then

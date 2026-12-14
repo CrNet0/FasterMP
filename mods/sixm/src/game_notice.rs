@@ -36,9 +36,9 @@ const MOST_SECONDS: f32 = 30.0;
 const MOST_TEXT: usize = 200;
 
 /// A function of the title, and the bytes it starts with (`None`: any).
-struct Code {
-    rva: usize,
-    bytes: &'static str,
+pub(crate) struct Code {
+    pub(crate) rva: usize,
+    pub(crate) bytes: &'static str,
 }
 
 const MANAGER: Code = Code { rva: 0x139_0610, bytes: "48 8B 05 ?? ?? ?? ?? C3" };
@@ -137,7 +137,7 @@ fn runs(pattern: &str) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
-fn holds(code: &Code) -> bool {
+pub(crate) fn holds(code: &Code) -> bool {
     let runs = runs(code.bytes);
     !runs.is_empty() && runs.iter().all(|(off, bytes)| crate::pool::matches_code(code.rva + off, bytes))
 }
