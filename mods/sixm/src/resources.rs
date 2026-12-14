@@ -218,6 +218,12 @@ struct Shared {
     /// `race.menu` calls since the last frame, and whether the last open failed.
     race_menu: Vec<MenuAsk>,
     race_menu_failed: bool,
+    /// The organizer focused on (from 1), the prompt asked for, and the
+    /// presses of it and of the menu's buttons since the script last looked.
+    race_focus: Option<usize>,
+    race_prompt: Option<Option<(String, u32)>>,
+    race_prompt_pressed: bool,
+    race_menu_pressed: Option<&'static str>,
     /// `race.respawn(point, now)`, to hand the race's car; and its resets so
     /// far (done, wrecked) for `race.resets()`.
     race_respawn: Option<(Option<([f32; 3], f32)>, bool)>,
@@ -526,6 +532,10 @@ struct Runtime {
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
     race_organizers: crate::race_organizers::Organizers,
+    /// The game prompt shown for the race resource (handle, words), and how
+    /// the focused organizer was last seen.
+    race_prompt: Option<(i32, (String, u32))>,
+    race_focus_how: Option<&'static str>,
     race_car: crate::race::RaceCar,
     /// The last game notice each resource posted of each kind: a new one
     /// takes its place.
@@ -712,6 +722,35 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
+            let focus = rt.race_organizers.focused(m);
+            if focus.map(|f| f.1) != rt.race_focus_how {
+                if let Some((i, how)) = focus {
+                    m.log(&format!("race: focused on organizer {} ({how})", i + 1));
+                }
+                rt.race_focus_how = focus.map(|f| f.1);
+            }
+            s.race_focus = focus.map(|f| f.0 + 1);
+            if let Some(want) = s.race_prompt.take()
+                && want.as_ref() != rt.race_prompt.as_ref().map(|p| &p.1)
+            {
+                if let Some((h, _)) = rt.race_prompt.take() {
+                    crate::game_prompt::delete(m, h);
+                }
+                if let Some((words, action)) = want {
+                    match crate::game_prompt::create(m, &words, action) {
+                        Some(h) => rt.race_prompt = Some((h, (words, action))),
+                        None => m.log("race: the game's prompt could not be made"),
+                    }
+                }
+            }
+            if let Some((h, _)) = rt.race_prompt
+                && crate::game_prompt::pressed(m, h)
+            {
+                s.race_prompt_pressed = true;
+            }
+            if let Some(b) = crate::list_menu::pressed(m) {
+                s.race_menu_pressed = Some(b);
+            }
             for ask in std::mem::take(&mut s.race_menu) {
                 match ask {
                     MenuAsk::Open(rows, hl) => {
@@ -790,6 +829,9 @@ pub fn stop_all(m: &Mod) {
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
         crate::list_menu::close(m);
+        if let Some((h, _)) = rt.race_prompt.take() {
+            crate::game_prompt::delete(m, h);
+        }
         crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
         rt.wanted.clear();
@@ -1100,6 +1142,11 @@ impl Runtime {
             s.race_respawn = None;
             s.race_menu.clear();
             crate::list_menu::close(m);
+            s.race_prompt = None;
+            s.race_focus = None;
+            if let Some((h, _)) = self.race_prompt.take() {
+                crate::game_prompt::delete(m, h);
+            }
             crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
             self.race_organizers.clear(m);
@@ -1514,6 +1561,36 @@ impl Runtime {
                 });
                 Ok(true)
             })?;
+            // `race.focused()`: the organizer the player is focused on (its
+            // place in `race.organizers`' list, from 1), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "focused", move |_, ()| Ok(shared.borrow().race_focus))?;
+            // `race.prompt(words, button)`: the game's own prompt with these
+            // words, on its "use" button or (`"focus"`) the one that focuses
+            // on a person; nil takes it down. False where this build cannot
+            // show one.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt", move |_, (words, button): (Option<String>, Option<String>)| {
+                if !crate::game_prompt::supported() {
+                    return Ok(false);
+                }
+                let action = match button.as_deref() {
+                    None | Some("use") => crate::game_prompt::USE,
+                    Some("focus") => crate::game_prompt::FOCUS,
+                    Some(_) => return Err(mlua::Error::runtime("race.prompt: button is \"use\" or \"focus\"")),
+                };
+                shared.borrow_mut().race_prompt = Some(words.filter(|w| !w.trim().is_empty()).map(|w| (w, action)));
+                Ok(true)
+            })?;
+            // `race.prompt_pressed()`: whether the prompt's button went down
+            // since the last call.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt_pressed", move |_, ()| Ok(std::mem::take(&mut shared.borrow_mut().race_prompt_pressed)))?;
+            // `race.menu_pressed()`: the game's menu button pressed since the
+            // last call while the menu is open ("up", "down", "accept",
+            // "back"), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_pressed", move |_, ()| Ok(shared.borrow_mut().race_menu_pressed.take()))?;
             // `race.menu_ok()`: false once an open of the game's menu failed.
             let shared = self.shared.clone();
             vm.function("race", "menu_ok", move |_, ()| Ok(!shared.borrow().race_menu_failed))?;

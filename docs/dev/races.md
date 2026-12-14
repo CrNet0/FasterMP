@@ -61,9 +61,11 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    (a script's ped, which the shared population leaves alone), frees it to settle, then freezes it,
    unhurt and deaf to the world; it goes past 160 m. Within 3 m, E browses that organizer's races
    (the game gets no keys meanwhile): Up/Down choose, E starts or joins the one chosen, Esc leaves.
-   The races are in the game's own list menu (`race.menu`, up to 12), with the chosen one's details
-   in the panel beside it; where the host cannot show that menu, or it fails to open, all of it is in
-   the panel.
+   Where the host has the game's prompts and list menu (`race.prompt`, `race.focused`, `race.menu`), it
+   goes as with the game's own people instead: near them, the game's prompt to focus on them (the aim
+   button); focused, "Browse races" on its use button, which opens their races in the game's list menu
+   (up to 12), chosen with its menu buttons (or the arrows, Enter and Esc), the chosen one's details in
+   the game's tip. The game keeps its keys. Where any of that is missing or fails, it is sixm's panel.
    Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
    the server checks the sender is within 70 m of that start by its own position (10 m and the usual
    60 m of slack), that no other race is on, and opens it. It tells everyone in chat, and again 15 s
@@ -233,7 +235,7 @@ the spawn message every build already reads.
 | With it | Older | The script runs; no map markers. It still races, with the distance in the panel. |
 | With it | Without `race.organizers` | No organizers: E at the start line opens the race. The extra fields in `race:starts` are ignored. |
 | Older than organizers | With `race.organizers` | No `organizer` in the starts: nobody stands anywhere, and E at the start line opens the race as before. |
-| With it | Without `race.menu` | The organizer's races are listed in the panel, chosen with Up/Down. |
+| With it | Without `race.menu` or `race.prompt` | The organizer is talked to through sixm's panel: E near them, Up/Down to choose. |
 | With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
 | With it | Without `race.hud` (or not drawing with egui) | The text panel through the race: time, checkpoints, the distance to the next one, the standings. |
 

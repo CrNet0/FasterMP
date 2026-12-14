@@ -985,3 +985,65 @@ fn the_client_browses_an_organizers_races_in_the_games_own_menu() {
     assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "docks"]]));
     assert_eq!(vm.eval("return {#menus, menus[2].rows == nil, captured}").unwrap(), json!([2, true, false]));
 }
+
+#[test]
+fn the_client_talks_to_an_organizer_the_games_way() {
+    let vm = client_with(
+        true,
+        "organizers, keys, captured, menus, lit, prompts, tips = {}, {}, false, {}, {}, {}, {}
+        focus, hit, button = nil, false, nil
+        race.organizers = function(l) table.insert(organizers, l) return true end
+        race.menu = function(rows, hl) table.insert(menus, {rows = rows, hl = hl}) return true end
+        race.menu_highlight = function(n) table.insert(lit, n) return true end
+        race.menu_ok = function() return true end
+        race.focused = function() return focus end
+        race.prompt = function(w, b) table.insert(prompts, {w or false, b or false}) return true end
+        race.prompt_pressed = function() local h = hit hit = false return h end
+        race.menu_pressed = function() local b = button button = nil return b end
+        ui.game_notice = function(kind, title, line) table.insert(tips, {kind, title, line or false}) return true end
+        input.pressed = function(k) return keys[k] == true end
+        input.capture = function(on) captured = on end",
+    );
+    tell(
+        &vm,
+        "race:starts",
+        &[
+            json!([
+                {"name": "airport", "x": 0, "y": 50, "z": 0, "organizer": {"x": 6, "y": 50, "z": 0, "heading": 90},
+                    "checkpoints": 3, "car": "tulip"},
+                {"name": "docks", "x": 0, "y": 60, "z": 0, "organizer": {"x": 7, "y": 51, "z": 0, "heading": 0},
+                    "checkpoints": 5, "car": "98616824b640027a"}
+            ]),
+            json!(false),
+        ],
+    );
+    // Near: the game's prompt to focus on them, and none of sixm's panel.
+    vm.load("p", "pos = {x=6, y=48, z=0}").unwrap();
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return {prompts, hud == nil}").unwrap(), json!([[["Race organizer", "focus"]], true]));
+    // E does nothing until they are focused on; focused, the prompt is to browse.
+    vm.load("p", "keys.e = true").unwrap();
+    frame(&vm, 2.5);
+    vm.load("p", "keys.e = false focus = 1").unwrap();
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return {#menus, prompts[#prompts]}").unwrap(), json!([0, ["Browse races", false]]));
+    // Its button opens their races in the game's menu, the details in its tip; the game keeps its keys.
+    vm.load("p", "hit = true").unwrap();
+    frame(&vm, 3.2);
+    frame(&vm, 3.3);
+    assert_eq!(vm.eval("return {menus[1].rows, prompts[#prompts][1], captured}").unwrap(), json!([["airport", "docks"], false, false]));
+    assert_eq!(vm.eval("return tips[#tips]").unwrap(), json!(["tip", "airport", "3 checkpoints · tulip"]));
+    // The game's down button moves the highlight; a car known only by its hash is left out.
+    vm.load("p", "button = 'down'").unwrap();
+    frame(&vm, 3.5);
+    assert_eq!(vm.eval("return {lit, tips[#tips]}").unwrap(), json!([[2], ["tip", "docks", "5 checkpoints"]]));
+    // Accept starts it, closing the menu and the tip.
+    vm.load("p", "button = 'accept'").unwrap();
+    frame(&vm, 4.0);
+    assert_eq!(vm.eval("return emitted").unwrap(), json!([["race:open", "docks"]]));
+    assert_eq!(vm.eval("return {menus[#menus].rows == nil, tips[#tips]}").unwrap(), json!([true, ["tip", "", false]]));
+    // Walking away takes the prompt down.
+    vm.load("p", "pos = {x=60, y=48, z=0}").unwrap();
+    frame(&vm, 5.0);
+    assert_eq!(vm.eval("return prompts[#prompts]").unwrap(), json!([false, false]));
+}

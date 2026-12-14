@@ -271,17 +271,65 @@ local function respawn(r, now)
     end
 end
 
+-- A host with the game's own prompts, focus and list menu: the organizer is
+-- talked to as the game's people are. Off for good once any of it fails.
+local native_failed = false
+local function natively()
+    return organizing and not native_failed and type(race.focused) == "function" and type(race.prompt) == "function"
+        and type(race.prompt_pressed) == "function" and type(race.menu) == "function"
+        and type(race.menu_pressed) == "function" and type(race.menu_ok) == "function" and race.menu_ok()
+end
+
+-- The game prompt asked for ("words|button"), set only when it changes.
+local prompting = nil
+local function game_prompt(words, button)
+    local key = if words then words .. "|" .. (button or "use") else nil
+    if key == prompting then return true end
+    local ok, done = pcall(race.prompt, words, button)
+    if ok and done then
+        prompting = key
+        return true
+    end
+    native_failed = true
+    return false
+end
+
+-- The chosen race's details in the game's tip, posted when they change.
+local tipped = nil
+local function tip(chosen, verb)
+    local parts = {}
+    if chosen.checkpoints then table.insert(parts, chosen.checkpoints .. " checkpoints") end
+    if chosen.car and not string.match(chosen.car, "^%x+$") then table.insert(parts, chosen.car) end
+    if chosen.time then table.insert(parts, chosen.time .. (if chosen.weather then ", " .. chosen.weather else "")) end
+    if chosen.ghost then table.insert(parts, "no collisions") end
+    if not verb then table.insert(parts, "another race is on") end
+    local line = table.concat(parts, " · ")
+    if tipped == chosen.name .. line then return end
+    tipped = chosen.name .. line
+    if notices then pcall(ui.game_notice, "tip", chosen.name, line, 30) end
+end
+
 -- Stops browsing an organizer's races, giving the game its keys back.
 local function stop_browsing()
     if browsing then
         if browsing.shown then pcall(race.menu, nil) end
+        if tipped then
+            tipped = nil
+            if notices then pcall(ui.game_notice, "tip", "", nil) end
+        end
+        if not browsing.native then input.capture(false) end
         browsing = nil
-        input.capture(false)
     end
 end
 
-local function clear()
+-- Away from organizers: no browsing, and no game prompt.
+local function leave_desk()
     stop_browsing()
+    if prompting then game_prompt(nil) end
+end
+
+local function clear()
+    leave_desk()
     if current then seat(nil) ghost(false) hold(false) respawn(nil) end
     current, lastCount = nil, nil
     lock_world(nil)
@@ -378,6 +426,65 @@ local function browse(desk)
     end
 end
 
+-- Talking to an organizer the game's way: their races in the game's list
+-- menu, chosen with its menu buttons (or the arrows, Enter and Esc), the
+-- chosen one's details in its tip.
+local function browse_natively(desk)
+    local b = browsing
+    local count = #desk.races
+    if count == 0 then return stop_browsing() end
+    local button = race.menu_pressed()
+    if button == "back" or pressed("escape", "b") or pressed("backspace", "b") then return stop_browsing() end
+    if button == "up" or pressed("up", "up") then b.pick = (b.pick - 2) % count + 1 end
+    if button == "down" or pressed("down", "down") then b.pick = b.pick % count + 1 end
+    b.pick = math.clamp(b.pick, 1, count)
+    local names = {}
+    for i = 1, math.min(count, 12) do
+        local s = desk.races[i]
+        table.insert(names, if lobby == s.name then s.name .. " (open)" else s.name)
+    end
+    local shown = table.concat(names, "\n")
+    if shown ~= b.shown then
+        if not race.menu(names, b.pick) then native_failed = true return stop_browsing() end
+        b.shown, b.lit = shown, b.pick
+    elseif b.pick ~= b.lit then
+        race.menu_highlight(b.pick)
+        b.lit = b.pick
+    end
+    if not race.menu_ok() then native_failed = true return stop_browsing() end
+    local chosen = desk.races[b.pick]
+    local verb = verb_for(chosen.name)
+    tip(chosen, verb)
+    if verb and now() - asked > 0.3 and (button == "accept" or pressed("return", "a")) then
+        asked = now()
+        stop_browsing()
+        net.emit("race:open", chosen.name)
+    end
+end
+
+-- At an organizer the game's way: the game's prompt to focus on them, then,
+-- focused, to browse their races.
+local function organizer_natively(at)
+    if near ~= at then ui.hide("hud") end
+    near = at
+    local hit = race.prompt_pressed()
+    if browsing then
+        game_prompt(nil)
+        return browse_natively(at)
+    end
+    local focus = race.focused()
+    local focused = focus ~= nil and desks[focus] == at
+    local was = prompting
+    if focused then game_prompt("Browse races") else game_prompt("Race organizer", "focus") end
+    if focused and hit and was == "Browse races|use" and now() - asked > 0.5 then
+        asked = now()
+        browsing = {desk = at, pick = 1, native = true}
+        for i, s in at.races do
+            if lobby == s.name then browsing.pick = i end
+        end
+    end
+end
+
 -- At an organizer, out of a race: the prompt to talk to them, then their
 -- races.
 local function organizer_prompt(pos)
@@ -391,9 +498,12 @@ local function organizer_prompt(pos)
         stop_browsing()
     end
     if not at then
+        if prompting then game_prompt(nil) end
         if near then near = nil ui.hide("hud") end
         return
     end
+    if natively() and not (browsing and not browsing.native) then return organizer_natively(at) end
+    if prompting then game_prompt(nil) end
     near = at
     if browsing then return browse(at) end
     local open = nil
@@ -529,7 +639,7 @@ net.on("race:track", function(serial, list, radius, grid, name, settings)
     if not current or current.serial ~= serial then
         current = {serial = serial, state = "lobby", next = 2, me = m and m.id}
         near = nil
-        stop_browsing()
+        leave_desk()
         -- The racers' cars are all made on one spot: ghosts until the start.
         ghost(true)
         local joined = string.format("You joined the %s race.", tostring(name))

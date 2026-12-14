@@ -131,6 +131,7 @@ mod playerblips;
 mod race;
 mod race_organizers;
 mod list_menu;
+mod game_prompt;
 mod script_markers;
 mod game_notice;
 mod unload_release;

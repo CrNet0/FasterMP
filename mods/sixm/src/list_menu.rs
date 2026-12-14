@@ -195,6 +195,24 @@ pub(crate) fn open(m: &Mod, rows: &[String], highlight: usize, at: Option<Vector
     Ok(())
 }
 
+const MENU_UP: u32 = 0x911C_B09E;
+const MENU_DOWN: u32 = 0x4403_F97F;
+const MENU_ACCEPT: u32 = 0x43DB_F61F;
+const MENU_CANCEL: u32 = 0x3085_88E6;
+
+/// The game's menu button pressed this frame while the menu is open: "up",
+/// "down", "accept" or "back".
+pub(crate) fn pressed(m: &Mod) -> Option<&'static str> {
+    if !is_open() {
+        return None;
+    }
+    let just = |a: u32| m.call(larp_mod_api::natives::IS_CONTROL_JUST_PRESSED, &Args::new().int(0).u64(u64::from(a))).is_some_and(|r| r.bool());
+    [(MENU_UP, "up"), (MENU_DOWN, "down"), (MENU_ACCEPT, "accept"), (MENU_CANCEL, "back")]
+        .into_iter()
+        .find(|&(a, _)| just(a))
+        .map(|(_, name)| name)
+}
+
 /// Moves the highlight to a row (from 0).
 pub(crate) fn highlight(m: &Mod, row: usize) {
     if is_open() {

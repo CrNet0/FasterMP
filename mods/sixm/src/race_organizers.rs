@@ -166,6 +166,37 @@ impl Organizers {
         }
     }
 
+    /// Which organizer (its place in the list asked for) the player is
+    /// focused on now, with how that was seen: the game's interaction
+    /// target, its lock-on target, or free aim.
+    pub(crate) fn focused(&self, m: &Mod) -> Option<(usize, &'static str)> {
+        let peds: Vec<(usize, Guid)> = self
+            .list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| if let State::Here { ped, .. } = o.state { Some((i, ped)) } else { None })
+            .collect();
+        if peds.is_empty() {
+            return None;
+        }
+        let mut target = [0u64; 2];
+        let interacting = m
+            .call(n::GET_PLAYER_INTERACTION_TARGET_ENTITY, &Args::new().int(0).ptr(target.as_mut_ptr()).bool(false).bool(false))
+            .is_some_and(|r| r.bool());
+        for &(i, ped) in &peds {
+            if interacting && target[0] == ped.low && target[1] == ped.high {
+                return Some((i, "interaction"));
+            }
+            if m.call(n::IS_PLAYER_TARGETTING_ENTITY, &Args::new().int(0).guid(ped).int(0)).is_some_and(|r| r.bool()) {
+                return Some((i, "target"));
+            }
+            if m.call(n::IS_PLAYER_FREE_AIMING_AT_ENTITY, &Args::new().int(0).guid(ped)).is_some_and(|r| r.bool()) {
+                return Some((i, "aim"));
+            }
+        }
+        None
+    }
+
     pub(crate) fn clear(&mut self, m: &Mod) {
         for o in self.list.drain(..) {
             take_away(m, o.state);
