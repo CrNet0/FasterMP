@@ -178,7 +178,13 @@
     }));
   }
 
+  // Once a minute, and only while somebody looks: every request counts
+  // towards the host's monthly allowance.
+  const EVERY_MS = 60_000;
+  let asked = 0;
+
   async function load() {
+    asked = Date.now();
     try {
       const r = await fetch("/api/servers", { cache: "no-store" });
       servers = (await r.json()).servers;
@@ -199,7 +205,11 @@
     });
   }
   load();
-  setInterval(load, 15000);
+  const refresh = () => {
+    if (!document.hidden && Date.now() - asked >= EVERY_MS) load();
+  };
+  setInterval(refresh, 5_000);
+  document.addEventListener("visibilitychange", refresh);
 </script>
 </body>
 </html>
