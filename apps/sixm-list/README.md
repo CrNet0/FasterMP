@@ -5,15 +5,15 @@ listings). `sixm-server --list` and the game use it by default. Redeploy with `v
 --prod` from this folder. `.env.local` here holds the project's tokens: never commit or show it.
 
 A website where sixm servers list themselves and players find and join them, plus the API both
-use. Plain files, no dependencies: `public/index.html` (the browser), `api/heartbeat.js` and
-`api/servers.js` (Vercel functions, Web `Request`/`Response`), `lib/` (checks and storage).
+use. Plain files, no dependencies: `public/index.html` (the browser), `routes/heartbeat.js` and
+`routes/servers.js` (Vercel functions, Web `Request`/`Response`), `lib/` (checks and storage).
 
 ## How it works
 
 - A server started with `sixm-server --list <site> --name "..."` sends a heartbeat every 30 s:
   its name, description, tags, players, max players, port, protocol and certificate fingerprint,
   signed (Ed25519) with the server's own key (`sixm-server.key`). Only that key can change its
-  listing. A server is dropped 2 minutes after its last heartbeat, or at once when it stops
+  listing. A server is dropped 3 minutes after its last heartbeat, or at once when it stops
   (`gone`).
 - A server is listed at the address its heartbeats come from, unless it gives
   `--public host[:port]` (a tunnel's address, such as playit.gg's).
@@ -63,6 +63,12 @@ npm test               # the API's tests
 ```
 
 In the game: `mod sixm site http://127.0.0.1:3000`, `mod sixm servers`, `mod sixm join 1`.
+
+
+The listings are answered from the function's memory (`api/[name].js` serves both `/api/servers` and
+`/api/heartbeat`, so that they share it). The database only keeps a copy, written and read at most once a
+minute. When its monthly allowance (500,000 commands on the free plan) runs out, the list goes on from memory
+and is complete again about half a minute after a new start.
 
 ## Deploy to Vercel
 

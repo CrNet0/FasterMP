@@ -1,8 +1,10 @@
 // Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
 // Where listings and rate-limit buckets live: Upstash Redis over its REST API
 // when the deployment has it (Vercel's Upstash integration sets the variables),
-// else memory (for `node dev.js`; on Vercel memory isn't shared between
-// requests, so a real deployment needs the database).
+// else memory (for `node dev.js`). A real deployment answers from memory too
+// and only copies its listings to and from the database now and then
+// (`createSyncedStore`): the free database allows 500,000 commands a month,
+// and one or more for every request used them up within days.
 
 import { DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
 
@@ -389,6 +391,20 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return { ok: true };
     },
 
+    /** The whole record of `key`, as `merge` takes it. */
+    record(key) {
+      const m = servers.get(key);
+      return m && m.until > now() ? { ...m } : null;
+    },
+
+    /** Takes another instance's record unless ours is as new. */
+    merge(key, m) {
+      if (typeof m?.value?.time !== "number" || m.value.key !== key || !(m.until > now())) return;
+      const ours = servers.get(key);
+      if (ours && ours.value.time >= m.value.time) return;
+      servers.set(key, { value: m.value, owner: String(m.owner || ""), until: m.until });
+    },
+
     async all() {
       const nowMs = now();
       const out = [];
@@ -570,7 +586,119 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
   };
 }
 
-const defaultStore = URL_ && TOKEN ? createUpstashStore({ url: URL_, token: TOKEN }) : createMemoryStore();
+/** How often an instance copies its listings to the database and reads the others'. */
+export const SYNC_EVERY_MS = 60_000;
+/** After the database failed (its monthly allowance used up, say), how long it is left alone. */
+export const SYNC_PAUSE_MS = 15 * 60_000;
+/** How long a request waits for the database at most. */
+const SYNC_WAIT_MS = 2_000;
+
+/**
+ * Answers from memory. At most once every SYNC_EVERY_MS, on a request, it
+ * writes what changed here to one hash in the database and reads the hash, so
+ * a new instance starts with the list and several agree within a minute.
+ * Without the database it goes on from memory: the list is complete again
+ * once every server has sent a heartbeat (30 s).
+ */
+export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => Date.now(), prefix = DEFAULT_PREFIX }) {
+  const baseUrl = url.replace(/\/+$/, "");
+  const hash = `${prefix}synced`;
+  const memory = createMemoryStore({ now });
+  const changed = new Set();
+  // Gone here, so a copy read back doesn't bring it back: key -> heartbeat time, until (ms).
+  const gone = new Map();
+  let next = 0;
+  let running = null;
+
+  async function copy(writes) {
+    const set = [];
+    const del = [];
+    for (const key of writes) {
+      const m = memory.record(key);
+      if (m) set.push(key, JSON.stringify(m));
+      else del.push(key);
+    }
+    const commands = [["HGETALL", hash]];
+    if (del.length) commands.unshift(["HDEL", hash, ...del]);
+    if (set.length) commands.unshift(["HSET", hash, ...set]);
+    const r = await fetchImpl(`${baseUrl}/pipeline`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(commands),
+      signal: AbortSignal.timeout(SYNC_WAIT_MS),
+    });
+    if (!r.ok) throw new Error(`database: ${r.status}`);
+    const out = await r.json();
+    for (const o of out) if (o.error) throw new Error(`database: ${o.error}`);
+    const nowMs = now();
+    for (const [key, g] of gone) if (g.until <= nowMs) gone.delete(key);
+    const flat = out[out.length - 1].result || [];
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      let m;
+      try {
+        m = JSON.parse(flat[i + 1]);
+      } catch {
+        m = null;
+      }
+      // Run out, or not ours to read: deleted with the next copy.
+      // (A while after it ran out: another instance may just be renewing it.)
+      if (!(m?.until > nowMs - 2 * SYNC_EVERY_MS)) changed.add(flat[i]);
+      else if (!(gone.get(flat[i])?.time >= m.value?.time)) memory.merge(flat[i], m);
+    }
+  }
+
+  function sync() {
+    if (running) return running;
+    if (now() < next) return null;
+    const before = new Set(changed);
+    changed.clear();
+    running = copy([...before])
+      .then(() => {
+        next = now() + SYNC_EVERY_MS;
+      })
+      .catch((e) => {
+        for (const key of before) changed.add(key);
+        next = now() + SYNC_PAUSE_MS;
+        console.error(`the list goes on from memory: ${e?.message || e}`);
+      })
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  }
+
+  return {
+    kind: "synced",
+    now,
+    async get(key) {
+      await sync();
+      return memory.get(key);
+    },
+    async put(key, value, seconds, opts) {
+      const done = await memory.put(key, value, seconds, opts);
+      if (done.ok) {
+        gone.delete(key);
+        changed.add(key);
+      }
+      return done;
+    },
+    async remove(key, opts = {}) {
+      const done = await memory.remove(key, opts);
+      if (done.ok) {
+        if (Number.isInteger(opts.beatTime)) gone.set(key, { time: opts.beatTime, until: now() + SYNC_PAUSE_MS });
+        changed.add(key);
+      }
+      return done;
+    },
+    async all() {
+      await sync();
+      return memory.all();
+    },
+    takeToken: (...args) => memory.takeToken(...args),
+  };
+}
+
+const defaultStore = URL_ && TOKEN ? createSyncedStore({ url: URL_, token: TOKEN }) : createMemoryStore();
 let active = defaultStore;
 
 export let kind = active.kind;
