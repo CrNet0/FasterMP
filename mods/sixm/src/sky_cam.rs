@@ -55,15 +55,21 @@ pub(crate) struct Hop {
 /// A long trip, and a server switch: high enough that the player is a speck
 /// far below, a whoosh leaving, a hit on each cut, the camera moving across.
 pub(crate) const LONG: Hop = Hop {
-    steps: &[45.0, 300.0, 1000.0],
+    // 550 m between 300 and 1000: a jump of 700 m was too much (2026-12-14).
+    steps: &[45.0, 300.0, 550.0, 1000.0],
     travel: Duration::from_millis(3500),
     rise: &[
         (Duration::ZERO, "In"),
         (EASE_UP.saturating_add(STEP), "Hit_1"),
         (EASE_UP.saturating_add(STEP.saturating_mul(2)), "Hit_2"),
+        (EASE_UP.saturating_add(STEP.saturating_mul(3)), "Hit_1"),
     ],
     pan: &[(Duration::ZERO, "Camera_Move")],
-    land: &[(STEP, "Hit_1"), (STEP.saturating_mul(2), "Hit_2")],
+    land: &[
+        (STEP, "Hit_1"),
+        (STEP.saturating_mul(2), "Hit_2"),
+        (STEP.saturating_mul(3), "Hit_1"),
+    ],
     still: false,
 };
 
@@ -805,10 +811,10 @@ mod tests {
         let first = shot(&LONG, &rise(), EASE_UP, 1.0);
         assert_eq!(first.pos, [10.0, 22.0, 30.0 + LONG.steps[0]]);
         assert_eq!(first.pitch, DOWN);
-        let top = shot(&LONG, &rise(), EASE_UP + STEP * 2 + STEP / 2, 1.0);
-        assert_eq!(top.pos, [10.0, 22.0, 30.0 + LONG.steps[2]]);
+        let top = shot(&LONG, &rise(), EASE_UP + STEP * 3 + STEP / 2, 1.0);
+        assert_eq!(top.pos, [10.0, 22.0, 30.0 + LONG.steps[3]]);
         assert!(
-            done(&LONG, &rise(), EASE_UP + STEP * 3) && !done(&LONG, &rise(), EASE_UP + STEP * 2)
+            done(&LONG, &rise(), EASE_UP + STEP * 4) && !done(&LONG, &rise(), EASE_UP + STEP * 3)
         );
     }
 
@@ -816,7 +822,7 @@ mod tests {
     fn the_climb_moves_smoothly_and_only_cuts_between_steps() {
         let mut last = shot(&LONG, &rise(), ms(0), 1.0);
         let mut cuts = 0;
-        for i in 1..=((EASE_UP + STEP * 3).as_millis() as u64 / 16) {
+        for i in 1..=((EASE_UP + STEP * 4).as_millis() as u64 / 16) {
             let now = shot(&LONG, &rise(), ms(i * 16), 1.0);
             let jump = (now.pos[2] - last.pos[2]).abs();
             if jump > 20.0 {
@@ -826,7 +832,7 @@ mod tests {
             }
             last = now;
         }
-        assert_eq!(cuts, 2, "one cut to each higher step");
+        assert_eq!(cuts, 3, "one cut to each higher step");
     }
 
     #[test]
@@ -839,7 +845,7 @@ mod tests {
         assert_eq!(shot(&LONG, &pan, ms(0), 1.0).pos, [10.0, 22.0, 630.0]);
         assert_eq!(
             shot(&LONG, &pan, LONG.travel, 1.0).pos,
-            [900.0, -400.0, 12.0 + LONG.steps[2]]
+            [900.0, -400.0, 12.0 + LONG.steps[3]]
         );
         assert!(done(&LONG, &pan, LONG.travel));
     }
@@ -847,18 +853,22 @@ mod tests {
     #[test]
     fn the_drop_comes_down_a_step_at_a_time_onto_the_player() {
         let land = Phase::Land { at: AT };
-        assert_eq!(shot(&LONG, &land, ms(0), 2.0).pos[2], 30.0 + LONG.steps[2]);
-        assert_eq!(shot(&LONG, &land, STEP, 2.0).pos[2], 30.0 + LONG.steps[1]);
-        let last = shot(&LONG, &land, STEP * 2 + STEP / 2, 2.0);
+        assert_eq!(shot(&LONG, &land, ms(0), 2.0).pos[2], 30.0 + LONG.steps[3]);
+        assert_eq!(shot(&LONG, &land, STEP, 2.0).pos[2], 30.0 + LONG.steps[2]);
+        assert_eq!(
+            shot(&LONG, &land, STEP * 2, 2.0).pos[2],
+            30.0 + LONG.steps[1]
+        );
+        let last = shot(&LONG, &land, STEP * 3 + STEP / 2, 2.0);
         assert!((last.pos[2] - (30.0 + LONG.steps[0] * 0.95)).abs() < 0.5);
         assert_eq!(last.heading, 2.0);
-        assert!(done(&LONG, &land, STEP * 3) && !done(&LONG, &land, STEP * 2));
+        assert!(done(&LONG, &land, STEP * 4) && !done(&LONG, &land, STEP * 3));
         assert_eq!(after(&land, last), None, "a landing hands back");
     }
 
     #[test]
     fn the_top_holds_until_told_where_to_go() {
-        let top = shot(&LONG, &rise(), EASE_UP + STEP * 3, 1.0);
+        let top = shot(&LONG, &rise(), EASE_UP + STEP * 4, 1.0);
         let hold = after(&rise(), top).unwrap();
         assert_eq!(hold, Phase::Hold { at: top.pos });
         assert!(!done(&LONG, &hold, Duration::from_secs(600)));
@@ -875,7 +885,7 @@ mod tests {
             );
         }
         // The player far below the top.
-        const { assert!(LONG.steps[2] - 600.0 >= 300.0) };
+        const { assert!(LONG.steps[3] - 600.0 >= 300.0) };
     }
 
     #[test]
@@ -885,7 +895,7 @@ mod tests {
             shot(&SHORT, &rise(), EASE_UP + STEP + STEP / 2, 1.0).pos[2],
             30.0 + top
         );
-        assert!(top < LONG.steps[2] && SHORT.travel < LONG.travel);
+        assert!(top < LONG.steps[3] && SHORT.travel < LONG.travel);
         assert!(
             done(&SHORT, &rise(), EASE_UP + STEP * 2) && !done(&LONG, &rise(), EASE_UP + STEP * 2)
         );
@@ -964,9 +974,9 @@ mod tests {
     #[test]
     fn the_player_leaves_the_start_once_the_top_step_shows() {
         let ms = Duration::from_millis;
-        // Long: the cut to 1000 m comes 1.3 s + 2 steps in, a step before the climb ends.
-        assert!(!at_top(&LONG, ms(3499)));
-        assert!(at_top(&LONG, ms(3500)));
+        // Long: the cut to 1000 m comes 1.3 s + 3 steps in, a step before the climb ends.
+        assert!(!at_top(&LONG, ms(4599)));
+        assert!(at_top(&LONG, ms(4600)));
         assert!(!at_top(&SHORT, ms(2399)));
         assert!(at_top(&SHORT, ms(2400)));
         // The still view has no climb to wait for.
@@ -1011,8 +1021,8 @@ mod tests {
 
     #[test]
     fn each_cue_is_heard_once_and_with_its_cut() {
-        let all: Vec<_> = due(&LONG, &rise(), None, EASE_UP + STEP * 3).collect();
-        assert_eq!(all, ["In", "Hit_1", "Hit_2"]);
+        let all: Vec<_> = due(&LONG, &rise(), None, EASE_UP + STEP * 4).collect();
+        assert_eq!(all, ["In", "Hit_1", "Hit_2", "Hit_1"]);
         assert_eq!(due(&LONG, &rise(), None, ms(0)).collect::<Vec<_>>(), ["In"]);
         assert_eq!(
             due(&LONG, &rise(), Some(ms(0)), EASE_UP + STEP - ms(1)).count(),
@@ -1028,8 +1038,8 @@ mod tests {
         assert!(after - before > 20.0);
         let land = Phase::Land { at: AT };
         assert_eq!(
-            due(&LONG, &land, None, STEP * 3).collect::<Vec<_>>(),
-            ["Hit_1", "Hit_2"]
+            due(&LONG, &land, None, STEP * 4).collect::<Vec<_>>(),
+            ["Hit_1", "Hit_2", "Hit_1"]
         );
         assert_eq!(
             due(&LONG, &Phase::Travel { from: AT, to: AT }, None, ms(0)).collect::<Vec<_>>(),
