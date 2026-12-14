@@ -14,31 +14,67 @@ pub(crate) fn push(delta: [f32;3]) -> Option<[f32;3]> {
     Some([x*scale,y*scale,0.0])
 }
 
+const CUE: Duration = Duration::from_millis(1500);
+const WAIT: Duration = Duration::from_millis(150);
+const BLAME: Duration = Duration::from_millis(250);
+
 #[derive(Default,Debug)]
 pub(crate) struct Observation {
-    previous: Option<(Guid, u64, Instant, Vector3, bool)>,
+    previous: Option<(Guid, Guid, u64, Instant, Vector3, bool)>,
+    confirmed: Option<Instant>,
 }
 
 impl Observation {
-    pub(crate) fn sample(&mut self, m:&Mod, ped:Guid, action:Option<u64>, eligible:bool) -> Option<[f32;3]> {
-        let before = self.previous.take();
+    // Life changes discard the entire Observation in puppets. A new,
+    // incompatible loss invalidates attribution even within the same move.
+    pub(crate) fn sample(&mut self, m: &Mod, ped: Guid, action: Option<u64>,
+        aim: Option<(Guid, Guid)>, eligible: bool, blame: Option<Option<bool>>) -> Option<[f32;3]>
+    {
+        let old = std::mem::take(self);
         let id = action.filter(|_| eligible)?;
-        let me = game::player_ped(m)?;
-        if world::melee_target(m,me) != Some(ped)
-            || world::is_falling(m,ped) || world::is_in_air(m,ped) { return None; }
+        let (me, target) = aim?;
+        if target != ped || world::is_falling(m,ped) || world::is_in_air(m,ped) { return None; }
         let velocity = world::velocity_read(m,ped)?;
         let down = world::is_ragdoll(m,ped);
-        self.previous = Some((ped,id,Instant::now(),velocity,down));
-        let (body, prior, time, v, was_down) = before?;
-        if body!=ped || prior!=id || time.elapsed()>Duration::from_millis(150) || was_down || !down
-            || !world::damaged_by(m,ped,me) { return None; }
+        self.observe(old, me, ped, id, Instant::now(), velocity, down, blame)
+    }
+
+    fn observe(&mut self, old: Self, me: Guid, ped: Guid, id: u64, now: Instant,
+        velocity: Vector3, down: bool, blame: Option<Option<bool>>) -> Option<[f32;3]>
+    {
+        self.previous = Some((me, ped, id, now, velocity, down));
+        let prior = old.previous.filter(|&(actor,body,serial,time,_,_)|
+            (actor,body,serial) == (me,ped,id) && now.saturating_duration_since(time) <= WAIT);
+        self.confirmed = match blame {
+            Some(Some(false)) => Some(now),
+            Some(_) => None,
+            None => prior.as_ref().and(old.confirmed)
+                .filter(|&at| now.saturating_duration_since(at) <= BLAME),
+        };
+        let (_,_,_,_,v,was_down) = prior?;
+        if !down { return None; }
+        self.confirmed.take()?;
+        if was_down { return None; }
         push([velocity.x-v.x,velocity.y-v.y,velocity.z-v.z])
     }
 }
 
+#[derive(Clone,Copy)]
+pub(super) struct Check {
+    ped: Guid,
+    actor: Guid,
+    from: u32,
+    cue: Instant,
+    received: Instant,
+    contact: Vector3,
+    delta: [f32;3],
+    hp: i32,
+}
 
 #[derive(Default)]
 struct Gate {
+    pending: Option<Check>,
+    later_frame: bool,
     body: Option<Guid>,
     since: Option<Instant>,
     last: Option<Instant>,
@@ -48,10 +84,7 @@ struct Gate {
 
 impl Gate {
     fn ready(&self, from:u32, now:Instant) -> bool {
-        let age = |t| now.saturating_duration_since(t);
-        self.since.is_some_and(|t| age(t) >= Duration::from_secs(2))
-            && self.last.is_none_or(|t| age(t) >= Duration::from_secs(1))
-            && self.senders.get(&from).is_none_or(|&t| age(t) >= Duration::from_secs(3))
+        self.limit(from, now).is_ok()
     }
     fn reserve(&mut self, from:u32, now:Instant) -> bool {
         if !self.ready(from,now) { return false; }
@@ -67,70 +100,167 @@ fn gate() -> std::sync::MutexGuard<'static,Gate> {
     GATE.lock().unwrap_or_else(|e|e.into_inner())
 }
 
-pub(crate) fn reset(body: Option<Guid>) {
-    *gate() = Gate { body, since:body.map(|_|Instant::now()), ..Default::default() };
+impl Gate {
+    fn take_later(&mut self) -> Option<Check> {
+        if !self.later_frame { return None; }
+        self.later_frame = false;
+        self.pending.take()
+    }
+
+    fn rearm(&mut self, body: Option<Guid>, now: Instant) {
+        self.body = body;
+        self.since = body.map(|_| now);
+        self.swings.clear();
+        self.pending = None;
+        self.later_frame = false;
+        self.senders.retain(|_,t| now.saturating_duration_since(*t) < Duration::from_secs(3));
+    }
+
+    fn limit(&self, from: u32, now: Instant) -> Result<(), &'static str> {
+        let age = |t| now.saturating_duration_since(t);
+        if self.since.is_none_or(|t| age(t) < Duration::from_secs(2)) { return Err("grace"); }
+        if self.last.is_some_and(|t| age(t) < Duration::from_secs(1)) { return Err("global-limit"); }
+        if self.senders.get(&from).is_some_and(|&t| age(t) < Duration::from_secs(3)) { return Err("sender-limit"); }
+        Ok(())
+    }
 }
+
+pub(crate) fn connected() { *gate() = Gate::default(); }
+
+pub(crate) fn reset(body: Option<Guid>) { gate().rearm(body, Instant::now()); }
 
 pub(crate) fn swing(from:u32, actor:Option<Guid>) {
     let now = Instant::now();
     let mut g=gate();
-    g.swings.retain(|_,(_,t)| now.saturating_duration_since(*t) <= Duration::from_secs(1));
+    g.swings.retain(|_,(_,t)| now.saturating_duration_since(*t) <= CUE);
     g.swings.remove(&from);
-    if let Some(ped)=actor {
-        g.swings.insert(from,(ped,now));
+    let cancelled = g.pending.is_some_and(|c| c.from == from);
+    if cancelled { g.pending = None; g.later_frame = false; }
+    if let Some(ped)=actor { g.swings.insert(from,(ped,now)); }
+    drop(g);
+    if cancelled { crate::stats::event("ev=fall refused reason=cue-invalidated".to_owned()); }
+}
+
+type Reason = &'static str;
+
+fn local(m: &Mod, player: Guid) -> Result<(), Reason> {
+    if !falls() { return Err("option"); }
+    if crate::scene::alone() { return Err("scene"); }
+    if !world::screen_faded_in(m) { return Err("fade"); }
+    if !m.call(n::IS_GAMEPLAY_CAM_RENDERING,&Args::new()).is_some_and(|r|r.bool()) { return Err("camera"); }
+    if game::player_ped(m) != Some(player) { return Err("body"); }
+    if game::in_any_vehicle(m,player) != Some(false) { return Err("vehicle"); }
+    if world::is_in_air(m,player) { return Err("air"); }
+    Ok(())
+}
+
+impl Check {
+    fn fresh(&self, now: Instant) -> Result<(), Reason> {
+        if now.saturating_duration_since(self.cue) > CUE { return Err("cue-age"); }
+        if now.saturating_duration_since(self.received) > WAIT { return Err("deadline"); }
+        Ok(())
+    }
+
+    fn validate(&self, m: &Mod) -> Result<i32, Reason> {
+        self.fresh(Instant::now())?;
+        local(m, self.ped)?;
+        if game::in_any_vehicle(m,self.actor) != Some(false) { return Err("actor-vehicle"); }
+        if !world::health(m,self.actor).is_some_and(|h|h>0) { return Err("actor-life"); }
+        let a = game::coords(m,self.actor).ok_or("actor-position")?;
+        let b = game::coords(m,self.ped).ok_or("position")?;
+        if !(a.distance(b) <= 4.0) { return Err("range"); }
+        if !(b.distance(self.contact) <= 4.0) { return Err("contact"); }
+        let hp = game::health(m,self.ped).ok_or("health")?;
+        if life_sample(m,self.ped,Some(hp)) != Some(false) { return Err("life"); }
+        let g = gate();
+        if g.body != Some(self.ped) { return Err("binding"); }
+        g.limit(self.from,Instant::now())?;
+        Ok(hp)
     }
 }
 
-fn gameplay(m:&Mod, player:Guid) -> bool {
-    // In story mode too: there are servers for it. A scene of its own is not.
-    !crate::scene::alone() && world::screen_faded_in(m)
-        && m.call(n::IS_GAMEPLAY_CAM_RENDERING,&Args::new()).is_some_and(|r|r.bool())
-        && game::player_ped(m)==Some(player) && game::in_any_vehicle(m,player)==Some(false)
-        && !world::is_in_air(m, player)
+pub(super) fn before(m:&Mod, ped:Guid, from:u32, source:Option<Guid>, hit:&Impact) -> Result<Check, Reason> {
+    if hit.kind != ImpactKind::Melee { return Err("kind"); }
+    let (actor,cue) = gate().swings.remove(&from).ok_or("no-cue")?;
+    if !hit.ragdoll || hit.damage <= 0 { return Err("proposal"); }
+    if source != Some(actor) { return Err("source"); }
+    if !hit.at.iter().all(|x| x.is_finite()) { return Err("coordinates"); }
+    if hit.impulse[2] != 0.0 || !(hit.impulse[0].hypot(hit.impulse[1]) <= 2.001) { return Err("motion"); }
+    let mut check = Check { actor, cue, from, ped, received: Instant::now(),
+        contact: Vector3::new(hit.at[0],hit.at[1],hit.at[2]),
+        delta: push(hit.impulse).ok_or("motion")?, hp: 0 };
+    check.hp = check.validate(m)?;
+    if world::is_ragdoll(m,ped) || !world::can_take_task(m,ped) { return Err("initial-busy"); }
+    Ok(check)
 }
 
-pub(crate) fn before(m:&Mod, ped:Guid, from:u32, source:Option<Guid>, hit:&Impact) -> Option<i32> {
-    if hit.kind != ImpactKind::Melee {return None}
-    let (actor,at) = gate().swings.remove(&from)?;
-    if !falls() || !hit.ragdoll || hit.damage <= 0 || !hit.at.iter().all(|x|x.is_finite())
-        || hit.impulse[2] != 0.0 || !(hit.impulse[0].hypot(hit.impulse[1]) <= 2.001)
-        || source!=Some(actor) || at.elapsed()>Duration::from_secs(1)
-        || !gameplay(m,ped) || !world::can_take_task(m,ped)
-        || !world::exists(m,actor) || game::in_any_vehicle(m,actor)!=Some(false)
-        || !world::health(m,actor).is_some_and(|h|h>0) { return None; }
-    // Corroborate the ordered cue with a current local actor. Do not
-    // start physics merely on a remote ragdoll flag or a stale swing.
-    if !world::in_melee_action(m, actor) && crate::pose::assignment(from,actor,Some(at)) != Some(true) {return None;}
-    let a=game::coords(m,actor)?;
-    let b=game::coords(m,ped)?;
-    let contact=Vector3::new(hit.at[0],hit.at[1],hit.at[2]);
-    if !(a.distance(b)<=4.0 && b.distance(contact)<=4.0) {return None;}
-    let hp=game::health(m,ped)?;
-    if life_sample(m,ped,Some(hp))!=Some(false) {return None;}
-    let g=gate();
-    (g.body==Some(ped) && g.ready(from,Instant::now())).then_some(hp)
-}
-
-pub(crate) fn after(m:&Mod, ped:Guid, from:u32, hit:&Impact, before:Option<i32>) -> &'static str {
-    let Some(before)=before else {return "ev=fall refused reason=eligibility"};
-    let hp=game::health(m,ped);
-    if life_sample(m,ped,hp)!=Some(false) || !hp.is_some_and(|v|v<before)
-        || !gameplay(m,ped) || !falls() {return "ev=fall refused reason=no-live-loss";}
-    let Some(delta)=push(hit.impulse) else {return "ev=fall refused reason=motion"};
-    let Some(v)=world::velocity_read(m,ped) else {return "ev=fall refused reason=velocity"};
-    let down=world::is_ragdoll(m,ped);
-    if !down && !world::can_take_task(m,ped) { return "ev=fall refused reason=busy"; }
+fn decide(m: &Mod, c: Check, later: bool) -> Result<Reason, Reason> {
+    let ped = c.ped;
+    let hp = c.validate(m)?;
+    if later && hp != c.hp { return Err("health-changed"); }
+    if !later && hp >= c.hp { return Err("no-live-loss"); }
+    let down = world::is_ragdoll(m,ped);
+    if !down && !world::can_take_task(m,ped) { return Err("busy"); }
+    if !world::in_melee_action(m,c.actor) {
+        let stamp = crate::pose::assignment(c.from,c.actor,Some(c.cue));
+        if stamp != Some(true) {
+            if later { return Err(if stamp.is_none() { "pose-busy" } else { "no-replay" }); }
+            let mut g = gate();
+            if g.pending.is_some() { return Err("pending-full"); }
+            // Freeze the post-loss HP. A subsequent change makes the original loss ambiguous.
+            g.later_frame = false;
+            g.pending = Some(Check { hp, ..c });
+            return Ok("ev=fall pending reason=replay");
+        }
+    }
+    let v = world::velocity_read(m,ped).ok_or("velocity")?;
     {
-        let mut g=gate();
-        if g.body!=Some(ped) || !g.reserve(from,Instant::now()) {return "ev=fall refused reason=limit";}
+        let mut g = gate();
+        let now = Instant::now();
+        c.fresh(now)?;
+        if g.body != Some(ped) { return Err("binding"); }
+        if !g.reserve(c.from,now) { return Err("limit-changed"); }
     }
     if !down && !world::trigger_nm_ragdoll(m,ped,crate::takeoff::RAGDOLL_INITIAL_MIN_MS,crate::takeoff::RAGDOLL_INITIAL_MAX_MS) {
-        return "ev=fall refused reason=title";
+        return Err("title");
     }
-    if delta != [0.;3] {
-        let _ = world::set_velocity(m,ped,Vector3::new(v.x+delta[0],v.y+delta[1],v.z));
+    if c.delta != [0.;3] {
+        let _ = world::set_velocity(m,ped,Vector3::new(v.x+c.delta[0],v.y+c.delta[1],v.z));
     }
-    if down {"ev=fall taken reason=already-down"} else {"ev=fall taken reason=validated"}
+    Ok(if down {"ev=fall taken reason=already-down"} else {"ev=fall taken reason=validated"})
+}
+
+fn report_result(m:&Mod, result:Result<Reason,Reason>) {
+    match result {
+        Ok(line) => m.log(line),
+        Err(reason) => m.log(&format!("ev=fall refused reason={reason}")),
+    }
+}
+
+pub(super) fn after(m:&Mod, baseline:Result<Check, Reason>) {
+    report_result(m, baseline.and_then(|c| decide(m,c,false)));
+}
+
+// Mark the existing slot before draining events, not after publishing poses.
+// The next frame gives the renderer a chance to write a new assignment.
+pub(crate) fn begin_frame() {
+    let mut g = gate();
+    g.later_frame = g.pending.is_some();
+}
+
+// One bounded slot; take it before any lookup or native. Never replay damage.
+pub(crate) fn finish(m:&Mod, view:&View) {
+    let pending = gate().take_later();
+    let Some(c) = pending else { return; };
+    let result = (|| {
+        c.fresh(Instant::now())?;
+        if !view.players.contains_key(&c.from) || !view.states.get(&c.from)
+            .is_some_and(|(s,_)| s.flags & larp_net::flags::DEAD == 0 && s.health > 0)
+        { return Err("peer-life"); }
+        if puppets::ped_of(c.from) != Some(c.actor) || !world::exists(m,c.actor) { return Err("actor-changed"); }
+        decide(m,c,true)
+    })();
+    report_result(m,result);
 }
 
 #[test]
@@ -153,4 +283,68 @@ fn fall_only_uses_finite_bounded_horizontal_motion() {
     assert_eq!(push([0.,0.,-6.]),None);
     assert_eq!(push([10.,0.,1.]),Some([2.,0.,0.]));
     assert_eq!(push([0.,0.,0.]),Some([0.;3]));
+}
+
+#[test]
+fn reconnect_same_body_and_same_session_grace_are_distinct() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let body = Some(Guid { low: 3, high: 1 });
+    let mut g = Gate::default();
+    g.rearm(body, t);
+    assert!(g.reserve(1,t+ms(2000)));
+    g.rearm(None,t+ms(2100));
+    g.rearm(body,t+ms(2200));
+    assert!(!g.ready(2,t+ms(4199)));
+    assert!(g.ready(2,t+ms(4200)));
+    assert!(!g.ready(1,t+ms(4200)));
+    assert!(g.ready(1,t+ms(5000)));
+    let mut next = Gate::default();
+    next.rearm(body,t+ms(2200));
+    assert!(next.ready(1,t+ms(4200)));
+}
+
+#[test]
+fn delayed_onset_needs_continuous_matching_blame() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let a = Guid { low: 1, high: 1 };
+    let b = Guid { low: 2, high: 1 };
+    let v = Vector3::new(0.,0.,0.);
+    let sample = |actor,body,id,end,loss| {
+        let mut o = Observation::default();
+        for (at,blame) in [(0,Some(Some(false))), (125,None)] {
+            let old = std::mem::take(&mut o);
+            o.observe(old,a,b,1,t+ms(at),v,false,blame);
+        }
+        let old = std::mem::take(&mut o);
+        o.observe(old,actor,body,id,t+ms(end),v,true,loss)
+    };
+    assert!(sample(a,b,1,250,None).is_some());
+    assert!(sample(a,b,1,251,None).is_none());
+    assert!(sample(a,b,2,240,None).is_none());
+    assert!(sample(b,b,1,240,None).is_none());
+    assert!(sample(a,a,1,240,None).is_none());
+    assert!(sample(a,b,1,240,Some(Some(true))).is_none());
+    assert!(sample(a,b,1,240,Some(None)).is_none());
+}
+
+#[test]
+fn one_later_decision_has_two_independent_deadlines() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let ped = Guid { low: 3, high: 1 };
+    let c = Check { ped, actor: Guid {low:4,high:1}, from:1, cue:t,
+        received:t+ms(1350), contact:Vector3::new(0.,0.,0.), delta:[0.;3], hp:30 };
+    let mut g = Gate { pending:Some(c), ..Default::default() };
+    assert!(g.take_later().is_none());
+    g.later_frame = true;
+    let first = g.take_later().unwrap();
+    assert!(first.fresh(t+ms(1500)).is_ok());
+    assert!(g.take_later().is_none());
+    assert_eq!(first.fresh(t+ms(1501)),Err("cue-age"));
+    assert_eq!(Check{received:t,..c}.fresh(t+ms(151)),Err("deadline"));
+    g.pending = Some(c);
+    g.rearm(None,t);
+    assert!(g.pending.is_none());
 }

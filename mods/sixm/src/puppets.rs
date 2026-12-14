@@ -1102,6 +1102,8 @@ struct Puppet {
     swung_at: Option<Instant>,
     /// A swing to throw at the next ticks: its target, when it came, tries.
     swing_queued: Option<PendingSwing>,
+    local_frame: Option<Guid>,
+    aim: Option<(Guid, Guid)>,
     fall: crate::combat::fall::Observation,
     reaction_action: Option<u64>,
     distant: bool,
@@ -1148,7 +1150,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, fall: Default::default(), reaction_action: None, distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), reaction_action: None, distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
@@ -2075,10 +2077,10 @@ fn v3(p: [f32; 3]) -> Vector3 {
 /// shared objects' vehicles here (owner, vehicle, model). Gives back the
 /// impacts the player gave puppets, for their players.
 pub fn tick(m: &Mod, view: &View, model: u64, shared: &[(u32, Guid, u64)]) -> Vec<Impact> {
-    fighting_tick(m, view, model, shared, None, false)
+    fighting_tick(m, view, model, shared, None, false, None)
 }
 
-pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)], action: Option<u64>, firing: bool) -> Vec<Impact> {
+pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)], action: Option<u64>, firing: bool, aim: Option<(Guid, Guid)>) -> Vec<Impact> {
     crate::far_cars::reconcile(m, view);
     report_work(m,Instant::now());
     if view.id.is_some() { awaited().retain(|w| {
@@ -2116,7 +2118,8 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     for (id, mut p) in gone {
         remove_player(m, id, &mut p);
     }
-    let here = game::player_ped(m).and_then(|me| game::coords(m, me));
+    let local_frame = game::player_ped(m);
+    let here = local_frame.and_then(|me| game::coords(m, me));
     let unbound=crate::objects::unbound_cars(view);
     for (id, history) in &view.history {
         if !view.players.contains_key(id) {
@@ -2211,6 +2214,8 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.owner = Some(*id);
         p.distant = here.is_none_or(|h| v3(newest.pos).distance(h) > 40.0);
         p.action = action;
+        p.local_frame = local_frame;
+        p.aim = aim.filter(|(actor,_)| Some(*actor) == local_frame);
         if firing { p.firing = Some(now); }
         if p.swing_queued.is_some_and(|q| q.peer.is_some_and(|target|
             !view.players.contains_key(&target) || view.states.get(&target).is_some_and(|(s,_)| s.flags & flags::DEAD != 0))) {
@@ -2495,6 +2500,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
 /// injury threshold must not decide that a living player is dead. NPC replicas
 /// retain their original health behavior; only player replicas use the reserve.
 fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot: bool) -> bool {
+    let local = if npc { game::player_ped(m) } else { p.local_frame };
     let owner_hp = i32::from(s.health).max(1);
     let want = replica_health(owner_hp, npc);
     if s.flags & flags::DEAD != 0 {
@@ -2533,7 +2539,7 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         // dies again and again (traffic, a fire) was deleted and made many
         // times a second, and the game faulted on the churn.
         let died = *p.died_at.get_or_insert_with(Instant::now);
-        if p.base.is_some() && let Some(by_car) = local_source(m, ped) {
+        if p.base.is_some() && let Some(by_car) = local_source(m, ped, local) {
             p.hurt_by_vehicle = by_car;
             let lost = world::health(m,ped).zip(p.base.take()).map_or(0, |(hp,base)| base.saturating_sub(hp).max(0));
             p.hurt = p.hurt.saturating_add(lost.min(owner_hp));
@@ -2557,7 +2563,7 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // again. Gently (`CLEAR_PED_TASKS`, at most every FIGHT_CLEAR_EVERY):
     // clearing a ped's tasks at once mid-melee with the player crashed the
     // game in the player's melee update (title+0x8119FD, 2026-12-07).
-    let me = if on_foot { game::player_ped(m) } else { None };
+    let me = if on_foot { local } else { None };
     let near = on_foot && me.and_then(|me| game::coords(m, me)).zip(game::coords(m, ped)).is_some_and(|(a, b)| a.distance(b) < REACT_RANGE);
     if on_foot {
         throw_queued(m, p, ped, me);
@@ -2586,7 +2592,7 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         p.liked = false;
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
-        let max = if npc { want } else { replica_health(game::player_ped(m).and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
+        let max = if npc { want } else { replica_health(local.and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
         world::set_max_health(m, ped, max);
         world::set_health(m, ped, want);
         world::clear_damage(m, ped);
@@ -2597,8 +2603,12 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         }
         return true;
     };
-    if crate::combat::falls() && let Some(delta) = p.fall.sample(m, ped, p.action,
-        !npc && on_foot && !p.distant && p.firing.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) && s.flags & flags::RAGDOLL == 0)
+    let health = world::health(m, ped).unwrap_or(base);
+    let blame = (health < base).then(|| local_source(m, ped, local));
+    let eligible = crate::combat::falls() && !npc && on_foot && !p.distant
+        && p.firing.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+        && s.flags & (flags::RAGDOLL | flags::DEAD) == 0;
+    if let Some(delta) = p.fall.sample(m, ped, p.action, p.aim, eligible, blame)
         && let Some(id) = p.owner && let Some(at) = game::coords(m, ped)
     {
         let mut push = Impact::hit(id, ImpactKind::Melee, 0, world::UNARMED, [at.x,at.y,at.z]);
@@ -2606,9 +2616,8 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         push.impulse = delta;
         p.impact = Some(push);
     }
-    let health = world::health(m, ped).unwrap_or(base);
-    if health < base {
-        if let Some(by_car) = local_source(m, ped) {
+    if let Some(source) = blame {
+        if let Some(by_car) = source {
             p.hurt = p.hurt.saturating_add((base - health).min(owner_hp));
             p.hurt_by_vehicle = by_car;
         }
@@ -5043,8 +5052,8 @@ pub fn report(view: &View) -> String {
 
 /// Both the reserve and fatal paths require attribution to the local
 /// body or its vehicle. An unflagged health delta alone is not a contact.
-fn local_source(m: &Mod, ped: Guid) -> Option<bool> {
-    let me = game::player_ped(m)?;
+fn local_source(m: &Mod, ped: Guid, local: Option<Guid>) -> Option<bool> {
+    let me = local?;
     if world::vehicle_of(m, me).is_some_and(|v| world::damaged_by(m, ped, v)) {
         return Some(true);
     }
@@ -5060,7 +5069,8 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     if damage <= 0 {
         return;
     }
-    let Some(me) = game::player_ped(m) else { return };
+    let local = if matches!(target, EntityRef::Player(_)) { p.local_frame } else { game::player_ped(m) };
+    let Some(me) = local else { return };
     let Some(at) = game::coords(m, ped) else { return };
     let weapon = if by_vehicle { 0 } else { world::weapon(m, me) };
     let kind = if matches!(target, EntityRef::Player(_)) {
