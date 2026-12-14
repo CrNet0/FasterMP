@@ -623,6 +623,16 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 back(m);
                 Ok(())
             }
+            "fluxer" => crate::fluxer::open_browser(crate::fluxer::COMMUNITY)
+                .map(|()| {
+                    with(|s| {
+                        s.note = Some((
+                            "Opened SixM's Fluxer in your web browser.".into(),
+                            Tone::Good,
+                        ))
+                    })
+                })
+                .map_err(|_| "Could not open your web browser."),
             "refresh" => {
                 browse::refresh(m);
                 with(|s| s.read = Some(Instant::now()));
@@ -1866,6 +1876,18 @@ mod directory_tests {
         listed.listing.fingerprint = "key-one".into();
         listed.join = "other.invalid:30120".into();
         assert_ne!(token, directory_id(&listed));
+    }
+    #[test]
+    fn fluxer_link_sits_at_the_foot_of_the_browser_and_opens_the_invite() {
+        let page = include_str!("directory/index.html");
+        let foot = page.split("<footer class=\"bar\">").nth(1).unwrap();
+        let foot = &foot[..foot.find("</footer>").unwrap()];
+        assert!(foot.ends_with("<button id=\"fluxer\" class=\"quiet\" type=\"button\">Join Us on Fluxer <span aria-hidden=\"true\">↗</span></button>"));
+        assert!(
+            include_str!("directory/directory.js")
+                .contains("$('fluxer').onclick=()=>action('fluxer');")
+        );
+        assert_eq!(crate::fluxer::COMMUNITY, "https://fluxer.gg/vqpUIvta");
     }
     #[test]
     fn directory_text_fits_escaped_unicode_budget() {
