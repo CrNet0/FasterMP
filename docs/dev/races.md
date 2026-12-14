@@ -123,7 +123,8 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    the shared car a player is in, which only clients that say so give (`car` in the player record).
    The server's log names whoever it sends back, and why. The checks rest for 3 s after a send-back.
 9. **Positions.** Every second the server ranks the racers (finished by place, then the most
-   checkpoints, then the closest to their next) and sends the table (`race:standings`).
+   checkpoints, then the closest to their next) and sends the table (`race:standings`); in the lobby,
+   with the seconds until it closes after it (a client from before that reads the rest as ever).
 10. **Finish.** The last checkpoint's accepted claim records the time on the server's clock from the
    start. Each finish goes to every racer (`race:finish`) as it happens. When all are in, two minutes
    after the winner, or after 30 minutes, the results go to the chat and the race ends (`race:end`).
@@ -172,8 +173,11 @@ instead.
 
 ## On the client
 
-In the lobby the script draws a text panel at the top right (the race, the racers). From the count to
-the finish it draws the race in the look of the game's race HUD instead, at the bottom right
+In the lobby, where the host has the game's notices, the game's tip says the race, how many racers are
+in and when it starts ("Waiting for racers · 2 racers in · starts in 40 s", the seconds in fives until
+the last ten; none from a server that sends no time), after the six seconds of the tip that says you
+joined, with the race HUD below at your place among them; elsewhere a text panel at the top right (the
+race, the racers). From the count to the finish it draws the race in the look of the game's race HUD, at the bottom right
 ([`race.hud`](../../mods/sixm/src/ui/race_hud.rs)): PROGRESS with its share in a slanted box, the place
 among the racers ("2 / 6") in a chequered box edged in pink, and the clock, which the host runs on by
 itself between the script's updates (five a second). Progress is the checkpoints passed and the way to

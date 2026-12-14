@@ -1167,3 +1167,48 @@ fn an_organizers_own_interaction_opens_their_races() {
     frame(&vm, 4.0);
     assert_eq!(vm.eval("return offered[#offered]").unwrap(), json!(false));
 }
+
+#[test]
+fn the_lobby_is_shown_in_the_games_look_with_when_it_starts() {
+    let vm = client_with(
+        true,
+        "tips = {}
+        race.hud = function(t) look = t return true end
+        ui.game_notice = function(kind, title, line) if kind == 'tip' then table.insert(tips, {title, line or false}) end return true end",
+    );
+    let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
+    tell(&vm, "race:track", &[json!(1), track, json!(12), json!([0, -6, 0]), json!("airport"), json!(false)]);
+    let rows = json!([{"place": 1, "id": 7, "name": "P7", "cp": 0}, {"place": 2, "id": 1, "name": "P1", "cp": 0}]);
+    tell(&vm, "race:standings", &[json!(1), json!("lobby"), rows, json!(43)]);
+    // At first the tip that says you joined; no text panel, the race HUD at your place.
+    frame(&vm, 1.0);
+    assert_eq!(vm.eval("return {#tips, hud == nil, look.place, look.racers}").unwrap(), json!([1, true, 2, 2]));
+    // Then the lobby's: who is in, and when it starts (in fives until the last ten).
+    frame(&vm, 7.0);
+    assert_eq!(vm.eval("return tips[#tips]").unwrap(), json!(["airport", "Waiting for racers · 2 racers in · starts in 40 s"]));
+    // Unchanged, it is not posted again.
+    frame(&vm, 7.3);
+    assert_eq!(vm.eval("return #tips").unwrap(), json!(2));
+    frame(&vm, 38.0);
+    assert_eq!(vm.eval("return tips[#tips][2]").unwrap(), json!("Waiting for racers · 2 racers in · starts in 5 s"));
+    // Counting down: the tip goes.
+    tell(&vm, "race:countdown", &[json!(1), json!(3000)]);
+    frame(&vm, 38.3);
+    assert_eq!(vm.eval("return tips[#tips]").unwrap(), json!(["", false]));
+}
+
+#[test]
+fn the_lobby_standings_say_when_it_closes() {
+    let vm = server();
+    define(&vm);
+    vm.load("m", "at(2, 3, 2)").unwrap();
+    open(&vm, 2, "airport");
+    tick(&vm, 15.0);
+    tick(&vm, 16.0);
+    tick(&vm, 17.0);
+    tick(&vm, 18.0);
+    let last = vm.eval("local s = sent_named('race:standings') local e = s[#s] return {e[4], e[6]}").unwrap();
+    assert_eq!(last[0], json!("lobby"));
+    let left = last[1].as_f64().unwrap();
+    assert!(left > 0.0 && left <= 60.0, "{left}");
+}

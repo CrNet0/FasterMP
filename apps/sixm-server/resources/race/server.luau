@@ -315,10 +315,13 @@ local function standings()
     return rows
 end
 
+-- The standings, and in the lobby the seconds until it closes (last, so
+-- clients from before it read the rest as ever).
 local function send_standings()
     if not race then return end
     local rows = standings()
-    for _, id in members() do net.emit(id, "race:standings", race.serial, race.state, rows) end
+    local closes = if race.state == "lobby" then math.max(0, race.closesAt - now()) else false
+    for _, id in members() do net.emit(id, "race:standings", race.serial, race.state, rows, closes) end
 end
 
 -- A racer back where they were: their car gone, the rest of the world back.
