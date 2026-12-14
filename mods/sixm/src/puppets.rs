@@ -2359,6 +2359,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     }
     let Some(base) = p.base else {
         world::make_fightable(m, ped);
+        // Its player decides when it falls: one that fell here from a bullet lay
+        // below the next ones while its player still stood (2 to 7 of 15 landed).
+        if !npc { world::stand_bullets(m, ped); }
         p.liked = false;
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
