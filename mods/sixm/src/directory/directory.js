@@ -152,7 +152,6 @@ document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{
 $('search').oninput=render;$('sort').onchange=render;
 $('refresh').onclick=()=>action('refresh');$('native').onclick=()=>action('classic');
 $('close').onclick=()=>action('close');$('cancelName').onclick=back;
-$('fluxer').onclick=()=>action('fluxer');
 $('guideOpen').onclick=()=>guide(shell.current()!=='guide');
 $('settingsOpen').onclick=()=>action('settings');
 $('guideBack').onclick=()=>guide(false);
