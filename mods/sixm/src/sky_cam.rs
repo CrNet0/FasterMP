@@ -25,9 +25,9 @@ use crate::script_markers::joaat;
 /// The ready byte (see the module doc).
 const READY: usize = 0xAB7_F998;
 /// How long each step of the climb and of the drop is shown.
-const STEP: Duration = Duration::from_millis(850);
+const STEP: Duration = Duration::from_millis(1100);
 /// The first step eases from the player's view.
-const EASE_UP: Duration = Duration::from_millis(900);
+const EASE_UP: Duration = Duration::from_millis(1300);
 
 /// How far up the camera goes, how long it pans, and what is heard when.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +62,7 @@ pub(crate) const LONG: Hop = Hop {
 /// switch's close-range sound with its whoosh.
 pub(crate) const SHORT: Hop = Hop {
     steps: &[45.0, 300.0],
-    travel: Duration::from_millis(2000),
+    travel: Duration::from_millis(2500),
     rise: &[
         (Duration::ZERO, "In"),
         (Duration::ZERO, "close_range"),
@@ -75,7 +75,7 @@ pub(crate) const SHORT: Hop = Hop {
 /// A trip shorter than this (m, along the ground) takes the [`SHORT`] hop.
 pub(crate) const SHORT_TRIP: f32 = 1000.0;
 /// Back into the game's camera at the end, and when cut short.
-const EASE_BACK: i32 = 1000;
+const EASE_BACK: i32 = 1500;
 const EASE_ABORT: i32 = 400;
 /// Nearly straight down: straight down has no heading.
 const DOWN: f32 = -1.553;
