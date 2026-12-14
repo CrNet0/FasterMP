@@ -24,16 +24,56 @@ use crate::script_markers::joaat;
 
 /// The ready byte (see the module doc).
 const READY: usize = 0xAB7_F998;
-/// The camera's three heights above the ground (m), low to high. Clear of
-/// where a trip carries the player ([`crate::tp`]: 600 m up, then 200 and
-/// 80 m while it looks for the ground): from the top the player is a speck
-/// far below, never in front of the camera.
-const STEPS: [f32; 3] = [45.0, 300.0, 1000.0];
 /// How long each step of the climb and of the drop is shown.
 const STEP: Duration = Duration::from_millis(850);
-/// The first step eases from the player's view; the pan across.
+/// The first step eases from the player's view.
 const EASE_UP: Duration = Duration::from_millis(900);
-const TRAVEL: Duration = Duration::from_millis(3500);
+
+/// How far up the camera goes, how long it pans, and what is heard when.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hop {
+    /// Its heights above the ground (m), low to high. Clear of where a trip
+    /// carries the player ([`crate::tp`]: 600 m up, then 200 and 80 m while
+    /// it looks for the ground).
+    steps: &'static [f32],
+    travel: Duration,
+    /// The switch's sound events (`switch_fx::sound`) of each phase, by when
+    /// in it they are posted. "Out" goes with the hand back.
+    rise: &'static [(Duration, &'static str)],
+    pan: &'static [(Duration, &'static str)],
+    land: &'static [(Duration, &'static str)],
+}
+
+/// A long trip, and a server switch: high enough that the player is a speck
+/// far below, a whoosh leaving, a hit on each cut, the camera moving across.
+pub(crate) const LONG: Hop = Hop {
+    steps: &[45.0, 300.0, 1000.0],
+    travel: Duration::from_millis(3500),
+    rise: &[
+        (Duration::ZERO, "In"),
+        (EASE_UP.saturating_add(STEP), "Hit_1"),
+        (EASE_UP.saturating_add(STEP.saturating_mul(2)), "Hit_2"),
+    ],
+    pan: &[(Duration::ZERO, "Camera_Move")],
+    land: &[(STEP, "Hit_1"), (STEP.saturating_mul(2), "Hit_2")],
+};
+
+/// A trip under [`SHORT_TRIP`]: only partway up, a shorter pan, and the
+/// switch's close-range sound with its whoosh.
+pub(crate) const SHORT: Hop = Hop {
+    steps: &[45.0, 300.0],
+    travel: Duration::from_millis(2000),
+    rise: &[
+        (Duration::ZERO, "In"),
+        (Duration::ZERO, "close_range"),
+        (EASE_UP.saturating_add(STEP), "Hit_1"),
+    ],
+    pan: &[(Duration::ZERO, "Camera_Move")],
+    land: &[(STEP, "Hit_2")],
+};
+
+/// A trip shorter than this (m, along the ground) takes the [`SHORT`] hop.
+pub(crate) const SHORT_TRIP: f32 = 1000.0;
 /// Back into the game's camera at the end, and when cut short.
 const EASE_BACK: i32 = 1000;
 const EASE_ABORT: i32 = 400;
@@ -97,7 +137,9 @@ fn turn(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// The camera `t` into `phase`, looking along `heading` once it looks down.
-pub(crate) fn shot(phase: &Phase, t: Duration, heading: f32) -> Shot {
+pub(crate) fn shot(hop: &Hop, phase: &Phase, t: Duration, heading: f32) -> Shot {
+    let steps = hop.steps;
+    let top = steps.len() - 1;
     let s = t.as_secs_f32();
     let step = STEP.as_secs_f32();
     let down = |pos| Shot {
@@ -110,7 +152,7 @@ pub(crate) fn shot(phase: &Phase, t: Duration, heading: f32) -> Shot {
             let ease = EASE_UP.as_secs_f32();
             if s < ease {
                 let k = smooth(s / ease);
-                let to = above(at, STEPS[0]);
+                let to = above(at, steps[0]);
                 Shot {
                     pos: [
                         mix(start.pos[0], to[0], k),
@@ -124,18 +166,14 @@ pub(crate) fn shot(phase: &Phase, t: Duration, heading: f32) -> Shot {
                 // A cut up a step at a time, drifting up a little within each
                 // step but the top.
                 let into = (s - ease) / step;
-                let i = (into as usize).min(STEPS.len() - 1);
-                let within = if i == STEPS.len() - 1 {
-                    0.0
-                } else {
-                    into.fract()
-                };
-                down(above(at, STEPS[i] * (1.0 + 0.06 * within)))
+                let i = (into as usize).min(top);
+                let within = if i == top { 0.0 } else { into.fract() };
+                down(above(at, steps[i] * (1.0 + 0.06 * within)))
             }
         }
         Phase::Travel { from, to } => {
-            let k = smooth(s / TRAVEL.as_secs_f32());
-            let to = above(to, STEPS[2]);
+            let k = smooth(s / hop.travel.as_secs_f32());
+            let to = above(to, steps[top]);
             down([
                 mix(from[0], to[0], k),
                 mix(from[1], to[1], k),
@@ -144,22 +182,23 @@ pub(crate) fn shot(phase: &Phase, t: Duration, heading: f32) -> Shot {
         }
         Phase::Hold { at } => down(at),
         Phase::Land { at } => {
-            let i = ((s / step) as usize).min(STEPS.len() - 1);
+            let i = ((s / step) as usize).min(top);
             let within = (s / step - i as f32).clamp(0.0, 1.0);
-            down(above(at, STEPS[STEPS.len() - 1 - i] * (1.0 - 0.1 * within)))
+            down(above(at, steps[top - i] * (1.0 - 0.1 * within)))
         }
     }
 }
 
 /// Whether `phase` has run its course `t` in: the top is reached, the pan is
 /// over, the last step down is shown. A hold never ends by itself.
-pub(crate) fn done(phase: &Phase, t: Duration) -> bool {
+pub(crate) fn done(hop: &Hop, phase: &Phase, t: Duration) -> bool {
+    let steps = hop.steps.len() as u32;
     match phase {
         // The top shows for a step before the climb is over.
-        Phase::Rise { .. } => t >= EASE_UP + STEP * 3,
-        Phase::Travel { .. } => t >= TRAVEL,
+        Phase::Rise { .. } => t >= EASE_UP + STEP * steps,
+        Phase::Travel { .. } => t >= hop.travel,
         Phase::Hold { .. } => false,
-        Phase::Land { .. } => t >= STEP * 3,
+        Phase::Land { .. } => t >= STEP * steps,
     }
 }
 
@@ -173,43 +212,24 @@ pub(crate) fn after(phase: &Phase, last: Shot) -> Option<Phase> {
     }
 }
 
-/// Whether the switch's screen effects show `t` into `phase`: as the view
-/// leaves the player and in the last step down to them (and on through the
-/// hand back), never while it is up, so the sky shows.
-pub(crate) fn effect_wanted(phase: &Phase, t: Duration) -> bool {
+/// The sound events of `phase`, by when in it they are posted.
+pub(crate) fn cues(hop: &Hop, phase: &Phase) -> &'static [(Duration, &'static str)] {
     match phase {
-        Phase::Rise { .. } => t < EASE_UP + Duration::from_millis(150),
-        Phase::Land { .. } => t >= STEP * 2,
-        Phase::Travel { .. } | Phase::Hold { .. } => false,
-    }
-}
-
-/// The switch's sound events (`switch_fx::sound`) of `phase`, by when in it
-/// they are posted: a whoosh leaving, a hit on each cut, the camera moving
-/// across. "Out" goes with the hand back.
-pub(crate) fn cues(phase: &Phase) -> &'static [(Duration, &'static str)] {
-    const RISE: &[(Duration, &str)] = &[
-        (Duration::ZERO, "In"),
-        (EASE_UP.saturating_add(STEP), "Hit_1"),
-        (EASE_UP.saturating_add(STEP.saturating_mul(2)), "Hit_2"),
-    ];
-    const TRAVEL: &[(Duration, &str)] = &[(Duration::ZERO, "Camera_Move")];
-    const LAND: &[(Duration, &str)] = &[(STEP, "Hit_1"), (STEP.saturating_mul(2), "Hit_2")];
-    match phase {
-        Phase::Rise { .. } => RISE,
-        Phase::Travel { .. } => TRAVEL,
-        Phase::Land { .. } => LAND,
+        Phase::Rise { .. } => hop.rise,
+        Phase::Travel { .. } => hop.pan,
+        Phase::Land { .. } => hop.land,
         Phase::Hold { .. } => &[],
     }
 }
 
 /// The cues of `phase` due after `heard` (none heard yet: `None`) up to `t`.
 pub(crate) fn due(
+    hop: &Hop,
     phase: &Phase,
     heard: Option<Duration>,
     t: Duration,
 ) -> impl Iterator<Item = &'static str> {
-    cues(phase)
+    cues(hop, phase)
         .iter()
         .filter(move |(at, _)| heard.is_none_or(|h| *at > h) && *at <= t)
         .map(|(_, name)| *name)
@@ -238,8 +258,10 @@ struct Sky {
     /// Handed back to the game's camera then: the camera goes once the ease
     /// is over.
     ending: Option<Instant>,
-    /// The switch's screen effects are on ([`effect_wanted`]).
-    effect: bool,
+    /// How far up it goes.
+    hop: Hop,
+    /// A pan asked for before the climb was over: it starts once it is.
+    travel_to: Option<[f32; 3]>,
     /// The phase (by its start) whose cues were heard, up to when.
     heard: Option<(Instant, Duration)>,
 }
@@ -297,13 +319,12 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
         Some("test") => {
             let me = game::player_ped(m).ok_or("no player")?;
             let at = entity::get_entity_coords(m, me, true).ok_or("no position")?;
-            if !rise_anyway(m, at) {
+            if !rise_anyway(m, at, LONG) {
                 return Err("the game made no camera (see the log)".into());
             }
             *TEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             Ok("sky camera: up and back down here".into())
         }
-        Some("fx") => crate::switch_fx::command(m, &args[1..]),
         Some("sound") => crate::switch_fx::sound_command(&args[1..]),
         Some("clear") => {
             cancel(m);
@@ -313,7 +334,7 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             cancel(m);
             Ok("sky camera: back to the game's camera".into())
         }
-        _ => Err("skycam [on|off|status|test|fx|sound|clear|stop]".into()),
+        _ => Err("skycam [on|off|status|test|sound|clear|stop]".into()),
     }
 }
 
@@ -365,11 +386,11 @@ fn view(m: &Mod) -> Option<Shot> {
 /// moved: the camera takes over at once, from where the view is now. With
 /// the camera already up (a server switch, then the save resource's move) it
 /// stays up. False: it is off, or the game made no camera.
-pub fn rise(m: &Mod, at: Vector3) -> bool {
-    enabled(m) && rise_anyway(m, at)
+pub fn rise(m: &Mod, at: Vector3, hop: Hop) -> bool {
+    enabled(m) && rise_anyway(m, at, hop)
 }
 
-fn rise_anyway(m: &Mod, at: Vector3) -> bool {
+fn rise_anyway(m: &Mod, at: Vector3, hop: Hop) -> bool {
     if up() {
         return true;
     }
@@ -390,7 +411,6 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
     apply(m, cam, start);
     // No ease: the game's view is about to leave with the player.
     with_ready(|| camera::render_script_cams(m, true, false, 0, true, false, 0));
-    crate::switch_fx::play(m);
     let now = Instant::now();
     *sky() = Some(Sky {
         cam,
@@ -403,7 +423,8 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
         land_at: None,
         back: false,
         ending: None,
-        effect: true,
+        hop,
+        travel_to: None,
         heard: None,
     });
     true
@@ -412,16 +433,26 @@ fn rise_anyway(m: &Mod, at: Vector3) -> bool {
 /// Across to above `to`, once up.
 pub fn travel(to: Vector3) {
     if let Some(s) = sky().as_mut().filter(|s| s.ending.is_none()) {
-        s.phase = Phase::Travel {
-            from: s.last.pos,
-            to: xyz(to),
-        };
-        s.since = Instant::now();
-        s.started = s.since;
         s.switch = None;
         s.land_at = None;
         s.back = false;
+        let now = Instant::now();
+        if matches!(s.phase, Phase::Rise { .. }) && !done(&s.hop, &s.phase, now - s.since) {
+            s.travel_to = Some(xyz(to));
+            return;
+        }
+        pan_to(s, xyz(to), now);
     }
+}
+
+fn pan_to(s: &mut Sky, to: [f32; 3], now: Instant) {
+    s.phase = Phase::Travel {
+        from: s.last.pos,
+        to,
+    };
+    s.since = now;
+    s.started = now;
+    s.travel_to = None;
 }
 
 /// A trip cut short, going back to `from`: across to above it, and down onto
@@ -440,8 +471,9 @@ pub fn land(m: &Mod, at: Vector3) {
         s.switch = None;
         s.back = false;
         let now = Instant::now();
-        if matches!(s.phase, Phase::Rise { .. } | Phase::Travel { .. })
-            && !done(&s.phase, now - s.since)
+        if s.travel_to.is_some()
+            || matches!(s.phase, Phase::Rise { .. } | Phase::Travel { .. })
+                && !done(&s.hop, &s.phase, now - s.since)
         {
             s.land_at = Some(xyz(at));
             return;
@@ -476,7 +508,6 @@ pub fn abort(m: &Mod) {
     }
     with_ready(|| camera::render_script_cams(m, false, true, EASE_ABORT, true, false, 0));
     post("Out");
-    crate::switch_fx::stop(m);
 }
 
 /// Back to the game's camera at once, the camera gone, nothing waiting.
@@ -490,7 +521,6 @@ pub fn cancel(m: &Mod) {
 /// unloading too.
 pub fn stop(m: &Mod) {
     let Some(s) = sky().take() else { return };
-    crate::switch_fx::stop(m);
     with_ready(|| {
         if s.ending.is_none() {
             let _ = camera::render_script_cams(m, false, false, 0, true, false, 0);
@@ -522,7 +552,7 @@ pub fn tick(m: &Mod) {
     let now = Instant::now();
     if std::mem::take(&mut *SWITCHING.lock().unwrap_or_else(PoisonError::into_inner))
         && let Some(at) = here(m)
-        && rise(m, at)
+        && rise(m, at, LONG)
         && let Some(s) = sky().as_mut()
     {
         s.switch = Some(Switch {
@@ -531,9 +561,10 @@ pub fn tick(m: &Mod) {
         });
     }
     let test = *TEST.lock().unwrap_or_else(PoisonError::into_inner);
-    if test
-        .is_some_and(|at| now.duration_since(at) > EASE_UP + STEP * 3 + Duration::from_millis(1000))
-    {
+    if test.is_some_and(|at| {
+        now.duration_since(at)
+            > EASE_UP + STEP * LONG.steps.len() as u32 + Duration::from_millis(1000)
+    }) {
         *TEST.lock().unwrap_or_else(PoisonError::into_inner) = None;
         if let Some(at) = here(m) {
             land(m, at);
@@ -568,7 +599,7 @@ pub fn tick(m: &Mod) {
             return;
         }
     }
-    if done(&s.phase, now.duration_since(s.since)) {
+    if done(&s.hop, &s.phase, now.duration_since(s.since)) {
         match after(&s.phase, s.last) {
             Some(next) if next != s.phase => {
                 s.phase = next;
@@ -576,7 +607,9 @@ pub fn tick(m: &Mod) {
             }
             Some(_) => {}
             None => {
-                let waited = now.duration_since(s.since).saturating_sub(STEP * 3);
+                let waited = now
+                    .duration_since(s.since)
+                    .saturating_sub(STEP * s.hop.steps.len() as u32);
                 let (standing, off) = ready_to_hand_back(m);
                 if !(standing && off.is_some_and(|d| d <= NEAR_VIEW)) && waited < WAIT_GROUND {
                     // Hold the last shot.
@@ -598,7 +631,9 @@ pub fn tick(m: &Mod) {
         }
     }
     if matches!(s.phase, Phase::Hold { .. }) {
-        if let Some(at) = s.land_at {
+        if let Some(to) = s.travel_to {
+            pan_to(&mut s, to, now);
+        } else if let Some(at) = s.land_at {
             drop_onto(&mut s, at, gameplay_heading(m), now);
         } else if s.back
             && !crate::tp::busy()
@@ -608,23 +643,14 @@ pub fn tick(m: &Mod) {
             drop_onto(&mut s, xyz(at), gameplay_heading(m), now);
         }
     }
-    let want = effect_wanted(&s.phase, now.duration_since(s.since));
-    if want != s.effect {
-        s.effect = want;
-        if want {
-            crate::switch_fx::play(m);
-        } else {
-            crate::switch_fx::stop(m);
-        }
-    }
     let t = now.duration_since(s.since);
     let heard = s
         .heard
         .filter(|(since, _)| *since == s.since)
         .map(|(_, h)| h);
-    due(&s.phase, heard, t).for_each(post);
+    due(&s.hop, &s.phase, heard, t).for_each(post);
     s.heard = Some((s.since, t));
-    let next = shot(&s.phase, now.duration_since(s.since), s.heading);
+    let next = shot(&s.hop, &s.phase, now.duration_since(s.since), s.heading);
     apply(m, s.cam, next);
     s.last = next;
     *sky() = Some(s);
@@ -654,21 +680,23 @@ mod tests {
 
     #[test]
     fn the_climb_starts_at_the_players_view_and_ends_at_the_top() {
-        assert_eq!(shot(&rise(), ms(0), 1.0), START);
-        let first = shot(&rise(), EASE_UP, 1.0);
-        assert_eq!(first.pos, [10.0, 22.0, 30.0 + STEPS[0]]);
+        assert_eq!(shot(&LONG, &rise(), ms(0), 1.0), START);
+        let first = shot(&LONG, &rise(), EASE_UP, 1.0);
+        assert_eq!(first.pos, [10.0, 22.0, 30.0 + LONG.steps[0]]);
         assert_eq!(first.pitch, DOWN);
-        let top = shot(&rise(), EASE_UP + STEP * 2 + STEP / 2, 1.0);
-        assert_eq!(top.pos, [10.0, 22.0, 30.0 + STEPS[2]]);
-        assert!(done(&rise(), EASE_UP + STEP * 3) && !done(&rise(), EASE_UP + STEP * 2));
+        let top = shot(&LONG, &rise(), EASE_UP + STEP * 2 + STEP / 2, 1.0);
+        assert_eq!(top.pos, [10.0, 22.0, 30.0 + LONG.steps[2]]);
+        assert!(
+            done(&LONG, &rise(), EASE_UP + STEP * 3) && !done(&LONG, &rise(), EASE_UP + STEP * 2)
+        );
     }
 
     #[test]
     fn the_climb_moves_smoothly_and_only_cuts_between_steps() {
-        let mut last = shot(&rise(), ms(0), 1.0);
+        let mut last = shot(&LONG, &rise(), ms(0), 1.0);
         let mut cuts = 0;
         for i in 1..=((EASE_UP + STEP * 3).as_millis() as u64 / 16) {
-            let now = shot(&rise(), ms(i * 16), 1.0);
+            let now = shot(&LONG, &rise(), ms(i * 16), 1.0);
             let jump = (now.pos[2] - last.pos[2]).abs();
             if jump > 20.0 {
                 cuts += 1;
@@ -687,32 +715,32 @@ mod tests {
             from: [10.0, 22.0, 630.0],
             to,
         };
-        assert_eq!(shot(&pan, ms(0), 1.0).pos, [10.0, 22.0, 630.0]);
+        assert_eq!(shot(&LONG, &pan, ms(0), 1.0).pos, [10.0, 22.0, 630.0]);
         assert_eq!(
-            shot(&pan, TRAVEL, 1.0).pos,
-            [900.0, -400.0, 12.0 + STEPS[2]]
+            shot(&LONG, &pan, LONG.travel, 1.0).pos,
+            [900.0, -400.0, 12.0 + LONG.steps[2]]
         );
-        assert!(done(&pan, TRAVEL));
+        assert!(done(&LONG, &pan, LONG.travel));
     }
 
     #[test]
     fn the_drop_comes_down_a_step_at_a_time_onto_the_player() {
         let land = Phase::Land { at: AT };
-        assert_eq!(shot(&land, ms(0), 2.0).pos[2], 30.0 + STEPS[2]);
-        assert_eq!(shot(&land, STEP, 2.0).pos[2], 30.0 + STEPS[1]);
-        let last = shot(&land, STEP * 2 + STEP / 2, 2.0);
-        assert!((last.pos[2] - (30.0 + STEPS[0] * 0.95)).abs() < 0.5);
+        assert_eq!(shot(&LONG, &land, ms(0), 2.0).pos[2], 30.0 + LONG.steps[2]);
+        assert_eq!(shot(&LONG, &land, STEP, 2.0).pos[2], 30.0 + LONG.steps[1]);
+        let last = shot(&LONG, &land, STEP * 2 + STEP / 2, 2.0);
+        assert!((last.pos[2] - (30.0 + LONG.steps[0] * 0.95)).abs() < 0.5);
         assert_eq!(last.heading, 2.0);
-        assert!(done(&land, STEP * 3) && !done(&land, STEP * 2));
+        assert!(done(&LONG, &land, STEP * 3) && !done(&LONG, &land, STEP * 2));
         assert_eq!(after(&land, last), None, "a landing hands back");
     }
 
     #[test]
     fn the_top_holds_until_told_where_to_go() {
-        let top = shot(&rise(), EASE_UP + STEP * 3, 1.0);
+        let top = shot(&LONG, &rise(), EASE_UP + STEP * 3, 1.0);
         let hold = after(&rise(), top).unwrap();
         assert_eq!(hold, Phase::Hold { at: top.pos });
-        assert!(!done(&hold, Duration::from_secs(600)));
+        assert!(!done(&LONG, &hold, Duration::from_secs(600)));
         assert_eq!(after(&hold, top), Some(hold));
     }
 
@@ -721,45 +749,60 @@ mod tests {
         // tp.rs: HIGH 600 m, MID 200 m, LOW 80 m above the ground.
         for carried in [600.0_f32, 200.0, 80.0] {
             assert!(
-                STEPS.iter().all(|h| (h - carried).abs() >= 35.0),
+                LONG.steps.iter().all(|h| (h - carried).abs() >= 35.0),
                 "{carried}"
             );
         }
         // The player far below the top.
-        const { assert!(STEPS[2] - 600.0 >= 300.0) };
+        const { assert!(LONG.steps[2] - 600.0 >= 300.0) };
     }
 
     #[test]
-    fn the_effects_show_only_leaving_and_coming_back() {
-        assert!(effect_wanted(&rise(), ms(0)) && effect_wanted(&rise(), EASE_UP));
-        assert!(!effect_wanted(&rise(), EASE_UP + STEP));
-        let pan = Phase::Travel { from: AT, to: AT };
-        assert!(!effect_wanted(&pan, ms(0)) && !effect_wanted(&Phase::Hold { at: AT }, ms(0)));
+    fn a_short_hop_goes_partway_up_and_sooner_down() {
+        let top = SHORT.steps[SHORT.steps.len() - 1];
+        assert_eq!(
+            shot(&SHORT, &rise(), EASE_UP + STEP + STEP / 2, 1.0).pos[2],
+            30.0 + top
+        );
+        assert!(top < LONG.steps[2] && SHORT.travel < LONG.travel);
+        assert!(
+            done(&SHORT, &rise(), EASE_UP + STEP * 2) && !done(&LONG, &rise(), EASE_UP + STEP * 2)
+        );
         let land = Phase::Land { at: AT };
-        assert!(!effect_wanted(&land, STEP) && effect_wanted(&land, STEP * 2 + ms(1)));
+        assert_eq!(shot(&SHORT, &land, ms(0), 1.0).pos[2], 30.0 + top);
+        assert!(done(&SHORT, &land, STEP * 2) && !done(&SHORT, &land, STEP));
+        let all: Vec<_> = due(&SHORT, &rise(), None, EASE_UP + STEP * 2).collect();
+        assert_eq!(all, ["In", "close_range", "Hit_1"]);
+        // Clear of where the trip carries the player, as the long hop is.
+        for carried in [600.0_f32, 200.0, 80.0] {
+            assert!(SHORT.steps.iter().all(|h| (h - carried).abs() >= 35.0));
+        }
     }
 
     #[test]
     fn each_cue_is_heard_once_and_with_its_cut() {
-        let all: Vec<_> = due(&rise(), None, EASE_UP + STEP * 3).collect();
+        let all: Vec<_> = due(&LONG, &rise(), None, EASE_UP + STEP * 3).collect();
         assert_eq!(all, ["In", "Hit_1", "Hit_2"]);
-        assert_eq!(due(&rise(), None, ms(0)).collect::<Vec<_>>(), ["In"]);
-        assert_eq!(due(&rise(), Some(ms(0)), EASE_UP + STEP - ms(1)).count(), 0);
+        assert_eq!(due(&LONG, &rise(), None, ms(0)).collect::<Vec<_>>(), ["In"]);
         assert_eq!(
-            due(&rise(), Some(EASE_UP), EASE_UP + STEP).collect::<Vec<_>>(),
+            due(&LONG, &rise(), Some(ms(0)), EASE_UP + STEP - ms(1)).count(),
+            0
+        );
+        assert_eq!(
+            due(&LONG, &rise(), Some(EASE_UP), EASE_UP + STEP).collect::<Vec<_>>(),
             ["Hit_1"]
         );
         // A cue is where the shot cuts.
-        let before = shot(&rise(), EASE_UP + STEP - ms(1), 1.0).pos[2];
-        let after = shot(&rise(), EASE_UP + STEP, 1.0).pos[2];
+        let before = shot(&LONG, &rise(), EASE_UP + STEP - ms(1), 1.0).pos[2];
+        let after = shot(&LONG, &rise(), EASE_UP + STEP, 1.0).pos[2];
         assert!(after - before > 20.0);
         let land = Phase::Land { at: AT };
         assert_eq!(
-            due(&land, None, STEP * 3).collect::<Vec<_>>(),
+            due(&LONG, &land, None, STEP * 3).collect::<Vec<_>>(),
             ["Hit_1", "Hit_2"]
         );
         assert_eq!(
-            due(&Phase::Travel { from: AT, to: AT }, None, ms(0)).collect::<Vec<_>>(),
+            due(&LONG, &Phase::Travel { from: AT, to: AT }, None, ms(0)).collect::<Vec<_>>(),
             ["Camera_Move"]
         );
     }

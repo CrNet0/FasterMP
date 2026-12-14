@@ -21,6 +21,10 @@ const HIGH: f32 = 600.0;
 /// before we are let go.
 const LEAVE: Duration = Duration::from_secs(3);
 const APPROACH: Duration = Duration::from_secs(5);
+/// The same on a trip shorter than [`crate::sky_cam::SHORT_TRIP`], whose
+/// ground is near enough to be loaded already.
+const LEAVE_SHORT: Duration = Duration::from_millis(1500);
+const APPROACH_SHORT: Duration = Duration::from_millis(2500);
 const LAND: Duration = Duration::from_millis(2500);
 /// After landing, how long before others' things are made again.
 const SETTLE: Duration = Duration::from_secs(6);
@@ -238,6 +242,8 @@ struct Held {
     to: Vector3,
     clearance: f32,
     probe: bool,
+    /// Shorter than [`crate::sky_cam::SHORT_TRIP`]: quicker above both ends.
+    short: bool,
     /// Where we hang while looking for the ground, and the last reading.
     hover: Vector3,
     seen: Option<(f32, Instant)>,
@@ -409,14 +415,15 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool) -> Result<(
         Some(stationary(s, 0))
     };
     let far = probe || from.distance(to) >= NEAR;
+    let short = (from.x - to.x).hypot(from.y - to.y) < crate::sky_cam::SHORT_TRIP;
     let stage = if far && !rider { Stage::Leaving } else { Stage::Landing };
     let now = Instant::now();
     let refuge = (*FOOT.lock().unwrap_or_else(PoisonError::into_inner))
         .filter(|(ped, p, _)| *ped == me && p.distance(from) > 2.5).map(|(_, p, _)| p);
-    let mut h = Held { me, body: Body { guid: g, model }, route, public, from, to, clearance, refuge, probe,
+    let mut h = Held { me, body: Body { guid: g, model }, route, public, from, to, clearance, refuge, probe, short,
         hover: high(to), seen: None, carried: false, adjusted: false, stage, started: now, since: now, released: false, detached: None, rescued: false };
     // Before the move: the sky camera takes over from the view there.
-    if stage == Stage::Leaving { crate::sky_cam::rise(m, from); }
+    if stage == Stage::Leaving { crate::sky_cam::rise(m, from, if short { crate::sky_cam::SHORT } else { crate::sky_cam::LONG }); }
     // No stage starts without a positive freeze readback. A dispatch whose
     // readback failed may still need undoing at the verified origin.
     if !freeze(m, g, true) || !place(m, g, if stage == Stage::Leaving { high(from) } else { to }) {
@@ -693,14 +700,14 @@ fn advance(m: &Mod, h: &mut Held) -> bool {
     let elapsed = h.since.elapsed();
     if h.stage != Stage::Leaving { request(m, h.to); }
     let (next, at) = match h.stage {
-        Stage::Leaving if elapsed >= LEAVE => (Stage::Above, high(h.to)),
+        Stage::Leaving if elapsed >= if h.short { LEAVE_SHORT } else { LEAVE } => (Stage::Above, high(h.to)),
         Stage::Above if h.probe && elapsed >= LOOK => {
             // A roof or mountain above MID, if it shows from up here already.
             let top = game::coords(m, h.body.guid)
                 .and_then(|p| altitude(m, h.body.guid).and_then(|height| ground_below(p.z, height)));
             (Stage::Probing, Vector3::new(h.to.x, h.to.y, first_look(top)))
         }
-        Stage::Above if !h.probe && elapsed >= APPROACH => (Stage::Landing, h.to),
+        Stage::Above if !h.probe && elapsed >= if h.short { APPROACH_SHORT } else { APPROACH } => (Stage::Landing, h.to),
         Stage::Probing => {
             let g = h.body.guid;
             let Some(here) = game::coords(m, g).filter(|p| close(Some(*p), h.hover)) else { return !finish(m, h, true) };

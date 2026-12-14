@@ -15,7 +15,8 @@ friend's number. If `/players` shows them but the roster doesn't, compare
 the zones in `/players` and game mode. When you're both visible, try `/tp #12`. This puts
 you **near** them, not in their car. A long move (150 m or more), and a
 switch from one server to another, goes through the sky: the view rises
-above you, crosses over and drops back onto you. `skycam off` in F9 turns
+above you, crosses over and drops back onto you, with the game's own
+switch sounds; under 1 km it only goes partway up. `skycam off` in F9 turns
 that off. Wait for a fresh position and for
 them to be alive and on the ground. Use the number if names are ambiguous.
 A name prefix must match just one visible peer. A recent old number can

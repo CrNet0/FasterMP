@@ -91,7 +91,7 @@ apply, including permissions on commands sent through `execute`.
 | `pause` | `[status/trace]` | Show whether the world keeps running behind the pause menu, the game's pause tokens and clock, or the last calls for a pause token (`trace`), for reports about pausing. |
 | `ping` | `[id]` or `all` | Request round trips, default all. See `players`. |
 | `tp` | `#id` or `name` | Move near another visible player. |
-| `skycam` | `[on/off/test/fx/sound/clear/stop]` | Show or change the sky camera: a teleport of 150 m or more, or a switch from one server to another, shows the view rising into the sky, crossing over and dropping back onto you, with the game's own switch effect and sounds. On unless you turn it off, and saved. `test` shows it where you stand; `fx [name]` shows the switch's screen effect (or one named) for a few seconds; `sound name` plays one of the switch's sounds (`In`, `Out`, `Hit_1`, `Hit_2`, `Camera_Move`, `close_range`); `clear` turns every screen effect off; `stop` gives the game's camera back at once. |
+| `skycam` | `[on/off/test/sound/clear/stop]` | Show or change the sky camera: a teleport of 150 m or more, or a switch from one server to another, shows the view rising into the sky, crossing over and dropping back onto you, with the game's own switch sounds. A teleport under 1 km only goes partway up, and is quicker. On unless you turn it off, and saved. `test` shows it where you stand; `sound name` plays one of the switch's sounds (`In`, `Out`, `Hit_1`, `Hit_2`, `Camera_Move`, `close_range`); `clear` turns every screen effect off; `stop` gives the game's camera back at once. |
 | `ride` | none | Ask to enter another player's vehicle as a passenger. |
 | `settings` | none | Open settings. |
 | `rebinds` | none | Open bindings. |
