@@ -68,9 +68,10 @@ a preference to stop voice altogether; `voice on` restores it.
   camera shows as before.
 - On a server, the game doesn't slow time: not while you hold down on the
   D-pad (the quick menu for the cinematic view, markers and the camera) or
-  right on the D-pad, and not when a game script asks for slow motion. The
-  world, and every other player, keep moving at full speed. Offline and in
-  Story Mode time slows as before.
+  right on the D-pad, not when a game script asks for slow motion, not for
+  focus (L3 and R3), which still works otherwise, and not when you die
+  (Wasted). The world, and every other player, keep moving at full speed.
+  Offline and in Story Mode time slows as before.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
   garments. SixM reads the clothing you wear and sends changes to other

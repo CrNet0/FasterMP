@@ -1,7 +1,9 @@
-//! Online, the game's menus and scripts no longer slow time: holding down
-//! on the D-pad (the quick menu for the cinematic view, markers and the
-//! camera), right on the D-pad, and any script's `SET_TIME_SCALE` below 1.0.
-//! Offline and in Story Mode they slow it as before.
+//! Online, the game's menus, scripts, focus and the camera no longer slow time: holding
+//! down on the D-pad (the quick menu for the cinematic view, markers and
+//! the camera), right on the D-pad, any script's `SET_TIME_SCALE` below
+//! 1.0, the focus ability (L3 and R3), which otherwise still works, and the
+//! camera's slow motion, as when you die (Wasted). Offline and in Story
+//! Mode they slow it as before.
 //!
 //! The title keeps seven speeds at title+0x6DD88F0, one for each system
 //! that can slow time, and runs at the slowest of them (kept at
@@ -21,9 +23,17 @@
 //! and works out the slowest speed from it. Its only other caller asks for
 //! 1.0. Nothing in sixm or its server scripts sets it.
 //!
-//! All three stores are hooked. While online, each stores 1.0 where it
+//! Focus eases the fourth speed (title+0x6DD88FC) towards what the ability
+//! asks for (title+0xC4A7F0) and stores it (title+0xC4A8DC); the ability's
+//! own timing is kept apart from the speed (+50h to +58h in its object).
+//!
+//! The camera's slow motion, as when you die, sets the first speed
+//! (title+0x6DD88F0) from what it asks for (+5Ch in its object), in
+//! title+0xF51CB0 (title+0xF52134).
+//!
+//! All five stores are hooked. While online, each stores 1.0 where it
 //! would have slowed time, and the slowest speed is worked out from that,
-//! as before; a script can still ask for time to run faster. The other four
+//! as before; a script can still ask for time to run faster. The other two
 //! speeds, and these offline, are left alone.
 //!
 //! sixm can be replaced while the game runs (`update now`, a reload). The
@@ -68,6 +78,27 @@ const SCRIPTS_EXPECT: [u8; 15] = [
 ];
 /// The speed scripts set.
 const SCRIPT_SPEED: usize = 0x6DD_88F4;
+/// Focus's easing: `vmovss [title+0x6DD88FC], xmm0` (the eased speed), then
+/// `cmp dword [title+0xAB778B0], 0`, as in `SET_TIME_SCALE`'s setter. The
+/// title jumps to the first; nothing jumps into the rest of these 15 bytes.
+const FOCUS_AT: usize = 0x0C4_A8DC;
+const FOCUS_EXPECT: [u8; 15] = [
+    0xC5, 0xFA, 0x11, 0x05, 0x18, 0xE0, 0x18, 0x06, 0x83, 0x3D, 0xC5, 0xCF, 0xF2, 0x09, 0x00,
+];
+/// The speed focus sets.
+const FOCUS_SPEED: usize = 0x6DD_88FC;
+/// The camera's slow motion, as when you die (Wasted): `vmovss xmm2,
+/// [rsi+5Ch]` (the speed it asks for), `cmp dword [title+0xAB778B0], 0`,
+/// then `vmovss [title+0x6DD88F0], xmm2`; the title works out the slowest
+/// speed from `xmm2`, with the compare's flags. The title jumps to the
+/// first; nothing jumps into the rest of these 20 bytes.
+const CAMERA_AT: usize = 0x0F5_2134;
+const CAMERA_EXPECT: [u8; 20] = [
+    0xC5, 0xFA, 0x10, 0x56, 0x5C, 0x83, 0x3D, 0x70, 0x57, 0xC2, 0x09, 0x00, 0xC5, 0xFA, 0x11, 0x15,
+    0xA8, 0x67, 0xE8, 0x05,
+];
+/// The speed the camera sets.
+const CAMERA_SPEED: usize = 0x6DD_88F0;
 /// The speeds the menu writes as it opens, and otherwise.
 const SLOW: u32 = 0x3DCC_CCCD;
 const FULL: u32 = 0x3F80_0000;
@@ -100,7 +131,7 @@ fn base() -> Option<usize> {
     Some(unsafe { GetModuleHandleA(IMAGE.as_ptr()) }).filter(|&b| b != 0)
 }
 
-/// Whether menus and scripts are kept from slowing time: online, in free roam, and
+/// Whether menus, scripts, focus and the camera are kept from slowing time: online, in free roam, and
 /// not while the game is switching mode or loading the save again.
 pub fn keeps_full_speed(joined: bool, story: bool, switching: bool) -> bool {
     joined && !story && !switching
@@ -164,12 +195,39 @@ fn compare(s: &mut Vec<u8>, flag: usize) {
     s.push(0x58); // pop rax
 }
 
-/// The hook on scripts' `SET_TIME_SCALE`. If the byte at `page + KEEP` is
-/// set and the script's value (`xmm0`) is below 1.0, makes it 1.0 and counts
-/// it; then stores it at `speed`, makes the title's compare of the dword at
+/// The hook on the camera's slow motion. It loads the speed the camera asks
+/// for from `rsi + 5Ch` into `xmm2`, as the title does; if the byte at
+/// `page + KEEP` is set and it is below 1.0, makes it 1.0 and counts it;
+/// then stores it at `speed`, makes the title's compare of the dword at
+/// `flag` with 0 and goes on at `back` with it in `xmm2`. Every other
+/// register is kept.
+fn camera(page: usize, speed: usize, flag: usize, back: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    head(&mut s, page);
+    s.extend_from_slice(&CAMERA_EXPECT[..5]); // vmovss xmm2, [rsi+5Ch]
+    let off = unless_kept(&mut s);
+    s.extend_from_slice(&[0xC5, 0xF8, 0x2E, 0x51, ONE as u8]); // vucomiss xmm2, [rcx+ONE]
+    let full = jump_from(&mut s, 0x73); // jae store: not slower
+    s.extend_from_slice(&[0xC5, 0xFA, 0x10, 0x51, ONE as u8]); // vmovss xmm2, [rcx+ONE]
+    s.extend_from_slice(&[0xF0, 0xFF, 0x01]); // lock inc dword [rcx+KEPT_OFF]
+    land(&mut s, off); // store:
+    land(&mut s, full);
+    s.extend_from_slice(&[0x48, 0xB9]); // mov rcx, speed
+    s.extend_from_slice(&(speed as u64).to_le_bytes());
+    s.extend_from_slice(&[0xC5, 0xFA, 0x11, 0x11]); // vmovss [rcx], xmm2
+    s.push(0x59); // pop rcx
+    s.push(0x9D); // popfq
+    compare(&mut s, flag);
+    s.extend_from_slice(&crate::crashfix::jump(back));
+    s
+}
+
+/// The hook where a speed is stored from `xmm0` (scripts' `SET_TIME_SCALE`,
+/// focus). If the byte at `page + KEEP` is set and `xmm0` is below 1.0,
+/// makes it 1.0 and counts it; then stores it at `speed`, makes the title's compare of the dword at
 /// `flag` with 0 and goes on at `back` with it in `xmm0`. Every other
 /// register is kept.
-fn scripts(page: usize, speed: usize, flag: usize, back: usize) -> Vec<u8> {
+fn from_xmm0(page: usize, speed: usize, flag: usize, back: usize) -> Vec<u8> {
     let mut s = Vec::new();
     head(&mut s, page);
     let off = unless_kept(&mut s);
@@ -237,12 +295,16 @@ struct Site {
     code: Box<dyn Fn(usize) -> Vec<u8>>,
 }
 
-fn sites(base: usize) -> [Site; 3] {
+fn sites(base: usize) -> [Site; 5] {
     let speed = base + SPEED;
     let opens_at = base + OPENS_AT;
     let eases_at = base + EASES_AT;
     let scripts_at = base + SCRIPTS_AT;
     let script_speed = base + SCRIPT_SPEED;
+    let focus_at = base + FOCUS_AT;
+    let focus_speed = base + FOCUS_SPEED;
+    let camera_at = base + CAMERA_AT;
+    let camera_speed = base + CAMERA_SPEED;
     let flag = base + FASTEST_WINS;
     [
         Site {
@@ -262,7 +324,23 @@ fn sites(base: usize) -> [Site; 3] {
             at: scripts_at,
             expect: &SCRIPTS_EXPECT,
             code: Box::new(move |page| {
-                scripts(page, script_speed, flag, scripts_at + SCRIPTS_EXPECT.len())
+                from_xmm0(page, script_speed, flag, scripts_at + SCRIPTS_EXPECT.len())
+            }),
+        },
+        Site {
+            name: "focus",
+            at: focus_at,
+            expect: &FOCUS_EXPECT,
+            code: Box::new(move |page| {
+                from_xmm0(page, focus_speed, flag, focus_at + FOCUS_EXPECT.len())
+            }),
+        },
+        Site {
+            name: "the camera's slow motion (Wasted)",
+            at: camera_at,
+            expect: &CAMERA_EXPECT,
+            code: Box::new(move |page| {
+                camera(page, camera_speed, flag, camera_at + CAMERA_EXPECT.len())
             }),
         },
     ]
@@ -328,12 +406,15 @@ fn new_page() -> Option<usize> {
 /// Puts the hooks in, once, on this build of the title only.
 pub fn start(m: &Mod) {
     let Some(base) = base() else {
-        return m.log("slowtime: another build of the title; menus and scripts slow time online");
+        return m.log(
+            "slowtime: another build of the title; menus, scripts, focus and the camera slow time online",
+        );
     };
     let sites = sites(base);
     let found = sites.iter().find_map(ours);
     let Some(page) = found.or_else(new_page) else {
-        return m.log("slowtime: menus and scripts slow time online: no memory for the hooks");
+        return m
+            .log("slowtime: menus, scripts, focus and the camera slow time online: no memory for the hooks");
     };
     let mut any = false;
     for site in &sites {
@@ -359,14 +440,14 @@ pub fn start(m: &Mod) {
             // SAFETY: the page is ours, and no code reads it.
             unsafe { VirtualFree(page as *mut u8, 0, 0x8000) };
         }
-        return m.log("slowtime: menus and scripts slow time online");
+        return m.log("slowtime: menus, scripts, focus and the camera slow time online");
     }
     SEEN.store(kept_off(page), Ordering::Relaxed);
     PAGE.store(page, Ordering::Release);
-    m.log("slowtime: menus and scripts don't slow time online");
+    m.log("slowtime: menus, scripts, focus and the camera don't slow time online");
 }
 
-/// On unload: menus and scripts slow time again, unless a new copy says otherwise.
+/// On unload: menus, scripts, focus and the camera slow time again, unless a new copy says otherwise.
 pub fn stop() {
     let page = PAGE.swap(0, Ordering::AcqRel);
     if page != 0 {
@@ -412,7 +493,7 @@ pub fn tick(m: &Mod) {
     }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if starts_a_hold(last.map(|at| at.elapsed())) {
-        m.log("slowtime: a menu or script would have slowed time; kept at full speed");
+        m.log("slowtime: a menu, script, focus or the camera would have slowed time; kept at full speed");
     }
     *last = Some(Instant::now());
 }
@@ -422,7 +503,7 @@ pub fn tick(m: &Mod) {
 pub fn command(m: &Mod) -> Result<String, String> {
     let page = PAGE.load(Ordering::Acquire);
     let line = if page == 0 {
-        "slowtime: the hooks are not in; menus and scripts slow time".to_owned()
+        "slowtime: the hooks are not in; menus, scripts, focus and the camera slow time".to_owned()
     } else {
         format!(
             "slowtime: hooks in; keeping time at full speed now {} (online only); times kept from slowing so far {}",
@@ -466,6 +547,18 @@ mod tests {
         rsi: usize,
         zero: bool,
     ) -> (bool, f32) {
+        run_reading(hook, xmm0, xmm1, rsi, zero, 0)
+    }
+
+    /// The same, with register `xmm` read back instead of `xmm0`.
+    fn run_reading(
+        hook: impl Fn(usize) -> Vec<u8>,
+        xmm0: f32,
+        xmm1: f32,
+        rsi: usize,
+        zero: bool,
+        xmm: u8,
+    ) -> (bool, f32) {
         // SAFETY: executable memory of our own for the hook, a `ret` it goes
         // back to, and a caller that sets rsi and the zero flag around it.
         unsafe {
@@ -477,13 +570,32 @@ mod tests {
             assert!(hook.len() < 0x700);
             std::ptr::copy_nonoverlapping(hook.as_ptr(), code.add(0x100), hook.len());
             // push rsi; mov rsi, r8; cmp r9, 0; mov rax, hook; call rax;
-            // setz al; movzx eax, al; vmovd ecx, xmm0; shl rcx, 32;
+            // setz al; movzx eax, al; vmovd ecx, xmm; shl rcx, 32;
             // or rax, rcx; pop rsi; ret
             let mut caller = vec![0x56, 0x4C, 0x89, 0xC6, 0x49, 0x83, 0xF9, 0x00, 0x48, 0xB8];
             caller.extend_from_slice(&((base + 0x100) as u64).to_le_bytes());
             caller.extend_from_slice(&[
-                0xFF, 0xD0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC5, 0xF9, 0x7E, 0xC1, 0x48, 0xC1,
-                0xE1, 0x20, 0x48, 0x09, 0xC8, 0x5E, 0xC3,
+                0xFF,
+                0xD0,
+                0x0F,
+                0x94,
+                0xC0,
+                0x0F,
+                0xB6,
+                0xC0,
+                0xC5,
+                0xF9,
+                0x7E,
+                0xC1 | xmm << 3,
+                0x48,
+                0xC1,
+                0xE1,
+                0x20,
+                0x48,
+                0x09,
+                0xC8,
+                0x5E,
+                0xC3,
             ]);
             std::ptr::copy_nonoverlapping(caller.as_ptr(), code, caller.len());
             let call = std::mem::transmute::<
@@ -538,7 +650,7 @@ mod tests {
         let p = page.as_mut_ptr() as usize;
         let s = &mut stored as *mut f32 as usize;
         let f = &fastest as *const u32 as usize;
-        let (zero, xmm0) = run(|back| scripts(p, s, f, back), value, 0.0, 0, fastest != 0);
+        let (zero, xmm0) = run(|back| from_xmm0(p, s, f, back), value, 0.0, 0, fastest != 0);
         (stored, xmm0, zero)
     }
 
@@ -557,6 +669,38 @@ mod tests {
         // Full speed or faster: as asked, not counted.
         assert_eq!(script(&mut page, 1.0, 0), (1.0, 1.0, true));
         assert_eq!(script(&mut page, 2.0, 0), (2.0, 2.0, true));
+        assert_eq!(page[KEPT_OFF], 2);
+    }
+
+    /// The camera asking for `value`: what was stored, what the title goes
+    /// on with in `xmm2`, and the zero flag after, for the title's flag
+    /// `fastest`.
+    fn slow_camera(page: &mut [u8], value: f32, fastest: u32) -> (f32, f32, bool) {
+        let mut object = [0.0f32; 24];
+        object[0x5C / 4] = value;
+        let mut stored = f32::NAN;
+        let p = page.as_mut_ptr() as usize;
+        let s = &mut stored as *mut f32 as usize;
+        let f = &fastest as *const u32 as usize;
+        let o = object.as_ptr() as usize;
+        let (zero, xmm2) = run_reading(|back| camera(p, s, f, back), 0.0, 0.0, o, fastest != 0, 2);
+        (stored, xmm2, zero)
+    }
+
+    #[test]
+    fn the_camera_keeps_time_at_full_speed_only_when_asked() {
+        let mut page = page();
+        // Offline: as the camera asked, and the title's compare.
+        assert_eq!(slow_camera(&mut page, 0.25, 0), (0.25, 0.25, true));
+        assert_eq!(slow_camera(&mut page, 0.25, 1), (0.25, 0.25, false));
+        assert_eq!(page[KEPT_OFF], 0);
+        page[KEEP] = 1;
+        // Online: 1.0, stored and gone on with, counted, the same compare.
+        assert_eq!(slow_camera(&mut page, 0.25, 0), (1.0, 1.0, true));
+        assert_eq!(slow_camera(&mut page, 0.0, 5), (1.0, 1.0, false));
+        assert_eq!(page[KEPT_OFF], 2);
+        // Full speed: as asked, not counted.
+        assert_eq!(slow_camera(&mut page, 1.0, 0), (1.0, 1.0, true));
         assert_eq!(page[KEPT_OFF], 2);
     }
 
@@ -620,6 +764,25 @@ mod tests {
         );
         assert_eq!(rel(SCRIPTS_AT, 8, &SCRIPTS_EXPECT[4..8]), SCRIPT_SPEED);
         assert_eq!(rel(SCRIPTS_AT, 15, &SCRIPTS_EXPECT[10..14]), FASTEST_WINS);
+        assert_eq!(
+            &FOCUS_EXPECT[..4],
+            &SCRIPTS_EXPECT[..4],
+            "vmovss [rip+...], xmm0"
+        );
+        assert_eq!(rel(FOCUS_AT, 8, &FOCUS_EXPECT[4..8]), FOCUS_SPEED);
+        assert_eq!(rel(FOCUS_AT, 15, &FOCUS_EXPECT[10..14]), FASTEST_WINS);
+        assert_eq!(
+            &CAMERA_EXPECT[..5],
+            &[0xC5, 0xFA, 0x10, 0x56, 0x5C],
+            "vmovss xmm2, [rsi+5Ch]"
+        );
+        assert_eq!(rel(CAMERA_AT, 12, &CAMERA_EXPECT[7..11]), FASTEST_WINS);
+        assert_eq!(
+            &CAMERA_EXPECT[12..16],
+            &[0xC5, 0xFA, 0x11, 0x15],
+            "vmovss [rip+...], xmm2"
+        );
+        assert_eq!(rel(CAMERA_AT, 20, &CAMERA_EXPECT[16..20]), CAMERA_SPEED);
         for site in sites(0x1_4000_0000) {
             assert!(
                 site.expect.len() >= 14,
