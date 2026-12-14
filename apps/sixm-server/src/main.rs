@@ -35,9 +35,10 @@
 //!
 //! Settings come from `server.toml` in the working folder (`--config`
 //! another), each as the flag of the same name; a flag given wins
-//! ([`config`]). `admins.txt` beside it holds the admins' keys; the console's
-//! `admin add <player>` / `admin remove <player>` / `admin` change and list
-//! them while the server runs.
+//! ([`config`]). `admins.txt` beside it holds the admins' keys, and on a
+//! server that requires Fluxer also Fluxer accounts (`fluxer:<id>`); the
+//! console's `admin add <player>` / `admin remove <player>` / `admin` change
+//! and list them while the server runs.
 //!
 //! Who can join: `--who home|friends|everyone` ([`reach`]), asked at the first
 //! start; `who` and `invite` in the console.
@@ -60,10 +61,14 @@
 
 use std::time::{Duration, Instant};
 
+mod bundled;
 mod config;
+mod host_check;
 mod links;
 mod reach;
 mod resources;
+mod scaffold;
+mod restart;
 mod store;
 mod weather;
 
@@ -112,9 +117,18 @@ struct Args {
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
+    /// Experimental held_v2 opt-in.
+    #[arg(long)]
+    held: bool,
     /// Require a unique character name before joining either mode.
     #[arg(long)]
     first_join: bool,
+    /// Let in only players signed in with Fluxer.
+    #[arg(long)]
+    fluxer_required: bool,
+    /// Another signer's key (hex) whose Fluxer passes this server takes, besides the server list's; repeatable.
+    #[arg(long)]
+    fluxer_trust: Vec<String>,
     /// Put this server on the server list: `--list` alone, the public one (https://sixm-servers.vercel.app), or `--list <site>` another.
     #[arg(long, num_args = 0..=1, default_missing_value = larp_net::list::DEFAULT_LIST)]
     list: Option<String>,
@@ -138,6 +152,9 @@ struct Args {
     /// The folder of resources (a folder each, with a resource.toml).
     #[arg(long, default_value = "resources")]
     resources: String,
+    /// Don't let a newer build update the default resources it ships (only missing files are written).
+    #[arg(long)]
+    no_update_resources: bool,
     /// A player's public key (hex) that may run restricted commands; repeatable.
     #[arg(long)]
     admin: Vec<String>,
@@ -163,12 +180,19 @@ impl Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check local host settings without starting the server; briefly bind UDP.
+    Check,
     /// Writes what a new server needs into this folder: server.toml, admins.txt and the default resources (chat). Keeps what is there.
     Init,
+    /// Create a new empty resource under resources/ in the working folder.
+    New { name: String },
     /// `install` or `uninstall` this program as the opener of `sixm://` links (the list's Join buttons), for this Windows user.
     Links { what: String },
     /// Opens a `sixm://join/<address>?fp=<fingerprint>` link: sends `mod sixm join` to the running game.
     Open { link: String },
+    /// Prints the program the Docker entrypoint should run: a build `restart` downloaded into this folder (default `SIXM_UPDATE_DIR`) when it is newer and runs, else this one.
+    #[command(hide = true)]
+    PickBinary { dir: Option<String> },
     /// A headless client, for testing.
     Bot {
         /// The server: ip, host, or ip:port.
@@ -193,6 +217,12 @@ enum Command {
         /// The ped model to show as (a 64-bit hash, hex; default: the receiver's own).
         #[arg(long)]
         model: Option<String>,
+        /// Cycle one worn item every ten seconds (hex; requires --stand and --model).
+        #[arg(long, requires_all = ["stand", "model"], conflicts_with_all = ["walk", "path"])]
+        hat: Option<String>,
+        /// Hold a hex object model[:decimal bone] for alternating ten-second periods.
+        #[arg(long, value_parser=parse_hold)]
+        hold: Option<larp_net::proto::Prop>,
         /// The circle's centre.
         #[arg(long, default_value = "-1739.3,-4256.4,2.6")]
         at: String,
@@ -270,6 +300,7 @@ fn stamp() -> String {
 }
 
 fn main() {
+    restart::remember();
     let given = Args::command().get_matches();
     let mut args = match Args::from_arg_matches(&given) {
         Ok(a) => a,
@@ -282,7 +313,7 @@ fn main() {
         if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             println!("Welcome: this sets up your sixm server.");
             let Some((who, name)) = reach::ask(&mut std::io::stdin().lock(), &mut std::io::stdout(), "my sixm server") else { return };
-            if let Err(e) = config::init(std::path::Path::new(".")).and_then(|_| config::save(&config_path, who, Some(&name))) {
+            if let Err(e) = config::init(std::path::Path::new("."), true).and_then(|_| config::save(&config_path, who, Some(&name))) {
                 return stop(e);
             }
         }
@@ -301,10 +332,31 @@ fn main() {
         args.settle();
     }
     match args.command {
-        Some(Command::Init) => match config::init(std::path::Path::new(".")) {
+        Some(Command::New { name }) => {
+            if args.resources != "resources" {
+                eprintln!("new: use the default resources folder");
+                std::process::exit(1);
+            }
+            if let Err(e) = scaffold::create(std::path::Path::new("."), &name) {
+                eprintln!("new: {e}");
+                std::process::exit(1);
+            }
+            println!("created resources/{name}");
+        }
+        Some(Command::Init) => match config::init(
+            std::path::Path::new("."),
+            // `update_resources = false` holds for init too (the Docker entrypoint runs it).
+            !args.no_update_resources && config::read(&config_path, false).ok().flatten().is_none_or(|c| c.updates_resources()),
+        ) {
             Ok(did) => {
                 for d in did {
-                    println!("{d}");
+                    // What happened to the resources shows in Docker's log too
+                    // (the entrypoint hides init's other lines).
+                    if d.starts_with("resources:") {
+                        eprintln!("{d}");
+                    } else {
+                        println!("{d}");
+                    }
                 }
                 println!("next: look over server.toml, then run sixm-server (HOSTING.md has the rest)");
             }
@@ -335,7 +387,7 @@ fn main() {
                 Err(e) => return stop(e),
             };
             let site = args.list.clone().unwrap_or_else(|| larp_net::list::DEFAULT_LIST.to_owned());
-            let who = (args.who, args.public.clone(), !args.no_open_port, args.introduce, config_path.clone());
+            let who = (args.who, args.public.clone(), !args.no_open_port, args.introduce, config_path.clone(), given.value_source("config") == Some(clap::parser::ValueSource::CommandLine));
             let cert = std::path::PathBuf::from(format!("{}.cert", args.key.trim_end_matches(".key")));
             let admins_path = config_path.parent().unwrap_or(std::path::Path::new("")).join("admins.txt");
             let mut admins = config::read_admins(&admins_path);
@@ -343,25 +395,52 @@ fn main() {
             let dir = std::path::PathBuf::from(&args.resources);
             if !dir.is_dir() {
                 println!("{} no resources folder `{}`: no chat or anything else (`sixm-server init` writes the default ones)", stamp(), dir.display());
+            } else {
+                // A newer build brings its default resources up to date
+                // before they start (the Docker entrypoint's init did already).
+                restart::resources_at(&dir);
+                match bundled::update(&dir, larp_net::BUILD, config::bundled_files(), bundled::HISTORY, !args.no_update_resources, bundled::When::Start) {
+                    Ok(r) => {
+                        if let Some(said) = r.summary(&dir, larp_net::BUILD) {
+                            println!("{} {said}", stamp());
+                        }
+                    }
+                    Err(e) => println!("{} resources: the default resources were not all updated: {e}", stamp()),
+                }
             }
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
             let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
-            serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), args.own_peds, character_names, rules)
+            let fluxer = match fluxer_options(&args) {
+                Ok(f) => f,
+                Err(e) => return stop(e),
+            };
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), args.own_peds, args.held, character_names, rules, fluxer) {
+                restart::relaunch(next, |line| println!("{} {line}", stamp()));
+            }
         }
+        Some(Command::PickBinary { dir }) => restart::pick_command(dir),
         Some(Command::Links { what }) => match links::links(&what) {
             Ok(said) => println!("{said}"),
             Err(e) => eprintln!("links: {e}"),
         },
+        Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            server, name, key, ping, walk, stand, path, model, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
+            server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
         }) => {
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+            let hat = match hat {
+                Some(h) => match u32::from_str_radix(h.trim_start_matches("0x"), 16) {
+                    Ok(id) if id != 0 && model != 0 => Some(id),
+                    _ => return eprintln!("Use nonzero hex --hat and --model"),
+                },
+                None => None,
+            };
             let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
             let talk = Talk { line: chat, every: chat_every };
-            bot(&server, &name, key, ping, walk, stand, path.as_deref(), model, &at, seconds, moves, fight, talk, (people, people_churn, cars))
+            bot(&server, &name, key, ping, walk, stand || (hold.is_some() && !walk), path.as_deref(), model, hat, hold, &at, seconds, moves, fight, talk, (people, people_churn, cars))
         }
     }
 }
@@ -370,6 +449,8 @@ fn main() {
 /// close with the reason in it: Enter is waited for.
 fn stop(why: String) {
     eprintln!("{why}");
+    // A build `restart` just put in that can't start gives way to the one before.
+    restart::failed_start();
     if std::env::args_os().len() == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         eprintln!("\nPress Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -439,38 +520,84 @@ fn find_player(server: &larp_net::server::Server, who: &str) -> Option<larp_net:
     players.iter().find(|p| Some(p.id) == id).or_else(|| players.iter().find(|p| p.name.eq_ignore_ascii_case(who))).cloned()
 }
 
-/// `admin`, `admin add <player>`, `admin remove <player|key>`.
+/// `admin`, `admin add <player|fluxer:id>`, `admin remove <player|key|fluxer:id>`.
+/// On a server that requires Fluxer, a player signed in with Fluxer is added
+/// by their account (`fluxer:<id>`): it makes them an admin from any PC.
 fn admin_command(server: &larp_net::server::Server, admins: &Admins, rest: &str) -> String {
+    use larp_net::server::{fluxer_admin, is_admin};
     let (what, who) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
     let mut keys = admins.keys.write().unwrap_or_else(|e| e.into_inner());
+    let account = |p: &larp_net::PlayerInfo| server.handle().fluxer(p.id);
     match what {
         "" | "list" => {
-            let online: Vec<String> = server.players().into_iter().filter(|p| keys.contains(&p.key)).map(|p| format!("#{} {}", p.id, p.name)).collect();
-            format!("{} admins ({}); in now: {}", keys.len(), admins.file.display(), if online.is_empty() { "none".into() } else { online.join(", ") })
+            let online: Vec<String> = server.players().into_iter().filter(|p| is_admin(&keys, &p.key, account(p).as_ref())).map(|p| format!("#{} {}", p.id, p.name)).collect();
+            let by_fluxer = keys.iter().filter(|k| k.starts_with("fluxer:")).count();
+            format!("{} admins, {by_fluxer} of them Fluxer accounts ({}); in now: {}", keys.len(), admins.file.display(), if online.is_empty() { "none".into() } else { online.join(", ") })
+        }
+        "add" if who.to_lowercase().starts_with("fluxer:") => {
+            let entry = fluxer_admin(&who["fluxer:".len()..]);
+            if entry == "fluxer:" || !entry["fluxer:".len()..].chars().all(|c| c.is_ascii_digit()) {
+                return "a Fluxer account is fluxer:<id>, the id in digits".into();
+            }
+            if keys.contains(&entry) {
+                return format!("{entry} is an admin already");
+            }
+            match config::add_admin(&admins.file, &entry, "Fluxer account") {
+                Ok(()) => {
+                    keys.insert(entry.clone());
+                    for p in server.players().into_iter().filter(|p| account(p).is_some_and(|a| fluxer_admin(&a.id) == entry)) {
+                        server.handle().role_changed(&p.key);
+                    }
+                    format!("{entry} is an admin wherever they sign in, on this server while it requires Fluxer (saved in {})", admins.file.display())
+                }
+                Err(e) => format!("not saved: {e}"),
+            }
         }
         "add" => match find_player(server, who) {
             None => format!("no player `{who}` in (`players` lists them)"),
-            Some(p) if keys.contains(&p.key) => format!("{} is an admin already", p.name),
-            Some(p) => match config::add_admin(&admins.file, &p.key, &p.name) {
-                Ok(()) => {
-                    keys.insert(p.key.clone());
-                    server.handle().notice(p.id, "you are an admin of this server now");
-                    format!("{} is an admin (saved in {})", p.name, admins.file.display())
+            Some(p) if p.is_guest() => "Ask this player to update sixm before granting admin.".into(),
+            Some(p) if is_admin(&keys, &p.key, account(&p).as_ref()) => format!("{} is an admin already", p.name),
+            Some(p) => {
+                // Signed in with Fluxer here: the account, not this PC's key.
+                let (entry, note, by) = match account(&p) {
+                    Some(a) => (fluxer_admin(&a.id), format!("{} (Fluxer {})", p.name, a.username), " by their Fluxer account"),
+                    None => (p.key.clone(), p.name.clone(), ""),
+                };
+                match config::add_admin(&admins.file, &entry, &note) {
+                    Ok(()) => {
+                        keys.insert(entry);
+                        server.handle().role_changed(&p.key);
+                        server.handle().notice(p.id, "you are an admin of this server now");
+                        format!("{} is an admin{by} (saved in {})", p.name, admins.file.display())
+                    }
+                    Err(e) => format!("not saved: {e}"),
                 }
-                Err(e) => format!("not saved: {e}"),
-            },
+            }
         },
         "remove" => {
-            let key = find_player(server, who).map(|p| p.key).unwrap_or_else(|| who.to_lowercase());
-            if !keys.remove(&key) {
+            // A player in: their key and their Fluxer account, whichever is listed.
+            let entries: Vec<String> = match find_player(server, who) {
+                Some(p) => [Some(p.key.clone()), account(&p).map(|a| fluxer_admin(&a.id))].into_iter().flatten().collect(),
+                None if who.to_lowercase().starts_with("fluxer:") => vec![fluxer_admin(&who["fluxer:".len()..])],
+                None => vec![who.to_lowercase()],
+            };
+            // Whoever is in with one of them, also by the account alone.
+            let changed: Vec<String> = server.players().into_iter()
+                .filter(|p| entries.contains(&p.key) || account(p).is_some_and(|a| entries.contains(&fluxer_admin(&a.id))))
+                .map(|p| p.key).collect();
+            let removed: Vec<String> = entries.into_iter().filter(|e| keys.remove(e)).collect();
+            if removed.is_empty() {
                 return format!("`{who}` is no admin");
             }
-            match config::remove_admin(&admins.file, &key) {
+            for key in &changed {
+                server.handle().role_changed(key);
+            }
+            match removed.iter().try_for_each(|e| config::remove_admin(&admins.file, e)) {
                 Ok(()) => format!("`{who}` is no admin now"),
                 Err(e) => format!("removed until the server stops, but not from the file: {e}"),
             }
         }
-        _ => "admin | admin add <#id|name> | admin remove <#id|name|key>".into(),
+        _ => "admin | admin add <#id|name|fluxer:id> | admin remove <#id|name|key|fluxer:id>".into(),
     }
 }
 
@@ -494,15 +621,12 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
         }
         "weather" if rest.is_empty() => weather::report(),
         "weather" if rest == "cycle" => {
-            let h = joaat(weather::start());
-            let w = server.set_world(|w| { weather::request(w, h, false); });
+            let (w, _) = weather::cycle(&server.handle());
             format!("{}; {}", show(&w), weather::report())
         }
         "weather" => match weather_hash(rest.strip_prefix("instant ").unwrap_or(rest)) {
             Ok(h) => {
-                weather::stop();
-                let mut queued = false;
-                let w = server.set_world(|w| queued = weather::request(w, h, rest.starts_with("instant ")));
+                let (w, queued) = weather::set(&server.handle(), h, rest.starts_with("instant "));
                 if queued { format!("{}; {h:08x} queued after current blend", show(&w)) } else { show(&w) }
             }
             Err(e) => e,
@@ -529,7 +653,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -562,6 +686,45 @@ fn split(to: ToList) -> Vec<(ToList, Option<bool>)> {
     vec![(entry(identity, "free roam", "freeroam"), Some(false)), (entry(key, "story mode", "story"), Some(true))]
 }
 
+/// How this server takes Fluxer passes: the server list's, and those of the
+/// signers named.
+fn fluxer_options(args: &Args) -> Result<larp_net::server::FluxerOptions, String> {
+    let mut trust = Vec::new();
+    for key in &args.fluxer_trust {
+        let key = key.trim().to_ascii_lowercase();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("--fluxer-trust {key}: a key is 64 hex digits"));
+        }
+        trust.push(key);
+    }
+    if args.fluxer_required {
+        println!("{} Fluxer sign-in: required to join", stamp());
+    }
+    Ok(larp_net::server::FluxerOptions { trust, required: args.fluxer_required })
+}
+
+fn reserve_join_tags(tags: &mut Vec<String>, first: bool, required: bool) {
+    tags.retain(|t| t != "first-join-v1" && t != "fluxer-required");
+    if first {
+        tags.insert(0, "first-join-v1".into());
+    }
+    if required {
+        // The list keeps only eight, including a possible mode prefix.
+        tags.insert(0, "fluxer-required".into());
+    }
+}
+
+#[test]
+fn required_tag_survives_the_list_limit() {
+    let mut tags: Vec<_> = (0..12).map(|i| i.to_string()).collect();
+    reserve_join_tags(&mut tags, true, true);
+    tags.insert(0, "story".into());
+    assert!(tags.iter().take(8).any(|t| t == "fluxer-required"));
+    assert!(tags.iter().take(8).any(|t| t == "first-join-v1"));
+    reserve_join_tags(&mut tags, true, false);
+    assert!(!tags.iter().any(|t| t == "fluxer-required"));
+}
+
 fn listing_of(args: &Args) -> Result<ToList, String> {
     let identity = Identity::load_or_create(std::path::Path::new(&args.key)).map_err(|e| format!("--key {}: {e}", args.key))?;
     let (address, port) = match &args.public {
@@ -572,10 +735,7 @@ fn listing_of(args: &Args) -> Result<ToList, String> {
         },
     };
     let mut tags: Vec<String> = args.tags.split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
-    tags.retain(|t| t != "first-join-v1");
-    if args.first_join {
-        tags.push("first-join-v1".into());
-    }
+    reserve_join_tags(&mut tags, args.first_join, args.fluxer_required);
     let story = if args.list_story {
         // Each entry says its own mode.
         tags.retain(|t| t != "freeroam" && t != "story");
@@ -607,18 +767,25 @@ fn serve(
     builds: BuildPolicy,
     world: World,
     (site, mut to): (String, ToList),
-    (who, public, open_port, introduce, config_path): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf),
+    (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
     (resource_dir, admins): (std::path::PathBuf, Admins),
     own_peds: bool,
+    held: bool,
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
-) {
+    fluxer: larp_net::server::FluxerOptions,
+) -> Option<restart::Prepared> {
+    // A new build that ended before it had started last time gives way.
+    restart::starting();
     let rt = tokio::runtime::Runtime::new().expect("a Tokio runtime");
     rt.block_on(async move {
         let bind = match larp_net::client::resolve(&bind) {
             Ok(b) => b,
-            Err(e) => return stop(format!("--bind: {e}")),
+            Err(e) => {
+                stop(format!("--bind: {e}"));
+                return None;
+            }
         };
         // Another server on this PC may have the port: the next free one then
         // (not with a tunnel, which leads to the port it was given).
@@ -627,22 +794,28 @@ fn serve(
         // A test rig on one PC ([`larp_net::meet::Ways::usual`]): act as if
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
-        let server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, ..ServerOptions::default() };
+        let mut server = loop {
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
-                Err(e) => return stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port())),
+                Err(e) => {
+                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()));
+                    return None;
+                }
             }
         };
         if server.addr.port() != bind.port() && bind.port() != 0 {
             println!("{} UDP port {} is in use on this PC: using {} instead", stamp(), bind.port(), server.addr.port());
         }
         server.set_own_peds(own_peds);
+        restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         println!("{} world: {}", stamp(), show(&server.world()));
-        let resources = resources::Resources::start(&server, resource_dir, admins.keys.clone(), |line| println!("{} {line}", stamp()));
+        let check_dir = resource_dir.clone();
+        let mut checking: Option<tokio::task::JoinHandle<()>> = None;
+        let resources = resources::Resources::start(&server, resource_dir.clone(), admins.keys.clone(), |line| println!("{} {line}", stamp()));
         let port = server.addr.port();
         if to.listing.port == 0 {
             to.listing.port = port;
@@ -691,10 +864,47 @@ fn serve(
         });
         let closing = closed();
         tokio::pin!(closing);
+        // `restart`: the countdown under way, and once it is over, what to start on.
+        let mut restarting: Option<restart::Pending> = None;
+        let mut restart_beat = tokio::time::interval(Duration::from_secs(1));
+        restart_beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut restart_next = None;
+        let tell_everyone = |text: &str| {
+            let handle = server.handle();
+            for p in server.players() {
+                handle.notice(p.id, text);
+            }
+            println!("{} {text}", stamp());
+        };
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
                 _ = &mut closing => break,
+                _ = restart_beat.tick(), if restarting.is_some() => {
+                    let Some(r) = restarting.as_mut() else { continue };
+                    let left = r.left(Instant::now());
+                    if restart::tell_now(left, r.told) {
+                        r.told = Some(left);
+                        tell_everyone(&format!("The server restarts {}. Your game reconnects by itself.", restart::wait_words(left)));
+                    }
+                    if left > 0 {
+                        continue;
+                    }
+                    let ready = r.update.as_ref().is_none_or(|u| u.is_finished());
+                    if !ready {
+                        if !r.waiting_said {
+                            r.waiting_said = true;
+                            println!("{} waiting for the update check to finish", stamp());
+                        }
+                        continue;
+                    }
+                    let prepared = match r.update.take() {
+                        Some(u) => u.await.unwrap_or_else(|e| restart::Prepared::Same(format!("the update check failed: {e}"))),
+                        None => restart::Prepared::Same("no update check".into()),
+                    };
+                    restart_next = Some(prepared);
+                    break;
+                }
                 _ = near_beat.tick() => {
                     let all: Vec<_> = entries.iter().map(|(to, _, mode)| (entry(to, *mode), to.identity.public_hex())).collect();
                     near.set(&all, port);
@@ -715,17 +925,17 @@ fn serve(
                     beats.reset_immediately();
                 }
                 _ = weather_beat.tick() => {
-                    if let Some(to) = weather::pending(&server.world()) {
-                        server.set_world(|w| weather::change(w, to, false));
-                    }
-                    if let Some(name) = weather::due() {
-                        let w = server.set_world(|w| { weather::request(w, joaat(name), false); });
+                    if let Some((name, w)) = weather::beat(&server.handle()) {
                         println!("{} weather now {name}: {}", stamp(), show(&w));
                     }
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
+                        // Seen on the list before it goes.
+                        if restarting.is_some() {
+                            listing.tags.insert(0, "restarting".into());
+                        }
                         if !with_public && let Some(port) = reach.outside_port() {
                             listing.port = port;
                         }
@@ -752,6 +962,16 @@ fn serve(
                     }
                 }
                 line = lines.recv(), if console => match line {
+                    Some(line) if line.trim() == "check" => {
+                        host_check::running(&reach, server.addr, bind.port());
+                        if checking.as_ref().is_some_and(|task| !task.is_finished()) {
+                            println!("look at this: host check still running; wait for its result");
+                        } else {
+                            let path = config_path.clone();
+                            let dir = check_dir.clone();
+                            checking = Some(tokio::task::spawn_blocking(move || host_check::disk(path, config_explicit, dir)));
+                        }
+                    }
                     Some(line) if matches!(line.split_whitespace().next(), Some("who" | "invite")) => {
                         let mut words = line.split_whitespace();
                         let said = match (words.next(), words.next()) {
@@ -776,6 +996,44 @@ fn serve(
                         };
                         println!("{} {said}", stamp());
                     }
+                    Some(line) if restart_words(&line, &resource_dir).is_some() => {
+                        let said = match restart_words(&line, &resource_dir) {
+                            Some(restart::Asked::Cancel) => match restarting.take() {
+                                Some(r) => {
+                                    if let Some(u) = r.update {
+                                        tokio::spawn(async move {
+                                            if let Ok(restart::Prepared::Update(s)) = u.await {
+                                                s.discard();
+                                            }
+                                        });
+                                    }
+                                    beats.reset_immediately();
+                                    tell_everyone("The restart is called off.");
+                                    String::new()
+                                }
+                                None => "no restart is coming (restart: in 30 seconds; restart now; restart 5m)".into(),
+                            },
+                            Some(restart::Asked::In(wait)) => match restarting.as_mut() {
+                                Some(r) if wait.is_zero() => {
+                                    r.at = Instant::now();
+                                    r.told = None;
+                                    String::new()
+                                }
+                                Some(r) => format!("a restart is coming {} (restart now: at once; restart cancel: not at all)", restart::wait_words(r.left(Instant::now()))),
+                                None => {
+                                    let update = tokio::task::spawn_blocking(|| restart::prepare(larp_net::BUILD));
+                                    restarting = Some(restart::Pending { at: Instant::now() + wait, told: None, update: Some(update), waiting_said: false });
+                                    restart_beat.reset_immediately();
+                                    beats.reset_immediately();
+                                    format!("restarting {}, on the latest release if it is newer than build {} (restart cancel: not at all)", restart::wait_words(wait.as_secs()), larp_net::BUILD)
+                                }
+                            },
+                            None => String::new(),
+                        };
+                        if !said.is_empty() {
+                            println!("{} {said}", stamp());
+                        }
+                    }
                     Some(line) => {
                         if line.trim() == "rules reload" {
                             match config::read(&config_path, true).ok().flatten().and_then(|c| c.rules(&config_path).ok()) {
@@ -795,17 +1053,45 @@ fn serve(
             }
         }
         println!("{} stopping; {} players were in", stamp(), server.players().len());
-        // A closed window leaves a few seconds: both at once.
+        // A closed window leaves a few seconds: the players and what is stored
+        // come first, the router meanwhile, the list last.
         let on_list = reach.on_list();
         let router = tokio::task::spawn_blocking(move || reach.close());
+        let left = server.goodbye().await;
+        // Those who did leave in time are handled in any case.
+        if !(resources.settle(std::time::Duration::from_secs(1)) && left) {
+            println!("{} the resources didn't hear of every player leaving in time", stamp());
+        }
+        if !store::flush(std::time::Duration::from_secs(2)) {
+            println!("{} what resources stored last could not be written", stamp());
+            // Starting again would carry on without it: the host decides.
+            if let Some(next) = restart_next.take() {
+                if let restart::Prepared::Update(s) = next {
+                    s.discard();
+                }
+                println!("{} not restarting: check the storage, then start the server again", stamp());
+            }
+        }
         if on_list {
             leave_list(&site, &entries).await;
         }
         let _ = router.await;
-        if !store::flush(std::time::Duration::from_secs(2)) {
-            println!("{} what resources stored last could not be written", stamp());
-        }
-    });
+        restart_next
+    })
+}
+
+/// `restart` for the whole server (`restart`, `restart now|cancel|<seconds>|<n>m`),
+/// unless the word after it is a resource's folder: `restart <resource>` stays the resource's.
+fn restart_words(line: &str, resources: &std::path::Path) -> Option<restart::Asked> {
+    let rest = line.trim().strip_prefix("restart")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let rest = rest.trim();
+    if !rest.is_empty() && resources.join(rest).is_dir() {
+        return None;
+    }
+    restart::parse(rest)
 }
 
 /// Each entry, what the list last said of it, and whose players it counts.
@@ -1018,6 +1304,22 @@ fn path_state(points: &[PathPoint], at_ms: u64) -> PlayerState {
     s
 }
 
+fn parse_hold(s:&str)->Result<larp_net::proto::Prop,String> {
+    let (hex,bone)=s.split_once(':').unwrap_or((s,"0"));
+    let hex=hex.strip_prefix("0x").or_else(||hex.strip_prefix("0X")).unwrap_or(hex);
+    let model=u64::from_str_radix(hex,16).map_err(|_|"expected hex object model")?;
+    let bone=bone.parse().map_err(|_|"expected decimal bone")?;
+    let prop=larp_net::proto::Prop{model,bone,offset:None,rotation:None};
+    prop.bounded().then_some(prop).ok_or_else(||"use nonzero model and bone 0..4095".into())
+}
+
+#[test]
+fn hold_argument() {
+    assert_eq!(parse_hold("0xF123456789abcdef:37").unwrap().bone,37);
+    assert_eq!(parse_hold("10").unwrap().model,16);
+    for bad in ["","0","a:","1:2:3","1:4096","1:-1"] {assert!(parse_hold(bad).is_err());}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bot(
     server: &str,
@@ -1028,6 +1330,8 @@ fn bot(
     stand: bool,
     path: Option<&str>,
     model: u64,
+    hat: Option<u32>,
+    hold: Option<larp_net::proto::Prop>,
     at: &str,
     seconds: f32,
     moves: Moves,
@@ -1035,8 +1339,9 @@ fn bot(
     talk: Talk,
     (people, churn, cars): (usize, f32, bool),
 ) {
-    // Ped models seen shared by real games.
-    const PEOPLE: [u64; 1] = [0x1eb9_238f_686a_8ffc];
+    // A man from the F3 list, who can sit in a car. The model that stood here
+    // before was a crow: it rode on the roof.
+    const PEOPLE: [u64; 1] = [0x6a80_c4af_9838_0786];
     let people_model = match std::env::var("BOT_PEOPLE_MODEL") {
         Ok(value) => {
             let hex = value.trim().trim_start_matches("0x").trim_start_matches("0X");
@@ -1048,6 +1353,12 @@ fn bot(
         Err(_) => if model != 0 { model } else { PEOPLE[0] },
     };
     let mirror = std::env::var_os("BOT_MIRROR").is_some();
+    if mirror && hat.is_some() { return eprintln!("Disable mirror for --hat"); }
+    let mut reported=std::collections::BTreeMap::new();
+    let mut cycle=None;
+    let mut next_hold=Instant::now();
+    let mut hat_tick = None;
+    let mut bare = std::collections::HashMap::<u32, u32>::new();
     let mut mirror_from = None;
     let mut mirror_look: Option<Vec<u32>> = None;
     let mut people_poses_sent = std::collections::HashMap::new();
@@ -1071,7 +1382,7 @@ fn bot(
     let centre: Vec<f32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let centre = [centre.first().copied().unwrap_or(0.0), centre.get(1).copied().unwrap_or(0.0), centre.get(2).copied().unwrap_or(0.0)];
     println!("{} bot {name} ({}) connecting to {server}", stamp(), &identity.public_hex()[..8]);
-    let client = match Client::connect_build(server, name, identity, None, Some(larp_net::BUILD)) {
+    let client = match Client::connect_bot(server, name, identity) {
         Ok(c) => c,
         Err(e) => return eprintln!("{e}"),
     };
@@ -1093,6 +1404,53 @@ fn bot(
     let mut player_pose_updates = 0u32;
     loop {
         let v = client.view();
+        if let Some(me)=v.id {
+            use larp_net::proto::{Place,Slot,ThingAction};
+            let now=Instant::now();
+            let start=*cycle.get_or_insert_with(|| {
+                if hold.is_some() && !v.things_enabled {println!("held items disabled by server");}
+                now
+            });
+            let mut mine=None;
+            let mut seen=std::collections::BTreeMap::new();
+            for item in v.things.values() {
+                if let Place::Attached{holder,slot}=item.place {
+                    if holder==me {
+                        if slot==Slot::Right {mine=Some(item);}
+                    } else {
+                        seen.insert((holder,item.id),item.rev);
+                        if reported.get(&(holder,item.id))!=Some(&item.rev) {
+                            println!("holding holder={holder} item={} {:016x}:{}",item.id,item.prop.model,item.prop.bone);
+                        }
+                    }
+                }
+            }
+            for &(holder,id) in reported.keys() {
+                if !seen.contains_key(&(holder,id)) {println!("no longer holding holder={holder} item={id}");}
+            }
+            reported=seen;
+            if let Some(prop)=hold && v.things_enabled && now>=next_hold {
+                let on=now.duration_since(start).as_secs()%20<10;
+                match (on,mine) {
+                    (true,None)=>client.thing(ThingAction::Make{prop,slot:Slot::Right}),
+                    (false,Some(item))=>client.thing(ThingAction::Stow{id:item.id,rev:item.rev}),
+                    _=>{}
+                }
+                next_hold=now+Duration::from_millis(500);
+            }
+        }
+        bare.retain(|id, item| {
+            if v.looks.get(id).is_some_and(|ids| ids.contains(item)) {
+                println!("hat on {item:08x}");
+                return false;
+            }
+            v.look_variants.get(id).is_some_and(|l| l.knocked_off.contains(item))
+        });
+        for (&id, look) in &v.look_variants {
+            if let [item] = look.knocked_off.as_slice() && bare.insert(id, *item) != Some(*item) {
+                println!("hat off {item:08x}");
+            }
+        }
         for (&id, &(seq, _, _)) in &v.poses {
             if player_pose_seen.insert(id, seq) != Some(seq) {
                 player_pose_updates += 1;
@@ -1361,7 +1719,17 @@ fn bot(
             seq += 1;
             let state = PlayerState { seq, time: start.elapsed().as_millis() as u32, pos: centre, heading: 90.0, health: 200, model, ..PlayerState::default() };
             // BOT_LOOK=<hex,...>: the clothes the bot says it wears.
-            if seq == 1 && let Ok(look) = std::env::var("BOT_LOOK") {
+            if let Some(item) = hat {
+                let now = Instant::now();
+                if hat_tick.is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_secs(10)) {
+                    let off = hat_tick.is_some_and(|(_, off): (Instant, bool)| !off);
+                    hat_tick = Some((now, off));
+                    let extra = off.then(|| larp_net::proto::LookVariants {
+                        model, pairs: vec![], preset: None, knocked_off: vec![item],
+                    });
+                    client.look_with_variants(if off { vec![] } else { vec![item] }, extra);
+                }
+            } else if seq == 1 && let Ok(look) = std::env::var("BOT_LOOK") {
                 client.look(look.split(',').filter_map(|h| u32::from_str_radix(h.trim(), 16).ok()).collect());
             }
             let mut state = moves.apply(state, start.elapsed().as_secs_f32());

@@ -73,7 +73,7 @@ unsafe extern "system" {
 }
 
 /// `jmp [rip]` to `to`.
-fn jump(to: usize) -> [u8; 14] {
+pub(crate) fn jump(to: usize) -> [u8; 14] {
     let mut j = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     j[6..].copy_from_slice(&(to as u64).to_le_bytes());
     j
@@ -235,13 +235,32 @@ fn guard_part(at: usize, head: &[u8]) -> Vec<u8> {
     stub
 }
 
+/// Whether `at` holds nothing but our own jump to a copy of `stub`, which
+/// runs the replaced instructions itself: for whoever checks a function's
+/// first bytes before calling it. Compared with what is there and not with
+/// what this run put there, as the guard may be an earlier load's.
+fn leads_to(at: usize, stub: &[u8]) -> bool {
+    let mut head = [0; 14];
+    if !crate::pool::copy(at, &mut head) || head[..6] != jump(0)[..6] { return false; }
+    let to = usize::from_le_bytes([head[6], head[7], head[8], head[9], head[10], head[11], head[12], head[13]]);
+    let mut there = vec![0; stub.len()];
+    crate::pool::copy(to, &mut there) && there == stub
+}
+
+/// Whether the lookup of a vehicle's control (`guards::CONTROL_AT`) is the
+/// title's own, behind the guard [`apply`] puts in front of it.
+pub(crate) fn control_guarded(base: usize) -> bool {
+    let at = base + guards::CONTROL_AT;
+    leads_to(at, &guards::nothing(&guards::CONTROL_BYTES, at + guards::CONTROL_BYTES.len()))
+}
+
 /// Puts a jump to `stub` over the `len` bytes at `at`, which start `expect`.
 fn patch(m: &Mod, what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8]) {
-    m.log(&format!("crashfix: {what}: {}", install(at, expect, len, stub)));
+    m.log(&format!("crashfix: {what}: {}", install(what, at, expect, len, stub)));
 }
 
 /// The same; what came of it.
-fn install(at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
+pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
     let at = at as *mut u8;
     // SAFETY: inside the title's code, which is mapped and readable.
     let now = unsafe { std::slice::from_raw_parts(at, len) };
@@ -271,6 +290,45 @@ fn install(at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
             VirtualFree(mem,0,0x8000);
             return "could not protect the stub; no guard".into();
         }
+        // From here on the allocation lives for the process, even on error.
+        // Already-patched entries may belong to someone else. Never follow
+        // those jumps or infer their extent from the current build.
+        let tag = match what {
+            "list walk" => "guard_walk",
+            "vehicle search" => "guard_seats",
+            "part update" => "guard_part",
+            "empty getter" => "guard_getter",
+            "part place" => "guard_place",
+            "vehicle update lookup" => "guard_vehicle",
+            "update allocation" => "guard_setup",
+            "update record" => "guard_record",
+            "update array" => "guard_array",
+            "update array scan" => "guard_scan",
+            "vehicle update boundary" => "guard_boundary",
+            "vehicle later consumer" => "guard_later",
+            "vehicle motion boundary" => "guard_motionentry",
+            "vehicle motion consumer" => "guard_motion",
+            "vehicle part set" => "guard_parts",
+            "vehicle collision target" => "guard_collision",
+            "vehicle part physics" => "guard_steer",
+            "linked object" => "guard_link",
+            "ground check" => "guard_ground",
+            "world unload" => "guard_destroy",
+            "vehicle contact surface" => "guard_contact",
+            "contacts given back" => "guard_contacts",
+            "held object" => "guard_held",
+            "vehicle piece" => "guard_piece",
+            "missing list" => "guard_list",
+            "model part" => "guard_model",
+            "driver's animation" => "guard_subject",
+            "handbrake" => "guard_brake",
+            "vehicle controls" => "guard_control",
+            "blip lookup" => "guard_blip",
+            "pause" => "guard_pause",
+            "crash camera" => "guard_crashcam",
+            _ => "guard",
+        };
+        crate::crash_place::register_code(tag, mem as usize, stub.len());
         if let Err(reason)=crate::code_patch::replace(at,&original,&over) {
             // It may have installed before a final protection/cache failure.
             // Keep the process-lifetime stub alive in either case.
@@ -283,6 +341,17 @@ fn install(at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_own_guard_is_told_from_another_jump() {
+        let stub = guards::nothing(&guards::CONTROL_BYTES, 0x1234_5678);
+        let other = guards::nothing(&guards::CONTROL_BYTES, 0x1234_5679);
+        let guarded = |to: &[u8]| jump(to.as_ptr() as usize);
+        assert!(leads_to(guarded(&stub).as_ptr() as usize, &stub));
+        assert!(!leads_to(guarded(&other).as_ptr() as usize, &stub));
+        assert!(!leads_to(jump(8).as_ptr() as usize, &stub));
+        assert!(!leads_to(stub.as_ptr() as usize, &stub));
+    }
 
     /// The guards in the title's own code, run: `SIXM_TITLE_IMAGE=<the image
     /// larp keeps> cargo test -p sixm title_image -- --ignored`.
@@ -313,7 +382,7 @@ mod tests {
             p.add(0x5F4_0580).copy_from_nonoverlapping(jump(fill as *const () as usize).as_ptr(), 14);
             let base = p as usize;
             later_guards(base, &|what, at, bytes, stub| {
-                assert_eq!(install(at, bytes, bytes.len(), stub), "the guard is in", "{what}");
+                assert_eq!(install(what, at, bytes, bytes.len(), stub), "the guard is in", "{what}");
             });
             let call = |at: usize, a: usize, b: usize| {
                 eprintln!("title+{at:X}");

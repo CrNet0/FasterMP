@@ -518,6 +518,8 @@ struct Running {
 
 #[derive(Default)]
 struct Runtime {
+    intent: Option<(u32, String, std::time::Instant, larp_mod_api::Guid)>,
+    visit: Option<(u32,u32,[Option<(u32,u32)>;3])>,
     running: BTreeMap<String, Running>,
     /// Resources asked for: name -> the hash expected.
     wanted: BTreeMap<String, String>,
@@ -619,8 +621,41 @@ fn keep(m: &Mod, b: &Bundle) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(text) = serde_json::to_string(b) {
-        let _ = std::fs::write(path, text);
+    // Whole or not at all, also with a second game open.
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    let Ok(text) = serde_json::to_string(b) else { return };
+    if std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &path)).is_err() {
+        let _ = std::fs::remove_file(&new);
+    } else if let Some(dir) = path.parent() {
+        prune(dir, &path, CACHE_MOST);
+    }
+}
+
+/// About how much of a player's disk the servers' files are kept on.
+const CACHE_MOST: u64 = 512 << 20;
+
+/// Removes the oldest bundles in `dir` beyond `most` bytes, never `newest`.
+/// One that is needed again is fetched again.
+fn prune(dir: &std::path::Path, newest: &std::path::Path, most: u64) {
+    let Ok(all) = std::fs::read_dir(dir) else { return };
+    let mut kept: Vec<_> = all
+        .flatten()
+        .filter_map(|f| {
+            let (path, about) = (f.path(), f.metadata().ok()?);
+            // Only what `keep` names: 64 hex digits. Nothing else is ours.
+            let ours = path.extension().is_some_and(|e| e == "json")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            (ours && about.is_file()).then(|| (path != newest, about.modified().ok(), about.len(), path))
+        })
+        .collect();
+    // The newest first, then by age.
+    kept.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut sum = 0u64;
+    for (older, _, len, path) in kept {
+        sum = sum.saturating_add(len);
+        if older && sum > most {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -637,7 +672,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         {
             let mut s = rt.shared.borrow_mut();
             s.me = view.as_ref().and_then(|v| v.id).map(|id| (id, crate::net::name(m)));
+            crate::script_map::refresh(client.and(view.as_ref()).filter(|v| v.id.is_some()));
             s.view = view;
+        }
+        if rt.intent.is_some() {
+            rt.check_intent(client.is_some_and(Client::joined).then(|| live_ped(m)).flatten());
         }
         for e in std::mem::take(&mut rt.queue) {
             rt.event(m, client, e);
@@ -650,6 +689,15 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
+        }
+        if let Some((id,stamp,anchors)) = rt.visit.take() && let Some(c) = client {
+            let v = c.view();
+            let result = if v.id.is_some() && live_ped(m).is_some() && !crate::tp::pending()
+                && crate::net::sample_clock().wrapping_sub(stamp) < 2000
+                && v.history.get(&id).is_some_and(|h| h.iter().any(|(s,_)| anchors.contains(&Some((s.time,s.seq))))) {
+                crate::tp::visit(m,&v,id,String::new(),true).map(|_| "Admin visit starting.".to_string())
+            } else { Err("Admin visit unavailable. Try again in Free Roam.".into()) };
+            crate::ui::notify(m,&result.unwrap_or_else(|e| e),4000);
         }
         // Never call a resource VM from the browser callback thread. Keep total
         // work bounded and let the browser expire unanswered requests.
@@ -819,6 +867,7 @@ pub fn eval(resource: &str, code: &str) -> Result<String, String> {
 
 /// Stops every resource (leaving a server, sixm unloading).
 pub fn stop_all(m: &Mod) {
+    crate::script_map::refresh(None);
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
         for n in names {
@@ -861,11 +910,13 @@ pub fn report() -> String {
     })
 }
 
-/// Whether any key of the keyboard is down (mouse buttons aside).
+/// Every key, mouse button and pad control that is down. When a menu closes
+/// they stay its own until let go of: the click that closed it is no shot,
+/// and doesn't open the microphone either.
 fn held_controls(m: &Mod) -> [u64;5] {
     let mut bits = [0;5];
     for k in (1u32..=6).filter(|k| *k != 3).chain(8..=254) {
-        if m.key_down(k) { bits[(k/64) as usize] |= 1 << (k%64); }
+        if crate::keys::down(m, k) { bits[(k/64) as usize] |= 1 << (k%64); }
     }
     if let Some(p) = crate::pad_source::sample(m) {
         bits[4] = crate::focus_release::held_pad(p);
@@ -1010,8 +1061,29 @@ fn equipment_deadline_observes_the_last_frame() {
     assert!(equipment_result(true, &mut false, || false, || false).unwrap().contains("may already"));
 }
 
+fn live_ped(m: &Mod) -> Option<larp_mod_api::Guid> {
+    game::player_ped(m).filter(|p| !crate::story::must_switch(m,false)
+        && !crate::combat::dead() && crate::tp::alive(m,*p))
+}
+
 impl Runtime {
+    fn check_intent(&mut self, live: Option<larp_mod_api::Guid>) {
+        if !self.intent.as_ref().is_some_and(|(_,_,at,p)| Some(*p) == live && at.elapsed().as_secs() < 2) {
+            self.intent = None; self.visit = None;
+        }
+    }
+
+    fn movement(&mut self, args: Vec<Json>) {
+        let Ok((op,code,stamp,id,anchors)) =
+            serde_json::from_value::<(String,String,u32,u32,[Option<(u32,u32)>;3])>(Json::Array(args)) else { return };
+        if matches!(op.as_str(),"goto" | "bring") && self.intent.take().is_some_and(|(target,expected,_,_)|
+            target == id && expected == code && (op == "goto") == code.is_empty()) {
+            self.visit = Some((id,stamp,anchors));
+        }
+    }
+
     fn change_server(&mut self) {
+        self.check_intent(None);
         self.queue.clear();
         self.changing_server = true;
     }
@@ -1031,7 +1103,9 @@ impl Runtime {
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
         match e {
+            Event::Connected { .. } => self.check_intent(None),
             Event::Disconnected(_) | Event::Refused(_) => {
+                self.check_intent(None);
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -1069,6 +1143,9 @@ impl Runtime {
                 self.wanted.remove(&b.name);
                 keep(m, &b);
                 self.start(m, b);
+            }
+            Event::Script { name, args } if name == "moderation:move" => {
+                if self.running.contains_key("moderation") { self.movement(args); }
             }
             Event::Script { name, args } => {
                 for (rname, r) in &self.running {
@@ -1117,6 +1194,7 @@ impl Runtime {
     }
 
     fn stop(&mut self, m: &Mod, name: &str) {
+        if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
         if name == larp_net::server::VOICE_RESOURCE {
             VOICE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
@@ -1354,7 +1432,17 @@ impl Runtime {
                         }
                     }
                     Out::Command(line) => match client {
-                        Some(c) => c.command(&line),
+                        Some(c) => {
+                            let mut words = line.split_whitespace();
+                            if let Some(cmd) = words.next().filter(|w| w.eq_ignore_ascii_case("goto") || w.eq_ignore_ascii_case("acceptbring")) {
+                                let id = words.next().and_then(|s| s.strip_prefix('#')?.parse::<u32>().ok());
+                                let code = if cmd.eq_ignore_ascii_case("goto") { Some("") } else { words.next() };
+                                self.intent = id.zip(code).filter(|_| words.next().is_none()
+                                    && self.running.contains_key("moderation") && c.joined())
+                                    .and_then(|(id,code)| Some((id,code.to_owned(),std::time::Instant::now(),live_ped(m)?)));
+                            }
+                            c.command(&line)
+                        },
                         None => say(m, "not connected", Tone::Warn),
                     },
                     Out::Execute(line) => self.execute(m, &line),
@@ -1940,6 +2028,30 @@ impl Runtime {
 #[cfg(test)]
 mod input_tests {
     #[test]
+    fn movement_never_crosses_lives_or_connections() {
+        let mut rt = super::Runtime::default();
+        let ped = larp_mod_api::Guid { low: 1, high: 0 };
+        let arm = || Some((7,"42".to_owned(),std::time::Instant::now(),ped));
+        let event = || vec![Json::from("bring"),"42".into(),1.into(),7.into(),serde_json::json!([[1050,30],[1000,29],[0,9]])];
+        rt.intent = arm(); rt.change_server();
+        assert!(rt.intent.is_none());
+        for live in [None, Some(larp_mod_api::Guid { low: 2, high: 0 })] {
+            rt.intent = arm(); rt.check_intent(live);
+            rt.movement(event());
+            assert!(rt.visit.is_none());
+        }
+        rt.intent = arm(); rt.check_intent(Some(ped));
+        rt.movement(event());
+        let (id,stamp,anchors) = rt.visit.take().unwrap();
+        assert_eq!((id,stamp),(7,1));
+        assert!(anchors.contains(&Some((0,9))) && !anchors.contains(&Some((0,8))));
+        rt.movement(event()); assert!(rt.visit.is_none());
+        rt.intent = Some((7,String::new(),std::time::Instant::now(),ped));
+        let mut go = event(); go[0] = "goto".into(); go[1] = "".into();
+        rt.movement(go); assert_eq!(rt.visit.take(),Some((7,1,anchors)));
+    }
+
+    #[test]
     fn switching_receivers_keeps_only_incoming_events() {
         use super::{Event, Runtime, Out};
         let mut rt = Runtime::default();
@@ -2310,4 +2422,31 @@ fn waypoint_event_preserves_native_precision() {
         assert!((echo - original).abs() <= original.abs() * 1e-12);
         assert_eq!(echo as f32, coordinate);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_oldest_bundles_go_when_they_take_too_much() {
+    let dir = std::env::temp_dir().join(format!("sixm-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("kept")).unwrap();
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+    let put = |name: String, age: u64| {
+        let path = dir.join(name);
+        std::fs::write(&path, [0; 100]).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(start - std::time::Duration::from_secs(age)).unwrap();
+        path
+    };
+    let bundle = |c: &str, age| put(format!("{}.json", c.repeat(64)), age);
+    // The one just written counts as the newest, whatever the clock says.
+    let (written, new, mid, old) = (bundle("d", 900), bundle("a", 1), bundle("b", 2), bundle("c", 3));
+    let others = [put("notes.json".into(), 999), put(format!("{}.txt", "e".repeat(64)), 999), put("kept/radar.json".into(), 999)];
+    prune(&dir, &written, 400);
+    assert!([&written, &new, &mid, &old].iter().all(|p| p.exists()), "all of it fits");
+    prune(&dir, &written, 250);
+    assert!(written.exists() && new.exists() && !mid.exists() && !old.exists());
+    prune(&dir, &written, 0);
+    assert!(written.exists() && !new.exists());
+    assert!(others.iter().all(|p| p.exists()), "nothing else is touched");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

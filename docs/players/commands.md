@@ -25,6 +25,8 @@ scripts; running client scripts get the next chance, then the server.
 | `/msg` | `#id text` | Same as `/w`. |
 | `/r` | `text` | Reply to your last whisper partner, including someone you wrote to. |
 | `/say` | `text` | **Admin:** broadcast as the server. |
+| `/time` | `21:30`, `freeze`, `run`, or nothing | **Admin:** set, stop or restart the clock for everyone, or show it. |
+| `/weather` | a name and optionally `now`, `cycle`, `none`, or nothing | **Admin:** change the weather for everyone, or show it. `cycle` lets it change by itself. |
 | `/ban` | `#id [reason]` | **Admin:** remove a non-admin and refuse their current key. |
 | `/whitelist` | `[on/off/add/remove/refused/after number]` | **Admin:** manage invitations privately. |
 | `/bans` | `[after number]` | **Admin:** private list of bans. |
@@ -33,6 +35,9 @@ scripts; running client scripts get the next chance, then the server.
 | `/announce` | `message` | **Admin:** send a public chat notice labelled "An admin" (1-160 characters, five seconds apart). |
 | `/players` | none | List names and IDs across zones; nonzero zones are marked. |
 | `/roster` | none | Toggle the session player list. |
+| `/goto` | `#id` | **Admin:** visit a non-admin in main Free Roam. |
+| `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
+| `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
 | `/zone` | `[number]` | Show or change zone (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
 | `/tp` | `#id` or `name` | Teleport near a visible player. |
 | `/tpwp` | none | Travel to your marker on the pause map. See [map marker and meeting friends](#map-marker-and-meeting-friends). |
@@ -73,8 +78,10 @@ apply, including permissions on commands sent through `execute`.
 | `discord` | `on` or `off` | Shows SixM on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
+| `save` | `[new/own/keep]` | Check which save free roam uses. The next time free roam loads, `new` starts it afresh and `own` starts it from a copy of your story. `keep` undoes either before then. |
 | `players` | none | Show your session and visible players, including round trips when measured. |
 | `peoplestate` | none | Show the game's counts of people and of requests that wait, for a report about invisible players. |
+| `pause` | `[status/trace]` | Show whether the world keeps running behind the pause menu, the game's pause tokens and clock, or the last calls for a pause token (`trace`), for reports about pausing. |
 | `ping` | `[id]` or `all` | Request round trips, default all. See `players`. |
 | `tp` | `#id` or `name` | Move near another visible player. |
 | `ride` | none | Ask to enter another player's vehicle as a passenger. |
@@ -99,6 +106,7 @@ commands you don't understand.
 | Console command | Arguments | Effect |
 |---|---|---|
 | `objects` | none | Inspect shared objects and their IDs. |
+| `crashcam` | none | Show whether a car crash's crash camera is kept off (on a server only) and for how many frames it has been, for reports about the camera. |
 | `share` | `[model [metres]]` | Request a shared vehicle, normally 6 m ahead. |
 | `drop` | `object-id` | Ask to remove a shared object; only its owner may. |
 | `vehicles` | none | Inspect parked vehicle handling. |
@@ -121,6 +129,8 @@ commands you don't understand.
 | `eval` | `resource code` | Evaluate code in a running client resource. |
 | `nui` | `[status/release]` or `press resource route [json]` | Check browser UI, release focus or invoke a resource's UI callback. |
 | `puppets` | `[on/off]` | Inspect or enable/disable the local copies of other players. Off removes the copies. |
+| `things` | none, or `watch <seconds>` | Show what your own character carries, uses and which hat it last lost. `watch` shows changes for up to 60 seconds. For testing; nothing is shared. |
+| `held` | none, `on`, `off`, `inspect`, or `try <model> [bone]` | Test of items in the hand that other players see. Off at first; switch it while disconnected, and the server needs `--held` too. `inspect` describes what you hold, `try` puts an object in your own hand for 20 seconds. |
 | `clips` | `[on/off]` | Report or switch animation clip handling. |
 | `poses` | `[on/off]` | Report or switch pose handling. |
 | `npctasks` | `[on/off]` | Switch NPC copy walking tasks; no argument enables. |
