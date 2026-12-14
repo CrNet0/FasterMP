@@ -5,6 +5,8 @@ import { readBoundedBody } from "./limits.js";
 const DISPLAY_SECONDS = 360;
 const MAX_BYTES = 1_048_576;
 const INTERVAL = 60_000;
+// Two copies' clocks may differ this much: such a row counts as seen now.
+const CLOCK_SKEW = 30;
 
 // Deployment configuration only. In particular, never use the incoming host.
 export function deploymentSeed({ VERCEL_ENV, VERCEL_PROJECT_PRODUCTION_URL: host } = process.env) {
@@ -15,15 +17,16 @@ export function deploymentSeed({ VERCEL_ENV, VERCEL_PROJECT_PRODUCTION_URL: host
 }
 
 // Reconstruct only public fields. An implicit address is present only in join.
+// A row that can't be used is null: it costs itself, not the others.
 function decode(p, sec) {
   const host = typeof p?.join === "string" && /^\[?([a-zA-Z0-9.:-]{1,253})\]?:\d+$/.exec(p.join);
   if (!host || typeof p.key !== "string" || !/^[0-9a-f]{64}$/.test(p.key) ||
       !Number.isSafeInteger(p.seen) || !Number.isSafeInteger(p.since) ||
-      p.since < 0 || p.since > p.seen || p.seen > sec ||
-      !Array.isArray(p.players) || !Array.isArray(p.tags)) throw Error("invalid listing");
+      p.since < 0 || p.since > p.seen || p.seen > sec + CLOCK_SKEW ||
+      !Array.isArray(p.players) || !Array.isArray(p.tags)) return null;
   const row = listingOf(p, host[1]);
-  if (typeof row === "string" || row.join !== p.join) throw Error("invalid join");
-  return { ...row, key: p.key, seen: p.seen, since: p.since };
+  if (typeof row === "string" || row.join !== p.join) return null;
+  return { ...row, key: p.key, seen: Math.min(p.seen, sec), since: Math.min(p.since, sec) };
 }
 
 export function publicHints({ now, maxServers, seed, waitMs = 400 }) {
@@ -61,7 +64,7 @@ export function publicHints({ now, maxServers, seed, waitMs = 400 }) {
       const data = JSON.parse(await readBoundedBody(response, MAX_BYTES));
       if (!Array.isArray(data?.servers) || data.servers.length > maxServers) return [];
       const sec = seconds();
-      return data.servers.map(row => decode(row, sec));
+      return data.servers.map(row => decode(row, sec)).filter(Boolean);
     };
     let timer;
     try {

@@ -59,11 +59,11 @@ for (const n of [2, 3]) test(n + " copies: sparse routing and no renewal by circ
   for (const copy of copies) assert.deepEqual(await keys(copy), []);
 });
 
-test("peer failures, oversized streams and mixed malformed snapshots do nothing", async t => {
+test("peer failures, oversized streams and malformed snapshots do nothing", async t => {
   const c = fixture(t);
   for (const seed of [
     () => { throw Error("offline"); }, () => answer(), () => new Response("{"),
-    () => answer(row("a", 900), {}), () => answer(row("a", 1001)),
+    () => answer({}), () => answer(row("a", 1031)), () => answer({ ...row("a", 998), join: "elsewhere" }),
     () => answer({ ...row("a", 998), description: "x".repeat(1048576) }),
     () => new Promise(() => {}),
   ]) {
@@ -71,6 +71,14 @@ test("peer failures, oversized streams and mixed malformed snapshots do nothing"
     await beat(s, "b", c.sec);
     assert.deepEqual(await keys(s), ["b"]);
   }
+});
+
+test("a row that can't be used costs itself only, and another copy's clock may be a little ahead", async t => {
+  const c = fixture(t);
+  const s = c.copy(() => answer(row("a", 1009), { ...row("b", 998), key: "x" }, null, row("d", 998)));
+  assert.deepEqual(await keys(s), ["a", "d"]);
+  // Seen now at the latest: a clock ahead doesn't keep a row longer.
+  assert.equal((await show(s)).find(r => r.name === "a").seen, 1000);
 });
 
 test("no loop or host reflection; no waiting on a heartbeat, even on a hung peer", async t => {
