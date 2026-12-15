@@ -456,6 +456,13 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("Cannot read existing SixM DLL: {e}")),
     };
+    // The game changed SixM to the build of the server the player plays on
+    // (a server can let in only its own): the latest release would only be
+    // changed back at the next join.
+    if let Some(build) = old.as_ref().and_then(|_| larp_net::same_build::pinned(mods)) {
+        say!("The server you play on runs SixM build {build}: SixM is left as it is, not replaced by the latest release.");
+        return Ok(());
+    }
     let old_hash = old.as_deref().map(sha256_hex);
     let known = json::<Manifest>(&state)
         .ok()
