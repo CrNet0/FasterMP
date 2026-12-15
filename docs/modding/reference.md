@@ -107,7 +107,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `teleport.player` | `who` | Void. Go near a player, as `/tp who` does: a name start or `#id`. Errors if empty. | `teleport.player("#5")` |
 | `car_tool` | `action` | Only in car-tools. `fix` or `flip` for the car you drive; the result is shown as a notice. | `car_tool("fix")` |
 | `god` | `on` | Only in god. True makes your own character invincible until false, the resource stops or you leave the server; set again on a new character, and other players' hits aren't applied. Protection the game gave itself is left alone. The server's god resource lets only admins ask. Nil in older games. | `god(true)` |
-| `god_state` | none | Only in god. Boolean: god mode is on now. A `god(true)` shows here once the game has applied it. Nil in older games. | `god_state()` |
+| `god_state` | none | Only in god. Boolean: god mode is on now, as the game has done it. Nil while a change asked for is still pending (also an off the game hasn't managed yet). Missing in older games. | `god_state()` |
 | `IsTitleOverlayOpen` | none | Boolean: title map/overlay state. | `IsTitleOverlayOpen()` |
 | `ui.page` | `page?` | Client boolean. [F3 page](menu-pages.md) for this VM; nil removes. Reserved for the menu directory in peds. | `ui.page(nil)` |
 | `ui.show` | `surface, columns, rows` | Boolean success. HUD unavailable while console open. Invalid surface raises. | `ui.show("left", 20, {{spans={{0,"Hi"}}}})` |

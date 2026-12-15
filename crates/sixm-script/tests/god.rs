@@ -134,7 +134,7 @@ fn an_older_game_or_no_answer_is_not_taken_for_god_mode() {
     vm.load("wait", "later()").unwrap();
     assert_eq!(
         sent(&vm).1,
-        json!(["Your game didn't answer: god mode may not have changed."])
+        json!(["God mode on was requested, but your game hasn't confirmed it yet."])
     );
     // A late timeout from an earlier /god says nothing about a newer one.
     god(&vm, 1, "off");
@@ -246,6 +246,10 @@ fn the_game_answers_once_it_has_done_it_and_says_when_it_cant() {
     for value in [json!(false), json!("yes")] {
         assert!(vm.fire_net("god:set", None, &[value]).is_empty());
     }
+    // Still pending (an off the game failed to do): no answer.
+    vm.load("pending", "state = nil").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert_eq!(said(), json!(2), "not done: no answer");
     vm.load("applied", "state = false").unwrap();
     assert!(vm.fire("tick", &[]).is_empty());
     assert_eq!(

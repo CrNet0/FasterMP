@@ -33,7 +33,8 @@ register_command("god", function(src, args)
 	set_timeout(5000, function()
 		if asked[src] and asked[src].n == n then
 			asked[src] = nil
-			say(src, "Your game didn't answer: god mode may not have changed.")
+			-- Asked, not confirmed: an off the game failed to do stays here.
+			say(src, "God mode " .. (if want then "on" else "off") .. " was requested, but your game hasn't confirmed it yet.")
 		end
 	end)
 end, {restricted=true, help="God mode for yourself: /god [on|off]", usage="/god [on|off]",

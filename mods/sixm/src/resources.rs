@@ -2393,10 +2393,12 @@ impl Runtime {
             let shared = self.shared.clone();
             vm.function("", "god", move |_, on: bool| {
                 shared.borrow_mut().god = Some(on);
+                crate::god::asked();
                 Ok(())
             })?;
-            // Whether it is on now: true only once the game applied it.
-            vm.function("", "god_state", move |_, ()| Ok(crate::god::on()))?;
+            // Whether it is on as the game has done it: nil while a change
+            // is still pending (an off whose undo fails stays nil).
+            vm.function("", "god_state", move |_, ()| Ok(crate::god::state()))?;
         }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;

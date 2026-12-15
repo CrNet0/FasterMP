@@ -4,9 +4,11 @@
 //! Only protection this set is undone: a character the game had made
 //! invincible already is left as the game had it. One whose undoing failed
 //! is tried again until it works or the character is gone. Other players'
-//! hits, which sixm relays itself, are not applied while it is on.
+//! hits, which sixm relays itself, are not applied while it is on. What the
+//! resource is told (`state`) is only what the game has done: an off whose
+//! undoing still fails is not off yet.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Args, Guid, Mod, game, natives as n};
@@ -23,6 +25,29 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Whether god mode is on: relayed hits on the player are not applied.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// What the game has done: 0 a change is still pending, 1 off, 2 on.
+static DONE: AtomicU8 = AtomicU8::new(1);
+
+/// Whether god mode is on as the game has done it: None while a change
+/// asked for hasn't been done yet.
+pub fn state() -> Option<bool> {
+    match DONE.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// A change was asked for: pending until a tick has done it, so the state
+/// of the frame before is never taken for its answer.
+pub fn asked() {
+    DONE.store(0, Ordering::Release);
+}
+
+fn done(state: Option<bool>) {
+    DONE.store(state.map_or(0, |on| 1 + on as u8), Ordering::Release);
 }
 
 /// What god mode needs of the game.
@@ -117,6 +142,20 @@ impl God {
         }
     }
 
+    /// Whether what is wanted is done: on once the character is set (or
+    /// the game protects it), off once every undo has worked or its
+    /// character is gone. None until then.
+    fn done(&self) -> Option<bool> {
+        if self.want {
+            self.held
+                .as_ref()
+                .is_some_and(|h| h.at.is_some())
+                .then_some(true)
+        } else {
+            (self.held.is_none() && self.undo.is_empty()).then_some(false)
+        }
+    }
+
     pub fn tick(&mut self, m: &Mod) {
         if self.want || self.held.is_some() || !self.undo.is_empty() {
             let ped = game::player_ped(m);
@@ -126,6 +165,7 @@ impl God {
         if ON.swap(on, Ordering::AcqRel) != on {
             m.log(&format!("god: {}", if on { "on" } else { "off" }));
         }
+        done(self.done());
     }
 
     /// The resource stopped (or the server is left): off now, and tried
@@ -134,6 +174,7 @@ impl God {
         self.want = false;
         self.step(&mut Live(m), None, Instant::now());
         ON.store(false, Ordering::Release);
+        done(self.done());
     }
 }
 
@@ -248,12 +289,55 @@ mod tests {
         g.want(false);
         g.step(&mut game, Some(B), t);
         assert!(game.on(B));
+        assert_eq!(g.done(), None, "not off while its undo fails");
         game.failing = false;
         game.gone.insert(B.low);
         let sets = game.sets;
         g.step(&mut game, None, t);
         assert_eq!(game.sets, sets);
         assert!(g.undo.is_empty());
+        assert_eq!(g.done(), Some(false), "gone: off");
+    }
+
+    #[test]
+    fn it_says_done_only_once_the_game_did_it() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        assert_eq!(g.done(), Some(false));
+        // On while the game's calls fail: not on until a retry works.
+        game.failing = true;
+        g.want(true);
+        for _ in 0..3 {
+            g.step(&mut game, Some(A), t);
+            assert_eq!(g.done(), None);
+        }
+        game.failing = false;
+        g.step(&mut game, Some(A), t);
+        assert_eq!(g.done(), Some(true));
+        // Off while failing: still on in the game, so not off.
+        game.failing = true;
+        g.want(false);
+        for later in [t, t + REFRESH, t + REFRESH * 2] {
+            g.step(&mut game, Some(A), later);
+            assert!(game.on(A));
+            assert_eq!(g.done(), None);
+        }
+        game.failing = false;
+        g.step(&mut game, Some(A), t + REFRESH * 2);
+        assert!(!game.on(A));
+        assert_eq!(g.done(), Some(false));
+        // Back on, a switch while failing, then back to A: its undo is
+        // called off, but it isn't on until it is set again.
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        game.failing = true;
+        g.step(&mut game, Some(B), t);
+        g.step(&mut game, Some(A), t);
+        game.invincible.insert(A.low, false);
+        assert_eq!(g.done(), None);
+        game.failing = false;
+        g.step(&mut game, Some(A), t);
+        assert!(game.on(A));
+        assert_eq!(g.done(), Some(true));
     }
 
     #[test]
