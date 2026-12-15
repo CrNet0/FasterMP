@@ -26,7 +26,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n};
+use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script};
 use larp_net::{Client, EntityRef, Event, Impact, View, World};
 
 use crate::{puppets, world};
@@ -134,7 +134,9 @@ struct Combat {
     swings_missed: u32,
     /// When the AI's melee damage was last set to none.
     ai_damage_off_at: Option<Instant>,
-    /// The game's max wanted level before we set it to 0 (put back on disconnect).
+    /// The game's max wanted level before we set it to 0 while the police
+    /// aren't allowed ([`police_allowed`]); put back when they are again,
+    /// in the story and on disconnect.
     wanted_before: Option<i32>,
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
@@ -177,6 +179,15 @@ pub fn dead() -> bool {
     combat().dead.is_some()
 }
 
+/// The player who hit us last, in the last [`KILL_WINDOW`]: their character
+/// is made here before others' ([`crate::killer_cam::first`]).
+pub fn attacker() -> Option<u32> {
+    let c = combat();
+    c.last_hit
+        .filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW)
+        .map(|(k, _, _)| k)
+}
+
 /// A new connection: the world is applied afresh.
 pub fn reset() {
     fall::connected();
@@ -191,7 +202,7 @@ pub fn reset() {
     c.health_trace = HealthTrace::default();
 }
 
-/// Disconnected: the game's AI does melee damage again, and the police
+/// On disconnect, restore the title's AI melee damage, and the police
 /// come as before.
 pub fn disconnected(m: &Mod) {
     combat().swing_edge = SwingEdge::default();
@@ -199,11 +210,55 @@ pub fn disconnected(m: &Mod) {
     if combat().weather.release() { world::set_weather(m, 0); }
     world::ai_melee_damage(m, None);
     crate::protection::drain(m);
+    restore_wanted(m);
+    combat().ai_damage_off_at = None;
+}
+
+/// Whether the game's police may chase us in free roam: only on a server
+/// whose welcome took up SHARED_WANTED (`wanted` on, the default) and never
+/// in a race. Otherwise, as before wanted levels: players are peds here and
+/// hitting one would be a crime, so the max wanted level is held at 0.
+pub(crate) fn police_allowed(mod_bits: u32, racing: bool) -> bool {
+    mod_bits & larp_net::world::SHARED_WANTED != 0 && !racing
+}
+
+/// Puts back the game's max wanted level, if we had set it to 0.
+fn restore_wanted(m: &Mod) {
     let prior = combat().wanted_before.take();
     if let Some(level) = prior {
-        world::set_max_wanted(m, level);
+        script::player::set_max_wanted_level(m, level);
     }
-    combat().ai_damage_off_at = None;
+}
+
+/// Holds the game's max wanted level at 0 while the police aren't allowed
+/// (the game's own is remembered once, when the hold starts, and set again
+/// every `refresh`), and puts it back as soon as they are.
+fn police(m: &Mod, allowed: bool, refresh: bool) {
+    if allowed {
+        restore_wanted(m);
+        return;
+    }
+    let holding = combat().wanted_before.is_some();
+    if !holding {
+        // A 0 read here can only be a respawn's brief reset
+        // ([`crate::wanted`]): the game's own cap is then the usual 5.
+        let before = script::player::get_max_wanted_level(m).filter(|n| *n > 0).unwrap_or(5);
+        combat().wanted_before = Some(before);
+    } else if !refresh {
+        return;
+    }
+    script::player::set_max_wanted_level(m, 0);
+}
+
+#[test]
+fn police_only_on_a_wanted_server_and_never_in_a_race() {
+    use larp_net::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED};
+    assert!(police_allowed(SHARED_WANTED, false));
+    assert!(police_allowed(COMPACT_POSE | COMPACT_STATE | SHARED_WANTED, false));
+    assert!(!police_allowed(SHARED_WANTED, true), "a race");
+    assert!(!police_allowed(COMPACT_POSE | COMPACT_STATE, false), "an old server, or `wanted = false`");
+    assert!(!police_allowed(0, false), "no features at all");
+    assert!(!police_allowed(0, true));
 }
 
 /// The resources keeping our player down, each with the ped it asked for:
@@ -341,11 +396,30 @@ pub fn set_spawn_point(m: &Mod, what: &str) -> Result<String, String> {
 
 /// One of the client's events: hits on us, deaths, the world.
 pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
-    let name = |id: u32| {
-        if view.id == Some(id) { "you".to_owned() } else { view.players.get(&id).map_or(format!("#{id}"), |p| p.name.clone()) }
+    let who = |id: u32| {
+        if view.id == Some(id) {
+            Who::Me
+        } else {
+            Who::Them(
+                view.players
+                    .get(&id)
+                    .map_or(format!("#{id}"), |p| p.name.clone()),
+            )
+        }
     };
     match *e {
         Event::Impact { from, ref impact } => {
+            // Never fall through to damage, health counters or kill attribution,
+            // including when the peer proposed malformed motion.
+            if impact.player_push() {
+                if impact.shove_id.is_some() && impact.valid_shove() && matches!(impact.target, EntityRef::Player(id) if Some(id)==view.id)
+                    && view.players.contains_key(&from) && Some(from) != view.id
+                    && view.states.get(&from).is_some_and(|(s,_)| s.health>0 && s.flags & (larp_net::flags::DEAD | larp_net::flags::IN_VEHICLE)==0)
+                    && combat().dead.is_none()
+                    && let (Some(me),Some(actor)) = (game::player_ped(m),puppets::ped_of(from))
+                { fall::shove(m, me, actor, from, impact); }
+                return;
+            }
             // On one of our NPCs: its owner's job is ours.
             let source = puppets::ped_of(from).filter(|&ped| world::exists(m, ped));
             if crate::npcs::apply(m, impact, source) || crate::objects::apply(m, impact) {
@@ -384,16 +458,14 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
         Event::Respawned(id) => puppets::life_changed(id, view.id),
         Event::Died { id, killer, .. } => {
             puppets::life_changed(id, view.id);
-            let line = match killer {
-                Some(k) => {
-                    if Some(k) == view.id {
-                        combat().kills += 1;
-                    }
-                    format!("{} killed {}", name(k), name(id))
-                }
-                None => format!("{} died", name(id)),
-            };
-            crate::ui::notify(&m, &line, 4000);
+            if killer.is_some() && killer == view.id {
+                combat().kills += 1;
+            }
+            // Our own death had its line when we died (see `tick`): never twice.
+            if view.id != Some(id) {
+                let line = feed_line(killer.map(who), who(id));
+                crate::ui::notify(m, &line, 4000);
+            }
         }
         Event::Melee { from, target } => {
             // Aimed at us: our ped; at someone else: their puppet here.
@@ -421,6 +493,37 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
         _ => {}
     }
     let _ = client;
+}
+
+/// Who a kill feed line names: us, or another player.
+#[derive(Clone, Debug, PartialEq)]
+enum Who {
+    Me,
+    Them(String),
+}
+
+/// The kill feed's line for a death: `killer` killed `dead`, or `dead` died.
+fn feed_line(killer: Option<Who>, dead: Who) -> String {
+    match (killer, dead) {
+        (Some(Who::Them(k)), Who::Me) => format!("{k} killed you"),
+        (Some(Who::Me), Who::Them(d)) => format!("You killed {d}"),
+        (Some(Who::Them(k)), Who::Them(d)) => format!("{k} killed {d}"),
+        (_, Who::Me) => "You died".into(),
+        (_, Who::Them(d)) => format!("{d} died"),
+    }
+}
+
+#[test]
+fn the_feed_says_who_killed_you_once_and_plainly() {
+    let ann = || Who::Them("Ann".into());
+    let bo = || Who::Them("Bo".into());
+    assert_eq!(feed_line(Some(ann()), Who::Me), "Ann killed you");
+    assert_eq!(feed_line(None, Who::Me), "You died");
+    assert_eq!(feed_line(Some(Who::Me), ann()), "You killed Ann");
+    assert_eq!(feed_line(Some(ann()), bo()), "Ann killed Bo");
+    assert_eq!(feed_line(None, bo()), "Bo died");
+    // Killing yourself is no kill.
+    assert_eq!(feed_line(Some(Who::Me), Who::Me), "You died");
 }
 
 // A downed NPC-style task is not the player's death. Use the entity death
@@ -545,7 +648,7 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
 }
 
 /// Every tick while connected: deaths, respawns, the world.
-pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
+pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
     let player = game::player_ped(m)?;
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
@@ -561,9 +664,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
     let respawn = c.dead.is_some_and(|since| respawn_due(since.elapsed(), c.holds.any()));
     let dead_now = life.unwrap_or(was_dead);
     let mut notify = false;
+    // We died just now, killed by this player or by nobody.
+    let mut killed = None;
     match (c.dead, dead_now) {
         (None, true) => {
             let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
+            killed = Some(killer.map(|(k, _)| k));
             client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
             c.dead = Some(Instant::now());
             c.deaths += 1;
@@ -601,9 +707,31 @@ pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
     }
     let changed = was_dead != c.dead.is_some();
     if changed { c.swing_edge = SwingEdge::default(); }
+    let back = was_dead && c.dead.is_none();
     drop(c);
+    if let Some(killer) = killed {
+        // Named only when they are still here and not us, as the server does.
+        let killer = killer.filter(|k| Some(*k) != view.id && view.players.contains_key(k));
+        let name = killer
+            .and_then(|k| view.players.get(&k))
+            .map(|p| Who::Them(p.name.clone()));
+        crate::ui::notify(m, &feed_line(name, Who::Me), 4000);
+        crate::killer_cam::died(m, view, killer);
+    }
+    // The killer camera never holds the respawn: it goes as we come back.
+    if back {
+        crate::killer_cam::stop(m);
+    }
     if notify { crate::ui::notify(&m, "sixm: respawned", 2000); }
-    if changed { puppets::local_changed(); }
+    if changed {
+        // Both instant resurrection and a later revival reach this edge.
+        if was_dead {
+            wanted.respawned(m, player, view);
+        } else {
+            wanted.died(m, player);
+        }
+        puppets::local_changed();
+    }
     if let Some((loss, impact_seen)) = health_loss {
         // Engine damage flags persist; they are hints, not per-hit attribution.
         let flag = |native| m.call(native, &Args::new().guid(player)).map_or(-1, |r| i32::from(r.bool()));
@@ -726,6 +854,8 @@ fn contact_life_requires_continuous_positive_observation() {
     assert_eq!(owner_dead(None, Some(20)), None);
     assert_eq!(owner_dead(Some(false), None), None);
 }
+
+pub(crate) fn attacking(actor: Guid) -> bool { fight_kind::attack(actor) == Some(true) }
 
 pub fn action(m: &Mod, client: &Client, observed: Option<Guid>, aimed: &mut Option<Guid>) -> Option<u64> {
     let Some(player) = observed else {
@@ -963,7 +1093,7 @@ impl LocalWeather {
 }
 
 /// Keeps this game's clock, weather and ambient in step with the server's.
-fn apply_world(m: &Mod, view: &View) {
+pub(crate) fn apply_world(m: &Mod, view: &View) {
     // Not while the game loads (a connection made at the loading screen
     // waits, as puppets and objects do). Deaths are still watched: a death
     // may fade the screen out.
@@ -974,25 +1104,23 @@ fn apply_world(m: &Mod, view: &View) {
     if crate::story::active(m) {
         if combat().weather.release() { world::set_weather(m, 0); }
         combat().applied = None;
+        restore_wanted(m);
         return;
     }
-    // Only players' hits do damage while connected (see the module's doc).
-    {
+    // Suppress duplicate melee damage from puppets.
+    let refresh = {
         let mut c = combat();
-        if c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
+        let due = c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY);
+        if due {
             c.ai_damage_off_at = Some(Instant::now());
             drop(c);
             world::ai_melee_damage(m, Some(0.0));
-            // Players are peds here: hitting one would be a crime. No
-            // wanted level while connected (the game's max is put back after).
-            if combat().wanted_before.is_none() {
-                let before = world::max_wanted(m).unwrap_or(5);
-                combat().wanted_before = Some(before);
-            }
-            world::set_max_wanted(m, 0);
-
         }
-    }
+        due
+    };
+    // The title handles wanted levels where the server shares them, outside
+    // races; elsewhere no police (see [`police_allowed`]).
+    police(m, police_allowed(view.mod_bits, crate::race::current_lock().is_some()), refresh);
     let Some(w) = view.world_now() else { return };
     // A racer sees the race's own time, weather and traffic.
     let w = crate::race::locked(w);
@@ -1031,6 +1159,10 @@ fn apply_world(m: &Mod, view: &View) {
 /// Impacts our player gave puppets this tick: to their players.
 pub fn hits_given(m: &Mod, client: &Client, hits: &[Impact]) {
     for i in hits {
+        if i.player_push() {
+            if i.valid_shove() { client.impact(*i); }
+            continue;
+        }
         let mut outgoing = *i;
         if outgoing.ragdoll {
             if outgoing.damage <= 0 { continue; }

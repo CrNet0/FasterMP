@@ -647,6 +647,9 @@ fn pad_button(name: &str) -> Option<u32> {
 fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     let errors = vm.fire("resource_stopping", &[]);
     crate::anim::release(name);
+    crate::game_phone::release(name);
+    crate::game_home::release(name);
+    crate::game_text::release(name);
     errors
 }
 
@@ -655,6 +658,9 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     // input claims and map marks
     shared.borrow_mut().release_failed_start(name);
     crate::anim::release(name);
+    crate::game_phone::release(name);
+    crate::game_home::release(name);
+    crate::game_text::release(name);
 }
 
 /// Only the failing handler's new claims are lost. Never undo a release.
@@ -714,6 +720,9 @@ struct Runtime {
     wanted: BTreeMap<String, String>,
     /// The network's events for resources, until the next tick.
     queue: Vec<Event>,
+    /// The server the resources came from: its certificate fingerprint,
+    /// taken at its welcome (which names them all before any can start).
+    server: Option<String>,
     changing_server: bool,
     shared: Rc<RefCell<Shared>>,
     /// Whether sixm holds the keys / wants text (for the console or a resource).
@@ -752,6 +761,10 @@ struct Held(Runtime);
 // ever touched with RT's lock held (every way in is `with_rt`), so no two
 // threads touch them at once; Luau has no tie to the thread that made it.
 unsafe impl Send for Held {}
+
+pub(crate) fn race_grid_busy() -> bool {
+    RT.try_lock().map_or(true, |rt| rt.0.race_car.grid_held())
+}
 
 fn with_rt<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     f(&mut RT.lock().unwrap_or_else(|e| e.into_inner()).0)
@@ -825,6 +838,22 @@ fn keep(m: &Mod, b: &Bundle) {
     } else if let Some(dir) = path.parent() {
         prune(dir, &path, CACHE_MOST);
     }
+}
+
+/// Where a FiveM resource keeps its values (`SetResourceKvp`): a folder for
+/// each server, named by its certificate, so another server with a resource
+/// of the same name can't read or change them (as in FiveM). Both names are
+/// the server's, so only plain ones name a file.
+fn kept_file(data: &std::path::Path, server: Option<&str>, name: &str) -> Result<std::path::PathBuf, String> {
+    let server = server.filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).ok_or(
+        // Not the server's doing: sixm missed its certificate. Better no
+        // start than values another server could read.
+        "sixm didn't learn which server this is, so it can't keep the resource's saved values apart from other servers'. This is a fault in sixm: please report it",
+    )?;
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return Err("its name is no plain word".into());
+    }
+    Ok(data.join("resources").join("kept").join(server.to_ascii_lowercase()).join(format!("{}.json", name.to_ascii_lowercase())))
 }
 
 /// About how much of a player's disk the servers' files are kept on.
@@ -1381,6 +1410,7 @@ impl Runtime {
             Event::Connected { .. } => self.check_intent(None),
             Event::Disconnected(_) | Event::Refused(_) => {
                 self.check_intent(None);
+                self.server = None;
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -1391,6 +1421,7 @@ impl Runtime {
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
             Event::Resources(list) => {
+                self.server = client.and_then(|c| c.with_view(|v| v.server.clone()));
                 let names: Vec<String> =
                     self.running.keys().filter(|n| !list.iter().any(|r| &r.name == *n)).cloned().collect();
                 for n in names {
@@ -1889,11 +1920,7 @@ impl Runtime {
             shared.borrow_mut().out.push(Out::Others(owner.clone(), event, to_json(lua, args)?));
             Ok(())
         })?;
-        // The name is the server's: only a plain one names a file.
-        if b.name.is_empty() || b.name.len() > 64 || !b.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
-            return Err("its name is no plain word".into());
-        }
-        vm.fivem_kvp(m.data_dir().join("resources").join("kept").join(format!("{}.json", b.name.to_ascii_lowercase())))?;
+        vm.fivem_kvp(kept_file(&m.data_dir(), self.server.as_deref(), &b.name)?)?;
         let shared = self.shared.clone();
         crate::fivem::enable(m, vm, &info, move || shared.borrow().me.as_ref().map(|(id, _)| *id))?;
         Ok(true)
@@ -2480,6 +2507,8 @@ impl Runtime {
         })?;
         vm.function("skin", "current", move |_, ()| Ok(crate::skin::current().map(|model| format!("{model:016x}"))))?;
         anim_api(vm)?;
+        phone_api(vm)?;
+        text_api(vm)?;
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
@@ -2654,6 +2683,200 @@ fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
         once,
         cancel_on_move,
         prop,
+    })
+}
+
+/// `phone.available()`, `phone.take(app, on)` and `phone.events()`: the
+/// game's own phone. A resource takes a stock app (its tile id as 8 hex
+/// digits): launching it opens nothing in the game and comes to the
+/// resource as a `taken` event, so it can show its own app in its place.
+/// Purely local; what an app does is still the server's to decide.
+fn phone_api(vm: &Vm) -> Result<(), String> {
+    vm.function("phone", "available", |_, ()| Ok(crate::game_phone::available()))?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "take", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app)
+            .ok_or_else(|| mlua::Error::runtime("app: the tile id as 8 hex digits"))?;
+        crate::game_phone::take(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    // An app of the resource's in the game phone's home grid: `name` its key,
+    // `words` the tile's name, `icon` a stock app whose icon it shows. Its
+    // launch comes as a `taken` event with the returned id. With `screen` (a
+    // stock app's id) the tile opens that app's screen instead: its rows come
+    // as `row`/`select` events of the returned id, and `phone.screen_texts`
+    // gives it its words while it is open.
+    let owner = vm.name().to_owned();
+    vm.function(
+        "phone",
+        "app_add",
+        move |_, (name, words, icon, screen): (String, String, Option<String>, Option<String>)| {
+            let stock = |v: Option<String>, what: &str| match v {
+                Some(i) => crate::game_phone::parse_app(&i)
+                    .filter(|a| crate::game_phone::known_stock(*a))
+                    .ok_or_else(|| mlua::Error::runtime(format!("{what}: a stock app's id as 8 hex digits"))),
+                None => Ok(0),
+            };
+            let screen = stock(screen, "screen")?;
+            let icon = match stock(icon, "icon")? {
+                0 => screen,
+                i => i,
+            };
+            crate::game_home::app_add(&owner, &name, &words, icon, false, screen)
+                .map(|id| format!("{id:08x}"))
+                .map_err(mlua::Error::runtime)
+        },
+    )?;
+    // A picture from a PNG the resource sent as base64 text (bundles carry
+    // text): its key, for `phone.app_icon`. Local to this game only.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "picture", move |_, (name, data): (String, String)| {
+        use base64::Engine as _;
+        if data.len() > 1_400_000 {
+            return Err(mlua::Error::runtime("picture: at most 1 MB of PNG"));
+        }
+        let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(clean.as_bytes())
+            .map_err(|e| mlua::Error::runtime(format!("picture: not base64: {e}")))?;
+        crate::game_picture::load(&owner, &name, &bytes)
+            .map(|key| format!("{key:016x}"))
+            .map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "app_icon", move |_, (name, key): (String, String)| {
+        let key = u64::from_str_radix(key.trim_start_matches("0x"), 16)
+            .ok()
+            .filter(|k| *k != 0)
+            .ok_or_else(|| mlua::Error::runtime("key: a picture's key from phone.picture"))?;
+        crate::game_home::app_icon(&owner, &name, key).map_err(mlua::Error::runtime)
+    })?;
+    // A picture of the borrowed screen (the title's key) shown as one of ours
+    // (a key from phone.picture) while the app is open; nil: the title's again.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_picture", move |_, (name, from, to): (String, String, Option<String>)| {
+        let key = |k: &str| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok().filter(|k| *k != 0);
+        let from = key(&from).ok_or_else(|| mlua::Error::runtime("from: the screen's picture key, 16 hex digits"))?;
+        let to = match to {
+            Some(t) => key(&t).ok_or_else(|| mlua::Error::runtime("to: a picture's key from phone.picture"))?,
+            None => 0,
+        };
+        crate::game_home::screen_picture(&owner, &name, from, to).map_err(mlua::Error::runtime)
+    })?;
+    // The albums an app borrowing the Gallery shows, and nothing else: a list
+    // of { title = words, cover = key?, photos = { key, ... } } (keys from
+    // phone.picture; no cover: the first photo).
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_gallery", move |_, (name, albums): (String, mlua::Table)| {
+        let key = |k: &str| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok().filter(|k| *k != 0);
+        let mut list = Vec::new();
+        for album in albums.sequence_values::<mlua::Table>() {
+            let album = album?;
+            let title: String = album.get("title")?;
+            let cover = match album.get::<Option<String>>("cover")? {
+                Some(c) => key(&c).ok_or_else(|| mlua::Error::runtime("cover: a picture's key from phone.picture"))?,
+                None => 0,
+            };
+            let mut photos = Vec::new();
+            if let Some(t) = album.get::<Option<mlua::Table>>("photos")? {
+                for p in t.sequence_values::<String>() {
+                    photos.push(key(&p?).ok_or_else(|| mlua::Error::runtime("photos: keys from phone.picture"))?);
+                }
+            }
+            list.push((title, cover, photos));
+        }
+        crate::game_home::screen_gallery(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    // Extra rows (0 to 2) the app's borrowed Settings screen shows.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_rows", move |_, (name, extra): (String, u8)| {
+        crate::game_home::screen_rows(&owner, &name, extra).map_err(mlua::Error::runtime)
+    })?;
+    // The rows of an app's list page (its row 1 opens it): up to 11 words,
+    // an empty table for no list.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_list", move |_, (name, rows): (String, mlua::Table)| {
+        let mut list = Vec::new();
+        for words in rows.sequence_values::<String>() {
+            let words = words?;
+            if words.len() > 256 {
+                return Err(mlua::Error::runtime("rows: at most 256 bytes each"));
+            }
+            list.push(words);
+        }
+        crate::game_home::screen_list(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    // The words an app's borrowed screen shows while it is open: a table of
+    // label (8 hex digits or a name) = words.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_texts", move |_, (name, texts): (String, mlua::Table)| {
+        let mut list = Vec::new();
+        for pair in texts.pairs::<String, String>() {
+            let (label, words) = pair?;
+            let label = crate::game_text::parse_label(&label).ok_or_else(|| mlua::Error::runtime("label: 8 hex digits or a label name"))?;
+            if words.len() > 256 {
+                return Err(mlua::Error::runtime("words: at most 256 bytes"));
+            }
+            list.push((label, words));
+        }
+        crate::game_home::screen_texts(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "app_remove", move |_, name: String| Ok(crate::game_home::app_remove(&owner, &name)))?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "hide", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app)
+            .filter(|a| crate::game_phone::known_stock(*a))
+            .ok_or_else(|| mlua::Error::runtime("app: a stock app's id as 8 hex digits"))?;
+        crate::game_home::hide(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    // The choices made in `app` (a stock app id or one of the resource's
+    // own tiles' ids) stop reaching the game and come as `select` events.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "capture", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app).ok_or_else(|| mlua::Error::runtime("app: 8 hex digits"))?;
+        crate::game_phone::capture(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "events", move |lua, ()| {
+        let list = lua.create_table()?;
+        for (i, e) in crate::game_phone::events_for(&owner).into_iter().enumerate() {
+            let t = lua.create_table()?;
+            t.set("kind", e.kind.name())?;
+            t.set("app", format!("{:08x}", e.app))?;
+            t.set("index", e.raw[1])?;
+            t.set("id", format!("{:08x}", e.raw[2]))?;
+            t.set("list", e.list)?;
+            list.set(i + 1, t)?;
+        }
+        Ok(list)
+    })
+}
+
+/// `text.set(label, words)`, `text.clear(label)` and `text.get(label)`: the
+/// game's own texts with other words (an app's name in the game's phone, the
+/// rows of a screen it borrows). A label is 8 hex digits or its name. Each
+/// label is one resource's at a time; all go back when it stops. Local only.
+fn text_api(vm: &Vm) -> Result<(), String> {
+    let bad = || mlua::Error::runtime("label: 8 hex digits or a label name");
+    let owner = vm.name().to_owned();
+    vm.function("text", "set", move |_, (label, words): (String, String)| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        crate::game_text::set(&owner, label, &words).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("text", "clear", move |_, label: String| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        Ok(crate::game_text::clear(&owner, label))
+    })?;
+    vm.function("text", "get", move |_, label: String| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        Ok(crate::game_text::get(label))
+    })?;
+    vm.function("text", "label", |_, words: String| {
+        crate::game_text::label(&words).map(|h| format!("{h:08x}")).map_err(mlua::Error::runtime)
+    })?;
+    vm.function("text", "hash", |_, name: String| {
+        Ok(crate::game_text::parse_label(&name).map(|h| format!("{h:08x}")))
     })
 }
 
@@ -3306,6 +3529,25 @@ fn waypoint_event_preserves_native_precision() {
         }
         assert!((echo - original).abs() <= original.abs() * 1e-12);
         assert_eq!(echo as f32, coordinate);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn each_server_keeps_its_own_resource_values() {
+    let data = std::path::Path::new("data");
+    let (a, b) = ("A".repeat(64), "b".repeat(64));
+    let at_a = kept_file(data, Some(&a), "qb-phone").unwrap();
+    let at_b = kept_file(data, Some(&b), "qb-phone").unwrap();
+    assert_ne!(at_a, at_b, "a resource of the same name on another server has its own file");
+    assert_eq!(at_a, data.join("resources").join("kept").join("a".repeat(64)).join("qb-phone.json"));
+    assert_eq!(kept_file(data, Some(&a), "QB-Phone").unwrap(), at_a);
+    // Only a plain server and a plain name make a file.
+    for server in [None, Some("../x"), Some(&*"a".repeat(63)), Some(&*format!("{}:", "a".repeat(63)))] {
+        assert!(kept_file(data, server, "radar").is_err(), "{server:?}");
+    }
+    for name in ["", "../radar", "a/b", "a.b", "radar:x", &"r".repeat(65)] {
+        assert!(kept_file(data, Some(&a), name).is_err(), "{name:?}");
     }
 }
 
