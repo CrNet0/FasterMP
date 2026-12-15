@@ -38,6 +38,29 @@ pub struct Moves { invites: BTreeMap<u32, Entry>, group: Option<Group> }
 // VM-owned: stopping/reloading moderation drops the queue and its timer.
 /// The most slots a game lays out (`GROUP_SLOTS` in sixm's `tp_target`).
 const GROUP_LIMIT: usize = 250;
+/// The slots builds up to 191 know: they lay out 0 to 63 and refuse the rest.
+/// Newer games put those 64 in the very same spots, so a group of old and new
+/// games lands apart as long as the old ones only get these.
+const OLD_GROUP_SLOTS: usize = 64;
+/// The first build that knows all of [`GROUP_LIMIT`].
+const ALL_SLOTS_FROM: u32 = 192;
+
+/// Landing slots for a group, in id order: older games first (the low slots
+/// are the only ones they know), then the newer ones after them. Older games
+/// past the 64 they know are left out; the second number says how many.
+fn assign_slots(mut players: Vec<(u32, bool)>) -> (Vec<(u32, usize)>, usize) {
+    players.sort_unstable_by_key(|&(id, old)| (!old, id));
+    let (mut out, mut left_out, mut next) = (Vec::new(), 0, 0);
+    for (id, old) in players {
+        if (old && next >= OLD_GROUP_SLOTS) || next >= GROUP_LIMIT {
+            left_out += 1;
+            continue;
+        }
+        out.push((id, next));
+        next += 1;
+    }
+    (out, left_out)
+}
 /// 32 a second: a full server is sent in a few seconds.
 const GROUP_BATCH: usize = 16;
 const GROUP_INTERVAL: Duration = Duration::from_millis(500);
@@ -45,7 +68,7 @@ const GROUP_INTERVAL: Duration = Duration::from_millis(500);
 /// target's place since the group began (once in `FAR_EVERY`, 1 s), so each
 /// game can check the centre it is given against where it sees the target.
 const GROUP_SETTLE: Duration = Duration::from_secs(1);
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Life { session: u64, since: Instant }
 fn life(p: &Peer) -> Option<Life> {
     ready(p).then_some(Life { session: p.session, since: p.mobility.since? })
@@ -150,19 +173,21 @@ impl Moves {
         let Some((target_life, origin)) = h.peers.get(&target)
             .and_then(|p| Some((life(p)?, p.raw_pose?.0)))
         else { return "The destination must be alive in main Free Roam.".into(); };
-        let mut pending: std::collections::VecDeque<_> = h.peers.iter().filter_map(|(&id, p)| {
+        let ready: Vec<(u32, Life, bool)> = h.peers.iter().filter_map(|(&id, p)| {
             if id == src || id == target || (!force && crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref())) {
                 return None;
             }
-            Some((id, life(p)?, 0))
+            Some((id, life(p)?, p.build.is_none_or(|b| b < ALL_SLOTS_FROM)))
         }).collect();
-        if pending.is_empty() { return "Nobody else is ready in main Free Roam.".into(); }
-        if pending.len() > GROUP_LIMIT { return "Group is too large; use individual moves.".into(); }
-        pending.make_contiguous().sort_unstable_by_key(|p| p.0);
-        for (slot, entry) in pending.iter_mut().enumerate() { entry.2 = slot; }
+        if ready.is_empty() { return "Nobody else is ready in main Free Roam.".into(); }
+        if ready.len() > GROUP_LIMIT { return "Group is too large; use individual moves.".into(); }
+        let (slots, left_out) = assign_slots(ready.iter().map(|&(id, _, old)| (id, old)).collect());
+        let pending: std::collections::VecDeque<_> = slots.into_iter()
+            .filter_map(|(id, slot)| ready.iter().find(|r| r.0 == id).map(|r| (id, r.1.clone(), slot)))
+            .collect();
         self.group = Some(Group { admin: src, admin_session: admin_life.session, target,
             target_session: target_life.session, origin, force, pending,
-            next: Instant::now() + GROUP_SETTLE, requested: 0, skipped: 0 });
+            next: Instant::now() + GROUP_SETTLE, requested: 0, skipped: left_out });
         "Group move queued; arrival is not confirmed.".into()
     }
 
@@ -364,4 +389,32 @@ fn a_group_stops_when_its_admin_or_destination_leaves_main_free_roam() {
 fn a_group_is_told_one_centre() {
     assert_eq!(group_code(5, [1.5, -20.0, 3.25]), "5 1.5 -20 3.25");
     assert!(GROUP_SETTLE >= crate::server::FAR_EVERY);
+}
+
+/// A group of old and new games: the old ones only get the 64 slots they
+/// know (which newer games lay out in the same spots), the new ones the rest,
+/// and nobody shares a slot.
+#[test]
+fn old_games_get_the_slots_they_know_and_nobody_shares_one() {
+    // 70 old games and 100 new ones, ids mixed.
+    let players: Vec<(u32, bool)> = (0..170).map(|i| (i * 7 % 1000, i % 17 < 7)).collect();
+    let old_count = players.iter().filter(|p| p.1).count();
+    let (slots, left_out) = assign_slots(players.clone());
+    let old: std::collections::HashSet<u32> = players.iter().filter(|p| p.1).map(|p| p.0).collect();
+    for &(id, slot) in &slots {
+        if old.contains(&id) { assert!(slot < OLD_GROUP_SLOTS, "old game {id} got slot {slot}"); }
+        assert!(slot < GROUP_LIMIT);
+    }
+    let mut seen: Vec<usize> = slots.iter().map(|s| s.1).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), slots.len(), "two players in one slot");
+    assert_eq!(left_out, old_count.saturating_sub(OLD_GROUP_SLOTS));
+    assert_eq!(slots.len() + left_out, players.len());
+    // New games only: all 250 slots are used.
+    let (slots, left_out) = assign_slots((0..250).map(|i| (i, false)).collect());
+    assert_eq!((slots.len(), left_out), (250, 0));
+    // Old games only: 64 fit, the rest are told about.
+    let (slots, left_out) = assign_slots((0..80).map(|i| (i, true)).collect());
+    assert_eq!((slots.len(), left_out), (64, 16));
 }

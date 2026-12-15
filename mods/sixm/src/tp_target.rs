@@ -93,26 +93,47 @@ pub(super) fn group_slot(centre: [f32; 3], seen: [f32; 3], age: Duration, slot: 
 
 /// How many players a group can place (`GROUP_LIMIT` in larp-net).
 pub(crate) const GROUP_SLOTS: u8 = 250;
-/// How far apart (m) slots are, along a ring and between rings: an admin's
-/// move takes everybody out of their car, so all arrive on foot.
+/// The rings of builds up to 191, kept exactly: slots 0 to 63 land in the same
+/// spot on every build, so a group of old and new games never shares one. The
+/// server gives older games only these (`OLD_GROUP_SLOTS` in larp-net). Cars
+/// have over 12 m between them.
+const OLD_RINGS: [(u16, f32); 4] = [(6, 16.0), (12, 29.0), (18, 42.0), (28, 55.0)];
+/// How far apart (m) the slots past the old rings are, along a ring and
+/// between rings: an admin's move takes everybody out of their car, so all
+/// arrive on foot.
 const SLOT_SPACING: f32 = 5.0;
-/// The nearest ring (m): clear of an aircraft the target may be in.
-const FIRST_RING: f32 = 16.0;
+/// The first ring past the old ones (m).
+const NEXT_RING: f32 = 60.0;
 
 /// The slot's place around the locally seen target, the nearest ring first.
-/// The last of [`GROUP_SLOTS`] is 46 m out.
+/// Slots 0 to 63 as builds up to 191 lay them out; the last of
+/// [`GROUP_SLOTS`] is 70 m out.
 pub(super) fn group_destination(pos: [f32; 3], age: Duration, slot: u8) -> Result<[f32; 3], String> {
     if slot >= GROUP_SLOTS {
         return Err("Invalid group landing slot.".into());
     }
-    let (mut at, mut radius) = (u16::from(slot), FIRST_RING);
-    let count = loop {
-        let count = (std::f32::consts::TAU * radius / SLOT_SPACING) as u16;
+    let mut at = u16::from(slot);
+    let mut ring = None;
+    for (count, radius) in OLD_RINGS {
         if at < count {
-            break count;
+            ring = Some((count, radius));
+            break;
         }
         at -= count;
-        radius += SLOT_SPACING;
+    }
+    let (count, radius) = match ring {
+        Some(r) => r,
+        None => {
+            let mut radius = NEXT_RING;
+            loop {
+                let count = (std::f32::consts::TAU * radius / SLOT_SPACING) as u16;
+                if at < count {
+                    break (count, radius);
+                }
+                at -= count;
+                radius += SLOT_SPACING;
+            }
+        }
     };
     let [x, y, z] = destination(pos, age, 0.0)?;
     let angle = f32::from(at) * std::f32::consts::TAU / f32::from(count);
@@ -221,11 +242,46 @@ fn group_slots_are_apart_and_reject_unusable_targets() {
             assert!((x-a).hypot(y-b) > 4.9);
         }
         let [x,y,_] = at(i);
-        assert!(x.hypot(y) >= BY_AIRCRAFT && x.hypot(y) < 47.0);
+        assert!(x.hypot(y) >= BY_AIRCRAFT && x.hypot(y) < 71.0);
     }
     assert!(group_destination([0.; 3], Duration::ZERO, GROUP_SLOTS).is_err());
     assert!(group_destination([0.; 3], Duration::from_secs(4), 0).is_err());
     assert!(group_destination([99_999., 0., 0.], Duration::ZERO, 0).is_err());
+}
+
+/// Builds up to 191 lay slots 0 to 63 out in these rings and refuse slot
+/// 64 on; ours must put every one of those 64 in the same spot, so a group of
+/// old and new games lands apart, and nothing of ours may come near them.
+#[test]
+fn old_and_new_games_land_in_the_same_spots_and_apart() {
+    use std::time::Duration;
+    fn old_layout(slot: u8) -> Option<[f32; 2]> {
+        let rings: [(u8, f32); 4] = [(6, 16.0), (12, 29.0), (18, 42.0), (28, 55.0)];
+        let mut at = slot;
+        let (count, radius) = rings.into_iter().find(|(count, _)| {
+            let here = at < *count;
+            if !here { at -= count; }
+            here
+        })?;
+        let angle = f32::from(at) * std::f32::consts::TAU / f32::from(count);
+        let (dy, dx) = angle.sin_cos();
+        Some([radius * dx, radius * dy])
+    }
+    let new = |slot| group_destination([0.; 3], Duration::ZERO, slot).unwrap();
+    for slot in 0..64 {
+        let [x, y] = old_layout(slot).unwrap();
+        let [a, b, _] = new(slot);
+        assert!((x - a).abs() < 1e-3 && (y - b).abs() < 1e-3, "slot {slot}");
+    }
+    assert!(old_layout(64).is_none(), "191 has no slot 64");
+    // Every slot of ours past the old ones keeps clear of every old one.
+    for slot in 64..GROUP_SLOTS {
+        let [a, b, _] = new(slot);
+        for old in 0..64 {
+            let [x, y] = old_layout(old).unwrap();
+            assert!((x - a).hypot(y - b) > 4.9, "slot {slot} near old {old}");
+        }
+    }
 }
 
 #[test]
