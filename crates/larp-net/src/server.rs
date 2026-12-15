@@ -3301,11 +3301,11 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, offer};
+    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
     assert_eq!(welcome_bits(all, true), all);
     assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false), Some(COMPACT_POSE | COMPACT_STATE));
+    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true), None);
