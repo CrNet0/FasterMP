@@ -794,8 +794,8 @@ async fn run(
     farewell: Arc<Farewell>,
 ) -> Result<String, Error> {
     let bind: SocketAddr = if to.is_some_and(|t| t.is_ipv6()) { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
-    let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(|e| Error::Io(e.to_string()))?;
-    let mut endpoint = socket.endpoint(None).map_err(|e| Error::Io(e.to_string()))?;
+    let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(crate::socket::refused)?;
+    let mut endpoint = socket.endpoint(None).map_err(crate::socket::refused)?;
     // Which server: its certificate, its code, or only an address.
     let named = pin.clone().or(code);
     let what = named.clone().or(to.map(|t| t.to_string())).unwrap_or_default();

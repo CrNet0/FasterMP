@@ -143,7 +143,11 @@ impl Ways {
             }
         };
         let at = tokio::task::spawn_blocking(move || crate::client::resolve(&at)).await.map_err(|e| Error::Io(e.to_string()))??;
-        let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(|e| Error::Io(e.to_string()))?;
+        let bind = if at.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let endpoint = std::net::UdpSocket::bind(bind)
+            .and_then(|s| Shared::new(s, false))
+            .and_then(|s| s.endpoint(None))
+            .map_err(crate::socket::refused)?;
         let connecting = endpoint.connect_with(tls::meet_config(fingerprint)?, at, "sixm").map_err(|e| Error::Io(e.to_string()))?;
         let conn = within(async { connecting.await.map_err(|e| Error::Io(format!("the introducer: {e}"))) }).await?;
         Ok((endpoint, conn))

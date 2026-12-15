@@ -1,0 +1,318 @@
+use std::io::{self, IoSliceMut, Write};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
+
+use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::io::{Interest, ReadBuf};
+use tokio::net::UdpSocket;
+
+pub(crate) fn refused(e: io::Error) -> crate::Error {
+    // The mod treats "refused" as terminal, unlike loss of a connection.
+    crate::Error::Io(format!("This system's network refused SixM's socket: {e}"))
+}
+
+#[derive(Debug)]
+pub(super) struct Transport {
+    io: UdpSocket,
+    tuned: Option<UdpSocketState>,
+    plain: AtomicBool,
+}
+
+impl Transport {
+    pub(super) fn open(
+        socket: std::net::UdpSocket,
+        force: bool,
+        tune: impl FnOnce(&std::net::UdpSocket) -> io::Result<UdpSocketState>,
+    ) -> io::Result<(Self, std::net::UdpSocket)> {
+        let (socket, tuned) = if force {
+            let _ = writeln!(io::stderr(), "SixM: plain UDP (SIXM_PLAIN_UDP=1)");
+            (socket, None)
+        } else {
+            match tune(&socket) {
+                Ok(state) => {
+                    let _ = writeln!(io::stderr(), "SixM: tuned UDP");
+                    (socket, Some(state))
+                }
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "SixM: plain UDP (tuning failed: {e})");
+                    // A failed setup may already have enabled UDP_GRO. A clone
+                    // shares that option and recv_from would lose boundaries.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let socket = {
+                        let addr = socket.local_addr()?;
+                        drop(socket);
+                        std::net::UdpSocket::bind(addr)?
+                    };
+                    (socket, None)
+                }
+            }
+        };
+        socket.set_nonblocking(true)?;
+        let raw = socket.try_clone()?;
+        // Do not let a restarted server inherit the old port.
+        #[cfg(windows)]
+        socket2::SockRef::from(&raw).set_no_inherit(true)?;
+        let io = UdpSocket::from_std(socket)?;
+        let plain = AtomicBool::new(tuned.is_none());
+        Ok((Self { io, tuned, plain }, raw))
+    }
+
+    fn send(
+        &self,
+        tx: &Transmit<'_>,
+        tuned_send: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.plain.load(Ordering::Relaxed) {
+            match tuned_send() {
+                Err(e) if matches!(e.raw_os_error(), Some(10022 | 22)) => {
+                    if !self.plain.swap(true, Ordering::Relaxed) {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "SixM: plain UDP send (tuned send failed: {e})"
+                        );
+                    }
+                }
+                result => return result,
+            }
+        }
+        // Retry the rejected datagram once. WouldBlock goes back to Quinn.
+        self.io.try_send_to(tx.contents, tx.destination).map(|_| ())
+    }
+
+    fn receiver(&self) -> Option<&UdpSocketState> {
+        // Linux/Android must still decode GRO after switching sends.
+        if self.plain.load(Ordering::Relaxed)
+            && !cfg!(any(target_os = "linux", target_os = "android"))
+        {
+            return None;
+        }
+        self.tuned.as_ref()
+    }
+}
+
+// A separate retained readiness future per connection: poll_send_ready
+// alone stores only one waker, even on a socket shared by many players.
+struct Writable {
+    socket: Arc<Transport>,
+    waiting: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for Writable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Writable")
+    }
+}
+
+impl UdpPoller for Writable {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let wait = this.waiting.get_or_insert_with(|| {
+            let socket = this.socket.clone();
+            Box::pin(async move { socket.io.writable().await })
+        });
+        let result = ready!(wait.as_mut().poll(cx));
+        this.waiting = None;
+        Poll::Ready(result)
+    }
+}
+
+impl AsyncUdpSocket for Transport {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Writable {
+            socket: self,
+            waiting: None,
+        })
+    }
+
+    fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
+        // TokioRuntime's wrapper uses UdpSocketState::send, which hides EINVAL.
+        self.send(tx, || {
+            self.io.try_io(Interest::WRITABLE, || {
+                self.tuned
+                    .as_ref()
+                    .expect("tuned sender")
+                    .try_send((&self.io).into(), tx)
+            })
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(state) = self.receiver() {
+            loop {
+                ready!(self.io.poll_recv_ready(cx))?;
+                match self.io.try_io(Interest::READABLE, || {
+                    state.recv((&self.io).into(), bufs, meta)
+                }) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return Poll::Ready(result),
+                }
+            }
+        }
+        let mut buf = ReadBuf::new(&mut bufs[0]);
+        let addr = match ready!(self.io.poll_recv_from(cx, &mut buf)) {
+            // Winsock discarded a datagram larger than our receive buffer.
+            // Lose that datagram, not every connection on the endpoint.
+            Err(e) if e.raw_os_error() == Some(10040) => return Poll::Ready(Ok(0)),
+            result => result?,
+        };
+        let len = buf.filled().len();
+        meta[0] = RecvMeta {
+            addr,
+            len,
+            stride: len.max(1),
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    // Keep the trait defaults (one transmit segment, may fragment) from
+    // the outset: an already buffered transmit must also fit plain UDP.
+    fn max_receive_segments(&self) -> usize {
+        self.receiver().map_or(1, UdpSocketState::gro_segments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::socket::{Heard, Shared, stun_server};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    fn local(force: bool) -> Arc<Shared> {
+        Shared::open(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            false,
+            force,
+        )
+        .unwrap()
+    }
+
+    async fn exchange(plain_server: bool) {
+        let config = crate::tls::server_config(None, false).unwrap().0;
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (server, mut client) = if plain_server {
+            (
+                local(true).endpoint(Some(config)).unwrap(),
+                quinn::Endpoint::client(addr).unwrap(),
+            )
+        } else {
+            (
+                quinn::Endpoint::server(config, addr).unwrap(),
+                local(true).endpoint(None).unwrap(),
+            )
+        };
+        client.set_default_client_config(crate::tls::client_config_pinned(None).unwrap());
+        let outgoing = client
+            .connect(server.local_addr().unwrap(), "sixm")
+            .unwrap();
+        let (a, b) = tokio::join!(outgoing, async { server.accept().await.unwrap().await });
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (mut send, mut reply) = a.open_bi().await.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        send.finish().unwrap();
+        let (mut answer, mut recv) = b.accept_bi().await.unwrap();
+        assert_eq!(recv.read_to_end(16).await.unwrap(), b"hello");
+        answer.write_all(b"back").await.unwrap();
+        answer.finish().unwrap();
+        assert_eq!(reply.read_to_end(16).await.unwrap(), b"back");
+    }
+
+    #[tokio::test]
+    async fn plain_client_to_normal_server() {
+        timeout(Duration::from_secs(10), exchange(false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_client_to_plain_server() {
+        timeout(Duration::from_secs(10), exchange(true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_still_sorts_knocks_and_stun() {
+        let s = local(true);
+        let _endpoint = s.endpoint(None).unwrap();
+        let mut heard = s.listen();
+        let me = s.local_addr().unwrap();
+        let other = local(true);
+        other.knock(me);
+        assert!(
+            matches!(timeout(Duration::from_secs(2), heard.recv()).await, Ok(Ok(Heard::Knock(addr))) if addr == other.local_addr().unwrap())
+        );
+        assert_eq!(s.outside(&[stun_server(0)]).await, [me]);
+    }
+
+    #[tokio::test]
+    async fn refused_tuning_keeps_port_and_uses_plain() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap();
+        let (transport, _) =
+            Transport::open(socket, false, |_| Err(io::Error::from_raw_os_error(10022))).unwrap();
+        assert_eq!(transport.local_addr().unwrap(), port);
+        assert!(transport.plain.load(Ordering::Relaxed));
+        assert!(transport.receiver().is_none());
+        assert_eq!(transport.max_transmit_segments(), 1);
+        assert_eq!(transport.max_receive_segments(), 1);
+        assert!(transport.may_fragment());
+        assert!(
+            refused(io::Error::from_raw_os_error(10022))
+                .to_string()
+                .contains("refused")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_send_retries_once_and_stays_plain() {
+        for errno in [10022, 22] {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (transport, _) = Transport::open(socket, true, |_| unreachable!()).unwrap();
+            // Inject the tuned operation without requiring support for it on this host.
+            transport.plain.store(false, Ordering::Relaxed);
+            let dest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let tx = Transmit {
+                destination: dest.local_addr().unwrap(),
+                contents: b"x",
+                ecn: None,
+                src_ip: None,
+                segment_size: None,
+            };
+            let busy = transport.send(&tx, || Err(io::ErrorKind::WouldBlock.into()));
+            assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(!transport.plain.load(Ordering::Relaxed));
+            timeout(Duration::from_secs(2), async {
+                transport.io.writable().await.unwrap();
+                transport
+                    .send(&tx, || Err(io::Error::from_raw_os_error(errno)))
+                    .unwrap();
+                transport
+                    .send(&tx, || panic!("tried tuning again"))
+                    .unwrap();
+                for _ in 0..2 {
+                    let mut b = [0; 4];
+                    assert_eq!(dest.recv_from(&mut b).await.unwrap().0, 1);
+                    assert_eq!(b[0], b'x');
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
