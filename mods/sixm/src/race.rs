@@ -789,6 +789,8 @@ pub(crate) struct RaceCar {
     /// Held still (before GO), and the car held.
     hold: bool,
     held: Option<larp_mod_api::Guid>,
+    /// A held car whose thaw failed (logged once).
+    unthawed: Option<larp_mod_api::Guid>,
     /// The car set down on the ground before it was held, or since when
     /// its ground is waited for.
     grounded: Option<larp_mod_api::Guid>,
@@ -872,16 +874,27 @@ impl RaceCar {
             solid(m, ours, other);
         }
         self.unhold(m);
-        let (swept, resets, wrecks, kept) = (self.swept, self.resets, self.wrecks, self.kept);
+        // A car still held (its thaw failed) is kept, to be let go later.
+        let (swept, resets, wrecks, kept, held) = (self.swept, self.resets, self.wrecks, self.kept, self.held);
         *self = Self::default();
-        (self.swept, self.resets, self.wrecks, self.kept) = (swept, resets, wrecks, kept);
+        (self.swept, self.resets, self.wrecks, self.kept, self.held) = (swept, resets, wrecks, kept, held);
     }
 
+    /// Lets the held car go. Its handle is kept until the game says it is
+    /// no longer frozen, or it is gone: tried again each tick, as a car
+    /// forgotten frozen stays still for good.
     fn unhold(&mut self, m: &Mod) {
-        if let Some(car) = self.held.take()
-            && crate::world::existence(m, car) == Some(true)
-        {
-            let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(false));
+        let Some(car) = self.held else { return };
+        let exists = crate::world::existence(m, car);
+        let thawed = exists == Some(true)
+            && m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(false)).is_some()
+            && larp_mod_api::script::entity::is_entity_frozen(m, car) == Some(false);
+        if let_go(exists, thawed) {
+            self.held = None;
+            self.unthawed = None;
+        } else if self.unthawed != Some(car) {
+            self.unthawed = Some(car);
+            m.log("race: the race's car did not thaw; tried again each tick");
         }
     }
 
@@ -924,7 +937,13 @@ impl RaceCar {
         if self.car.is_none() && self.ghosted.is_empty() && !self.ghost && self.held.is_none() {
             return;
         }
-        let Some(view) = view else { return };
+        let Some(view) = view else {
+            // A thaw that failed is tried again while not connected too.
+            if !self.hold {
+                self.unhold(m);
+            }
+            return;
+        };
         let mine = self.car.and_then(|id| crate::objects::paint_vehicle(view, id)).map(|(g, _)| g);
         let me = larp_mod_api::game::player_ped(m);
         self.seat_player(m, me, mine);
@@ -1085,7 +1104,9 @@ impl RaceCar {
             return;
         }
         let Some(me) = me else { return };
-        let out = car.is_none_or(|c| crate::world::vehicle_of(m, me) != Some(c));
+        // At its wheel: a passenger in it is not seated (and is moved over).
+        let driving = car.is_some_and(|c| drives(me, crate::world::seat_occupant(m, c, -1)));
+        let out = !driving;
         let too_soon = self.reset_at.is_some_and(|t| now.saturating_duration_since(t) < RESET_GAP);
         if let Some(at) = self.respawn
             && resets(true, self.reset_asked, self.seated && out && !crate::world::is_dead(m, me), too_soon)
@@ -1094,7 +1115,7 @@ impl RaceCar {
             return;
         }
         let Some(car) = car else { return };
-        if crate::world::vehicle_of(m, me) == Some(car) {
+        if driving {
             if !self.seated {
                 self.seated = true;
                 self.seat_until = None;
@@ -1144,13 +1165,25 @@ impl RaceCar {
         crate::world::set_velocity(m, car, Vector3::new(0.0, 0.0, 0.0));
         let _ = crate::world::set_coords_heading_no_offset(m, car, to, heading);
         crate::world::on_ground(m, car);
-        if crate::world::vehicle_of(m, me) != Some(car) {
+        if crate::world::ped_in_seat(m, car, -1) != Some(me) {
             crate::world::put_in(m, me, car, -1);
         }
         crate::world::set_engine(m, car, true);
         self.engine = Some(car);
         m.log(&format!("race: put back at {:.0},{:.0},{:.0}, repaired", at[0], at[1], at[2]));
     }
+}
+
+/// Whether `me` drives the race's car, from who its driver's seat holds
+/// (None: unreadable).
+fn drives(me: larp_mod_api::Guid, driver: Option<Option<larp_mod_api::Guid>>) -> bool {
+    driver == Some(Some(me))
+}
+
+/// Whether a held car's handle may go: it thawed, or it is gone. Unknown
+/// (the game's answer refused) keeps it.
+fn let_go(exists: Option<bool>, thawed: bool) -> bool {
+    thawed || exists == Some(false)
 }
 
 #[cfg(test)]
@@ -1313,6 +1346,24 @@ mod tests {
         set_lock(None);
         assert_eq!((w.hour, w.minute, w.second, w.weather, w.ambient), (21, 30, 0, l.weather, false));
         assert_eq!(locked(server), server);
+    }
+
+    #[test]
+    fn only_the_racer_at_the_wheel_is_seated() {
+        let me = larp_mod_api::Guid { low: 1, high: 2 };
+        let other = larp_mod_api::Guid { low: 3, high: 4 };
+        assert!(drives(me, Some(Some(me))));
+        assert!(!drives(me, Some(Some(other))), "a passenger, someone else driving");
+        assert!(!drives(me, Some(None)), "a passenger, nobody at the wheel");
+        assert!(!drives(me, None), "unreadable");
+    }
+
+    #[test]
+    fn a_held_car_is_forgotten_only_once_thawed_or_gone() {
+        assert!(let_go(Some(true), true));
+        assert!(!let_go(Some(true), false), "the thaw failed: kept to try again");
+        assert!(!let_go(None, false), "unknown whether it is there");
+        assert!(let_go(Some(false), false), "gone");
     }
 
     #[test]

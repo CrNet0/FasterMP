@@ -910,7 +910,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         }
         {
             let mut s = rt.shared.borrow_mut();
-            if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
+            if let Some(car) = s.race_seat.take() {
+                // Out of the race (left, finished): a move to its grid not
+                // yet started never comes.
+                if car.is_none() { crate::tp::drop_asked(crate::race::RESOURCE); }
+                rt.race_car.seat(car);
+            }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
             if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
@@ -1410,6 +1415,8 @@ impl Runtime {
         for e in r.vm.fire("resource_stopping", &[]) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
+        // A move it asked for that has not started goes with it.
+        crate::tp::drop_asked(name);
         let mut s = self.shared.borrow_mut();
         if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
             crate::nui::unmount(name);
@@ -2349,14 +2356,15 @@ impl Runtime {
             Value::Nil.into_lua_multi(lua)
         })?;
         // Going to a place (`crate::tp`, in stages when it is far).
+        let from = b.name.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground): (f32, f32, f32, Option<bool>)| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
             if ground == Some(true) {
-                crate::tp::ask_ground(x, y);
+                crate::tp::ask_ground(x, y, &from);
             } else {
-                crate::tp::ask_at(x, y, z);
+                crate::tp::ask_at(x, y, z, &from);
             }
             Ok(())
         })?;
