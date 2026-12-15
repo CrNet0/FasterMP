@@ -96,6 +96,13 @@ fn here(p: &Peer) -> bool {
     p.announced && p.conn.close_reason().is_none() && p.zone == 0
 }
 
+/// Whether a group goes on for its admin or its destination, as now seen
+/// (`session`, [`here`]): the same connection as when it began, still in main
+/// free roam. Neither needs to be alive or to have sent their place lately.
+fn stays(seen: Option<(u64, bool)>, session: u64) -> bool {
+    seen.is_some_and(|(now, here)| now == session && here)
+}
+
 /// Whether `p` is in, alive in main Free Roam and sending where they are.
 fn ready(p: &Peer) -> bool {
     here(p)
@@ -163,8 +170,9 @@ impl Moves {
         let Some(mut g) = self.group.take() else { return false; };
         let h = hub(&server.hub);
         let admin = h.peers.get(&g.admin).filter(|p| p.session == g.admin_session);
-        let destination = h.peers.get(&g.target).filter(|p| p.session == g.target_session && here(p));
-        let authorised = admin.is_some_and(|a| crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()));
+        let destination = h.peers.get(&g.target).filter(|p| stays(Some((p.session, here(p))), g.target_session));
+        let authorised = admin.is_some_and(|a| stays(Some((a.session, here(a))), g.admin_session)
+            && crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()));
         let (centre, force) = (g.origin, g.force);
         if g.advance(Instant::now(), enabled, authorised, destination.is_some(),
             |id, expected, slot| {
@@ -298,6 +306,58 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
     assert!(!g.advance(early, true, true, false, never));
     assert!(g.advance(now + GROUP_INTERVAL, true, true, true, |_, _, _| true));
     assert_eq!(g.pending.len(), 1);
+}
+
+#[test]
+fn a_group_stops_when_its_admin_or_destination_leaves_main_free_roam() {
+    let now = Instant::now();
+    let life = |session| Life {
+        session,
+        since: now,
+    };
+    let mut g = Group {
+        admin: 1,
+        admin_session: 1,
+        target: 2,
+        target_session: 2,
+        origin: [0.; 3],
+        force: false,
+        pending: (0..2 * GROUP_BATCH as u32)
+            .map(|i| (3 + i, life(3 + u64::from(i)), i as usize))
+            .collect(),
+        next: now,
+        requested: 0,
+        skipped: 0,
+    };
+    let (here, elsewhere) = (|s| Some((s, true)), |s| Some((s, false)));
+    assert!(stays(here(1), 1));
+    assert!(!stays(here(9), 1), "reconnected");
+    assert!(!stays(None, 1), "gone");
+    // A first batch, then the admin goes to a race while the destination stays.
+    assert!(g.advance(
+        now,
+        true,
+        stays(here(1), 1),
+        stays(here(2), 2),
+        |_, _, _| true
+    ));
+    let never = |_, _, _| -> bool { panic!("unexpected dispatch") };
+    let later = now + GROUP_INTERVAL;
+    assert!(!g.advance(
+        later,
+        true,
+        stays(elsewhere(1), 1),
+        stays(here(2), 2),
+        never
+    ));
+    assert!(!g.advance(
+        later,
+        true,
+        stays(here(1), 1),
+        stays(elsewhere(2), 2),
+        never
+    ));
+    assert_eq!(g.pending.len(), GROUP_BATCH);
 }
 
 #[test]
