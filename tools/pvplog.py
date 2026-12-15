@@ -7,6 +7,12 @@ the game's logs folder) and says how running, shooting and fighting looked.
 With one log: what this game sent, what it got from each player, and how
 their copies followed. With a second game's log of the same session, each
 copy here is also scored against what its player's own game sent (`tx`).
+
+    python tools/pvplog.py <log> --path <player id> [from_ms [to_ms]] > route.csv
+
+writes what that player's game sent, as it arrived, as a path the test bot
+plays back (`sixm-server bot ... --path route.csv`): the same running,
+aiming and firing again, at the same place, to try a change against.
 """
 import bisect
 import math
@@ -277,10 +283,40 @@ class Truth(Path):
         self.shots = [t for t, k, _ in rows if k == "shot"]
 
 
+def write_path(log, who, start, end):
+    """The states of player `who` that arrived between `start` and `end` (our
+    clock, ms), as the bot's path lines. Times are the sender's own clock, so
+    the path is as even as the sender made it, not as it arrived."""
+    _, rows = parse(log)
+    first = None
+    last = -1
+    print("# ms,x,y,z,heading,speed,flags,vehicle,pitch,roll,seat,vx,vy,vz,aimx,aimy,aimz,weapon")
+    for clock, kind, f in rows:
+        if kind != "rx" or f.get("id") != who or not start <= clock <= end:
+            continue
+        t = int(f["t"])
+        # A sender that started again counts its clock from nothing.
+        if first is None or t < first:
+            first, last = t, -1
+        if t - first <= last or "veh" in f:
+            continue
+        last = t - first
+        aim = f.get("aim", "0,0,0")
+        print(f"{last},{f['pos']},{f['hd']},{f['spd']},{int(f['fl'], 16)},0,0,0,-128,{f['vel']},{aim},{f['wpn']}")
+
+
 def main():
     paths = sys.argv[1:]
     if not paths:
         sys.exit(__doc__)
+    if "--path" in paths:
+        at = paths.index("--path")
+        rest = paths[at + 1:]
+        if at != 1 or not rest:
+            sys.exit(__doc__)
+        start = int(rest[1]) if len(rest) > 1 else 0
+        end = int(rest[2]) if len(rest) > 2 else 1 << 62
+        return write_path(paths[0], rest[0], start, end)
     parsed = {p: parse(p) for p in paths}
     for path in paths:
         # A log whose `tx` counts are another log's `rx` counts of a player is that player's.

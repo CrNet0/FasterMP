@@ -202,7 +202,7 @@ fn p3(v: [f32; 3]) -> String {
 fn state_text(s: &larp_net::PlayerState) -> String {
     let mut out = format!(
         "seq={} t={} pos={} hd={:.1} spd={:.2} vel={} fl={:x} hp={} wpn={:x}",
-        s.seq, s.time, p3(s.pos), s.heading, s.speed, p3(s.velocity), s.flags, s.health, s.weapon & 0xffff_ffff
+        s.seq, s.time, p3(s.pos), s.heading, s.speed, p3(s.velocity), s.flags, s.health, s.weapon
     );
     if s.vehicle != 0 {
         let _ = write!(out, " veh={:x} seat={}", s.vehicle & 0xffff_ffff, s.seat);
@@ -333,9 +333,9 @@ mod tests {
         let mut s = larp_net::PlayerState { seq: 7, time: 1234, pos: [1.0, 2.0, 3.0], heading: 90.0, speed: 2.5, flags: 0x601, health: 180, ..Default::default() };
         s.aim = [10.0, 20.0, 30.0];
         s.weapon = 0x1_362c_337e;
-        assert_eq!(state_text(&s), "seq=7 t=1234 pos=1.00,2.00,3.00 hd=90.0 spd=2.50 vel=0.00,0.00,0.00 fl=601 hp=180 wpn=362c337e aim=10.00,20.00,30.00");
+        assert_eq!(state_text(&s), "seq=7 t=1234 pos=1.00,2.00,3.00 hd=90.0 spd=2.50 vel=0.00,0.00,0.00 fl=601 hp=180 wpn=1362c337e aim=10.00,20.00,30.00");
         s.vehicle = 0xabc;
         s.seat = -1;
-        assert!(state_text(&s).ends_with("wpn=362c337e veh=abc seat=-1"));
+        assert!(state_text(&s).ends_with("wpn=1362c337e veh=abc seat=-1"));
     }
 }
