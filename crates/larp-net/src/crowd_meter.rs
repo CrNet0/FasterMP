@@ -244,7 +244,8 @@ fn run(n: usize, seconds: u32) {
     assert_eq!(server.players().len(), n);
     let before = before.unwrap();
     println!(
-        "n={n} UDP_Mbps={:.3} QUIC_lost={} offered_fanout={offered:?}",
+        "visible_n={} total_n={n} UDP_Mbps={:.3} QUIC_lost={} offered_fanout={offered:?}",
+        n - 1,
         (after.0 - before.0) as f64 * 8e-6 / seconds as f64,
         after.1 - before.1
     );
@@ -370,7 +371,7 @@ fn report(log: &[Sample], ids: &[u32], cars: &HashMap<u32, u32>, origin: Instant
 fn crowd_meter() {
     let seconds = std::env::var("METER_SECONDS").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(10);
     assert!((3..=60).contains(&seconds));
-    for n in [10, 20, 40] {
-        run(n, seconds);
+    for visible in [10, 20, 40] {
+        run(visible + 1, seconds);
     }
 }
