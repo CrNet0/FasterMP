@@ -82,12 +82,11 @@ pub(crate) fn report() -> String {
 fn sample() -> Option<Apps> { None }
 
 #[cfg(windows)]
-fn sample() -> Option<Apps> {
-    use std::sync::OnceLock;
+mod mem {
     unsafe extern "system" {
         fn ReadProcessMemory(process: isize, at: *const u8, out: *mut u8, size: usize, got: *mut usize) -> i32;
     }
-    fn copy(at: usize, out: &mut [u8]) -> Option<()> {
+    pub(super) fn copy(at: usize, out: &mut [u8]) -> Option<()> {
         if out.is_empty() { return Some(()); }
         if at < 0x10000 || at.checked_add(out.len()).is_none() { return None; }
         let mut got = 0;
@@ -95,15 +94,25 @@ fn sample() -> Option<Apps> {
         let ok = unsafe { ReadProcessMemory(-1, at as *const u8, out.as_mut_ptr(), out.len(), &mut got) };
         (ok != 0 && got == out.len()).then_some(())
     }
-    fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
+    pub(super) fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
         let mut b = [0; N];
         copy(at, &mut b)?;
         Some(b)
     }
-    fn ptr(at: usize) -> Option<usize> { usize::try_from(u64::from_le_bytes(bytes(at)?)).ok() }
-    const GET: usize = 0x4df8430;
+    pub(super) fn ptr(at: usize) -> Option<usize> { usize::try_from(u64::from_le_bytes(bytes(at)?)).ok() }
+}
+
+#[cfg(windows)]
+const GET: usize = 0x4df8430;
+#[cfg(windows)]
+const ROOT: usize = 0x999abd8;
+
+/// The title's base, once this build's registry code is where we expect it.
+#[cfg(windows)]
+fn base() -> Option<usize> {
+    use std::sync::OnceLock;
     static BASE: OnceLock<Option<usize>> = OnceLock::new();
-    let base = (*BASE.get_or_init(|| {
+    *BASE.get_or_init(|| {
         let b = crate::pool::title()?;
         // Registry singleton, table layout and both actual call-site keys, default accessor and phase.
         let guards: &[(usize, &[u8])] = &[
@@ -117,30 +126,193 @@ fn sample() -> Option<Apps> {
         guards.iter().all(|&(at, expected)| {
             let mut buf = [0; 16];
             let dst = &mut buf[..expected.len()];
-            copy(b + at, dst).is_some() && dst == expected
+            mem::copy(b + at, dst).is_some() && dst == expected
         }).then_some(b)
-    }))?;
-    let root = ptr(base + 0x999abd8)?;
+    })
+}
+
+/// `f` over the registry's rows (16 bytes each: key, then app), and its answer
+/// only if the table stayed the same while it ran.
+#[cfg(windows)]
+fn with_rows<R>(f: impl FnOnce(usize, &[u8]) -> R) -> Option<R> {
+    let base = base()?;
+    let root = mem::ptr(base + ROOT)?;
     if root < 0x10000 { return None; }
     let header_addr = root.checked_add(0x20)?;
-    let header: [u8; 10] = bytes(header_addr)?;
+    let header: [u8; 10] = mem::bytes(header_addr)?;
     let table = usize::try_from(u64::from_le_bytes(header[..8].try_into().ok()?)).ok()?;
     let count = usize::from(u16::from_le_bytes(header[8..].try_into().ok()?));
     if count > MAX_APPS { return None; }
     let mut rows = [0u8; 16 * MAX_APPS];
     let rows = &mut rows[..count * 16];
-    copy(table, rows)?;
-    let apps = [MAP, PAUSE].map(|key| {
-        let Some(obj) = entry(rows, key).and_then(|v| usize::try_from(v).ok()).filter(|&v| v != 0) else { return App::Missing };
-        let phase = || {
-            let vt = ptr(obj)?;
-            if ptr(vt.checked_add(0x28)?)? != base + GET { return None; }
-            Some(bytes::<1>(obj.checked_add(0x18 + 0x22)?)?[0])
-        };
-        phase().map_or(App::Unknown, App::Phase)
-    });
+    mem::copy(table, rows)?;
+    let answer = f(base, rows);
     // A page switch can exchange the backing table; do not apply its stale state.
-    (bytes::<10>(header_addr)? == header && ptr(base + 0x999abd8)? == root).then_some(apps)
+    (mem::bytes::<10>(header_addr)? == header && mem::ptr(base + ROOT)? == root).then_some(answer)
+}
+
+/// An app's phase, read through the default accessor only; and the byte at
+/// the phase's place whatever the accessor (for `uiapps`, never trusted).
+#[cfg(windows)]
+fn app(base: usize, value: u64) -> (App, Option<u8>) {
+    let Some(obj) = usize::try_from(value).ok().filter(|&v| v != 0) else { return (App::Missing, None) };
+    let raw = obj.checked_add(0x18 + 0x22).and_then(mem::bytes::<1>).map(|b| b[0]);
+    let default = || -> Option<bool> {
+        let vt = mem::ptr(obj)?;
+        Some(mem::ptr(vt.checked_add(0x28)?)? == base + GET)
+    };
+    match (default(), raw) {
+        (Some(true), Some(p)) => (App::Phase(p), raw),
+        _ => (App::Unknown, raw),
+    }
+}
+
+#[cfg(windows)]
+fn sample() -> Option<Apps> {
+    with_rows(|base, rows| [MAP, PAUSE].map(|key| entry(rows, key).map_or(App::Missing, |v| app(base, v).0)))
+}
+
+// `uiapps`: every app in the registry, to find which ones the game's own
+// HUD (the health, stamina and focus bars) shows and hides. For developers:
+// it reads, never writes, and nothing acts on what it finds.
+
+/// One app as `uiapps` sees it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct Row {
+    hash: u32,
+    app: App,
+    raw: Option<u8>,
+}
+
+#[cfg(windows)]
+fn rows() -> Option<Vec<Row>> {
+    with_rows(|base, rows| {
+        rows.chunks_exact(16)
+            .map(|r| {
+                let hash = u32::from_le_bytes(r[..4].try_into().unwrap_or_default());
+                let (app, raw) = app(base, u64::from_le_bytes(r[8..].try_into().unwrap_or_default()));
+                Row { hash, app, raw }
+            })
+            .collect()
+    })
+}
+#[cfg(not(windows))]
+fn rows() -> Option<Vec<Row>> { None }
+
+/// Names to try against the registry's keys. Only a hash that matches gets a
+/// name; the rest show as their hash.
+const GUESSES: &[&str] = &[
+    "map", "pause_menu", "hud", "player_hud", "hud_main", "main_hud", "ingame_hud", "mp_hud", "hud_cores",
+    "cores", "core_hud", "player_cores", "status_bars", "player_status", "stats", "health", "stamina",
+    "focus", "dead_eye", "deadeye", "radar", "minimap", "hud_quick_select", "weapon_wheel", "feed",
+    "notifications", "phone", "inventory", "reticle", "hud_prompts",
+];
+
+fn name(hash: u32) -> Option<&'static str> {
+    GUESSES.iter().copied().find(|g| crate::script_markers::joaat(g) == hash)
+}
+
+fn said(row: &Row) -> String {
+    let who = name(row.hash).map_or(String::new(), |n| format!(" {n}"));
+    let what = match (row.app, row.raw) {
+        (App::Phase(p), _) => format!("phase {p}"),
+        (App::Missing, _) => "none".into(),
+        (App::Unknown, Some(b)) => format!("phase? {b} (own accessor)"),
+        (App::Unknown, None) => "unreadable".into(),
+    };
+    format!("0x{:08x}{who}: {what}", row.hash)
+}
+
+/// What changed since `last`, which becomes `now`.
+fn changes(last: &mut Vec<Row>, now: Vec<Row>) -> Vec<String> {
+    let mut out = vec![];
+    for row in &now {
+        match last.iter().find(|r| r.hash == row.hash) {
+            Some(old) if old != row => out.push(format!("{} -> {}", said(old), said(row).split_once(": ").map_or("", |s| s.1))),
+            Some(_) => {}
+            None => out.push(format!("new {}", said(row))),
+        }
+    }
+    for old in last.iter().filter(|o| !now.iter().any(|r| r.hash == o.hash)) {
+        out.push(format!("gone {}", said(old)));
+    }
+    *last = now;
+    out
+}
+
+const WATCH_STEP: Duration = Duration::from_millis(100);
+
+struct Watch {
+    start: Instant,
+    end: Instant,
+    next: Instant,
+    last: Vec<Row>,
+}
+
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+pub(crate) fn stop() {
+    *WATCH.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn span(words: &[&str]) -> Result<Option<Duration>, String> {
+    const USE: &str = "Use uiapps, uiapps watch [seconds from 1 to 300] or uiapps stop";
+    match words {
+        [] => Ok(None),
+        ["watch"] => Ok(Some(Duration::from_secs(60))),
+        ["watch", s] => match s.parse::<u64>() {
+            Ok(n @ 1..=300) => Ok(Some(Duration::from_secs(n))),
+            _ => Err(USE.into()),
+        },
+        _ => Err(USE.into()),
+    }
+}
+
+pub(crate) fn command(m: &larp_mod_api::Mod, words: &[&str]) -> Result<String, String> {
+    if words == ["stop"] {
+        stop();
+        return Ok("uiapps watch stopped".into());
+    }
+    let span = span(words)?;
+    stop();
+    let now_rows = rows().ok_or("couldn't read the game's UI apps (another build of the game, or not loaded yet)")?;
+    let on: Vec<String> = now_rows.iter().filter(|r| r.app == App::Phase(2)).map(said).collect();
+    let mut out = vec![format!("{} UI apps; on screen (phase 2): {}", now_rows.len(), if on.is_empty() { "none".into() } else { on.join(", ") })];
+    out.extend(now_rows.iter().map(said));
+    for l in &out {
+        m.log(&format!("uiapps: {l}"));
+    }
+    if let Some(span) = span {
+        let now = Instant::now();
+        *WATCH.lock().unwrap_or_else(|p| p.into_inner()) = Some(Watch { start: now, end: now + span, next: now + WATCH_STEP, last: now_rows });
+        out.push(format!("Watching for {} s: each change goes to the console and the log. uiapps stop ends it.", span.as_secs()));
+    }
+    Ok(out.join("\n"))
+}
+
+pub(crate) fn tick(m: &larp_mod_api::Mod) {
+    let mut slot = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(w) = slot.as_mut() else { return };
+    let now = Instant::now();
+    if now >= w.end {
+        *slot = None;
+        drop(slot);
+        m.log("uiapps: watch done");
+        crate::console::line(m, "uiapps watch done", larp_mod_api::Tone::Value);
+        return;
+    }
+    if now < w.next { return; }
+    w.next = now + WATCH_STEP;
+    // Memory reads only, no natives, so the lock may stay held.
+    let Some(current) = rows() else { return };
+    let at = now.saturating_duration_since(w.start).as_secs_f32();
+    let lines = changes(&mut w.last, current);
+    drop(slot);
+    for l in lines {
+        let l = format!("{at:.1}s {l}");
+        m.log(&format!("uiapps: {l}"));
+        crate::console::line(m, &l, larp_mod_api::Tone::Value);
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +341,32 @@ mod tests {
         m.observe(t + 2*STEP, [App::Missing, App::Phase(2)]); assert!(m.hidden);
         m.observe(t + 2*STEP + BRIDGE, [App::Unknown; 2]); assert!(!m.hidden);
         assert_eq!(m.edges, 1);
+    }
+    #[test]
+    fn uiapps_names_only_matching_hashes_and_says_each_change() {
+        assert_eq!(name(MAP), Some("map"));
+        assert_eq!(name(PAUSE), Some("pause_menu"));
+        assert_eq!(name(1), None);
+        let row = |hash, app, raw| Row { hash, app, raw };
+        let mut last = vec![row(MAP, App::Phase(1), Some(1)), row(7, App::Unknown, Some(0)), row(9, App::Phase(0), Some(0))];
+        let now = vec![row(MAP, App::Phase(2), Some(2)), row(7, App::Unknown, Some(0)), row(8, App::Missing, None)];
+        assert_eq!(changes(&mut last, now.clone()), vec![
+            "0x8646b488 map: phase 1 -> phase 2".to_owned(),
+            "new 0x00000008: none".to_owned(),
+            "gone 0x00000009: phase 0".to_owned(),
+        ]);
+        assert_eq!(last, now);
+        assert!(changes(&mut last, now.clone()).is_empty());
+        assert_eq!(said(&row(7, App::Unknown, Some(3))), "0x00000007: phase? 3 (own accessor)");
+    }
+    #[test]
+    fn uiapps_watch_takes_one_to_300_seconds() {
+        assert_eq!(span(&[]), Ok(None));
+        assert_eq!(span(&["watch"]), Ok(Some(Duration::from_secs(60))));
+        assert_eq!(span(&["watch", "300"]), Ok(Some(Duration::from_secs(300))));
+        for bad in [&["watch", "0"][..], &["watch", "301"], &["watch", "x"], &["look"]] {
+            assert!(span(bad).is_err());
+        }
     }
 }
 
