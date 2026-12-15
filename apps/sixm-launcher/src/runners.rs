@@ -181,8 +181,23 @@ fn memfind(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Which runner a program is: by its name, then by what it reads.
+/// Which runner a program is: by its name, then by what it reads. Remembered,
+/// so the window can ask again for free.
 pub fn family(exe: &Path) -> Result<Family, String> {
+    static SEEN: std::sync::Mutex<Vec<(PathBuf, Result<Family, String>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, f)) = seen.iter().find(|(p, _)| p == exe) {
+        return f.clone();
+    }
+    let f = family_of(exe);
+    seen.push((exe.to_owned(), f.clone()));
+    f
+}
+
+fn family_of(exe: &Path) -> Result<Family, String> {
     let name = exe
         .file_name()
         .and_then(|n| n.to_str())

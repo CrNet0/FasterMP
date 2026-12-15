@@ -11,10 +11,14 @@ install LARP or download the game. No separate host download is needed.
    Do not download "Source code (zip)" or the server ZIP to play.
 2. In Downloads, right-click the ZIP and choose Extract All. Open the
    extracted folder. Keep launcher.bat and sixm-launcher.exe together.
-3. Close the game and LARP if either is open. Double-click launcher.bat
-   from the extracted folder. Leave the command window open while it
-   downloads, verifies and installs SixM.
-4. The launcher looks for the runners on this PC by itself: in
+3. Close the game and your runner if either is open. Double-click
+   launcher.bat (or sixm-launcher.exe) in the extracted folder. The SixM
+   Launcher window opens and lists the runners it found.
+   Pick yours and press PLAY, or INSTALL ONLY to play from your usual
+   launcher. MODS FOLDER opens the folder SixM went to. Every option
+   below (--check, --setup, --list...) still works from a command prompt.
+4. Without the window (launcher.bat --setup in a command prompt), the
+   launcher looks for the runners on this PC by itself: in
    AmericasLauncher's and the VODKA launcher's settings, and in the
    folders around the launcher. If it finds several, it shows a numbered
    list: type the number of the one you play with. If it finds none,

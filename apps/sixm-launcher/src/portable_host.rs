@@ -26,7 +26,7 @@ pub fn install_in(
     verify()?;
     let dest = folder.join("sixm_host.dll");
     install_bytes(&dest, DLL, EXPECTED.trim(), game_is_running)?;
-    println!("SixM host verified: {}", dest.display());
+    crate::say!("SixM host verified: {}", dest.display());
     Ok(dest)
 }
 

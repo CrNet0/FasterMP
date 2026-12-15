@@ -1,7 +1,29 @@
 use larp_net::update::{FROM, Manifest, fetch, sha256_hex};
+#[cfg(windows)]
+mod gui;
 mod portable_host;
 mod runners;
+
+/// Where the launcher's lines go: the console, or the window's log.
+static SINK: std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>> =
+    std::sync::Mutex::new(None);
+fn say_line(line: String) {
+    let sink = SINK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match sink.as_ref() {
+        Some(tx) => {
+            let _ = tx.send(line);
+        }
+        // Not `say!`: that comes back here.
+        None => println!("{line}"),
+    }
+}
+macro_rules! say {
+    ($($t:tt)*) => { $crate::say_line(format!($($t)*)) };
+}
 use runners::{Family, Found};
+pub(crate) use say;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -99,6 +121,7 @@ fn resolve_game(v: &Value) -> Option<PathBuf> {
             .filter(|p| is_exe(p))
     })
 }
+#[derive(Clone)]
 struct Americas {
     dir: PathBuf,
     config: Value,
@@ -390,7 +413,7 @@ fn prepare_port_profile(selected: &Plan) -> Result<(), String> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("Cannot prepare the Neo menu binding: {e}")),
         }
-        println!("Neo: Home opens SixM for new profiles; existing key bindings are preserved.");
+        say!("Neo: Home opens SixM for new profiles; existing key bindings are preserved.");
     }
     Ok(())
 }
@@ -438,11 +461,11 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         .ok()
         .filter(|m| old_hash.as_ref() == Some(&m.sha256));
     let have = known.as_ref().map_or(0, |m| m.build);
-    println!("Checking the signed SixM release...");
+    say!("Checking the signed SixM release...");
     let offer = match fetch(FROM, RELEASE_KEY, have) {
         Ok(r) => r,
         Err(e) if have > 0 => {
-            println!("Update unavailable ({e}); keeping verified SixM build {have}.");
+            say!("Update unavailable ({e}); keeping verified SixM build {have}.");
             return Ok(());
         }
         Err(e) => {
@@ -455,7 +478,7 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         if have == 0 {
             return Err("No verified installation found.".into());
         }
-        println!("SixM build {have} is up to date.");
+        say!("SixM build {have} is up to date.");
         return Ok(());
     };
     if !dll.starts_with(b"MZ") {
@@ -476,7 +499,7 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
     let s = serde_json::to_vec(&Manifest { build, sha256 }).map_err(|e| e.to_string())?;
     atomic(&state, &s)
         .map_err(|e| format!("SixM installed, but version record could not be written: {e}"))?;
-    println!("SixM build {build} verified and ready.");
+    say!("SixM build {build} verified and ready.");
     Ok(())
 }
 #[cfg(windows)]
@@ -542,10 +565,10 @@ fn open_mods_folder(_: &Path) -> Result<(), String> {
 /// Asks which runner, from a numbered list; 0 or nothing found = paste a path.
 fn pick(found: &[Found]) -> Result<PathBuf, String> {
     if !found.is_empty() {
-        println!("Runners found on this PC:");
+        say!("Runners found on this PC:");
         for (i, f) in found.iter().enumerate() {
             let kind = runners::family(&f.exe).map_or("unknown", Family::name);
-            println!("  {}. {} ({kind}, from {})", i + 1, f.exe.display(), f.from);
+            say!("  {}. {} ({kind}, from {})", i + 1, f.exe.display(), f.from);
         }
         print!("Type the number of the runner you play with, or 0 to paste another: ");
         io::stdout().flush().map_err(|e| e.to_string())?;
@@ -577,11 +600,11 @@ fn run() -> Result<(), String> {
         match arg.to_str() {
             Some("--verify-host-package") => {
                 portable_host::verify()?;
-                println!("Bundled SixM host verified (API v4).");
+                say!("Bundled SixM host verified (API v4).");
                 return Ok(());
             }
             Some("--help" | "-h" | "/?") => {
-                println!(
+                say!(
                     "launcher.bat [--check | --install-only | --setup | --open-mods | --list] [--runner EXE] [--profile FILE] [--mods-dir FOLDER]"
                 );
                 return Ok(());
@@ -643,18 +666,18 @@ fn run() -> Result<(), String> {
     let found = discover(&a, adjacent);
     if list {
         if found.is_empty() {
-            println!("No runners found. Run launcher.bat --setup and pick your runner's program.");
+            say!("No runners found. Run launcher.bat --setup and pick your runner's program.");
         }
         for f in &found {
             match runners::family(&f.exe) {
-                Ok(k) => println!(
+                Ok(k) => say!(
                     "{} | {} | from {}{}",
                     k.name(),
                     f.exe.display(),
                     f.from,
                     k.note().map(|n| format!(" | {n}")).unwrap_or_default()
                 ),
-                Err(e) => println!("{e}"),
+                Err(e) => say!("{e}"),
             }
         }
         return Ok(());
@@ -667,9 +690,9 @@ fn run() -> Result<(), String> {
         || (chosen.is_err() && !check && profile_arg.is_none() && io::stdin().is_terminal())
     {
         if let Err(e) = chosen.as_ref() {
-            println!("{e}");
+            say!("{e}");
         }
-        println!("Only the SixM launcher's own settings are saved.");
+        say!("Only the SixM launcher's own settings are saved.");
         p.larp = Some(pick(&found)?);
         let no_game = plan(p.clone(), &a, &local, &found)
             .err()
@@ -685,14 +708,39 @@ fn run() -> Result<(), String> {
     } else {
         chosen?
     };
+    describe(&selected);
+    if check {
+        return Ok(());
+    }
+    act(
+        &selected,
+        if open_mods {
+            Act::OpenMods
+        } else if install_only {
+            Act::Install
+        } else {
+            Act::Play
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Play,
+    Install,
+    OpenMods,
+}
+
+/// Prints what was chosen: runner, game and folders.
+fn describe(selected: &Plan) {
     if let Some((id, rev)) = &selected.runner {
-        println!("Americas runner: {id} ({rev})");
+        say!("Americas runner: {id} ({rev})");
     }
     let own = |p: &Option<PathBuf>| {
         p.as_ref()
             .map_or("the runner's own".to_owned(), |p| p.display().to_string())
     };
-    println!(
+    say!(
         "Runner: {} ({})\nGame: {}\nMods: {}\nSave data: {}\nShader cache: {}",
         selected.larp.display(),
         selected.family.name(),
@@ -701,24 +749,27 @@ fn run() -> Result<(), String> {
         own(&selected.data),
         own(&selected.cache),
     );
-    println!(
+    say!(
         "Host: {}",
         selected.host_dir.join("sixm_host.dll").display()
     );
     for copy in &selected.hidden {
-        println!(
+        say!(
             "Older copy, not loaded by this runner (an earlier folder wins): {}",
             copy.display()
         );
     }
     if let Some(note) = selected.family.note() {
-        println!("{note}");
+        say!("{note}");
     }
-    if open_mods {
+}
+
+/// Installs or updates SixM for this runner, then starts it (or opens the
+/// mods folder).
+fn act(selected: &Plan, what: Act) -> Result<(), String> {
+    let install_only = what == Act::Install;
+    if what == Act::OpenMods {
         return open_mods_folder(&selected.mods);
-    }
-    if check {
-        return Ok(());
     }
     if game_running()? {
         return Err(
@@ -728,14 +779,14 @@ fn run() -> Result<(), String> {
     portable_host::verify()?;
     update(&selected.mods, game_running)?;
     portable_host::install_in(&selected.host_dir, game_running)?;
-    prepare_port_profile(&selected)?;
+    prepare_port_profile(selected)?;
     let Some(verb) = selected.family.start_verb() else {
-        println!("SixM is installed in this runner's mods folder.");
+        say!("SixM is installed in this runner's mods folder.");
         return Ok(());
     };
     if install_only {
         if selected.mods == selected.host_dir {
-            println!(
+            say!(
                 "SixM is installed. You can start the game from your usual launcher too; press F8 in game for SixM."
             );
         }
@@ -821,13 +872,17 @@ fn run() -> Result<(), String> {
     child
         .spawn()
         .map_err(|e| format!("Could not start the runner: {e}"))?;
-    println!(
+    say!(
         "Runner started with the bundled SixM host. Startup errors: {}",
         selected.local.join("larp/logs/sixm-host.log").display()
     );
     Ok(())
 }
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if env::args_os().len() == 1 {
+        return gui::run();
+    }
     if let Err(e) = run() {
         eprintln!("SixM Launcher: {e}");
         ExitCode::FAILURE
