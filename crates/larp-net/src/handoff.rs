@@ -128,7 +128,8 @@ fn a_race_grid_point_is_exact_even_if_identical_to_the_default() {
     let (seed, heading, automatic) = spawn_origin(start, 0., None).unwrap();
     assert_eq!((seed, heading, automatic), ([12., 12., 1.], 0., true));
     assert_eq!(spawn_origin(start, 0., Some((seed, heading))), Some((seed, heading, false)));
-    assert!(spawn_origin(start, 0., Some(([12., 40., 1.], heading))).is_none());
+    // Beyond the reach (PLACE_REACH) of the start: refused.
+    assert!(spawn_origin(start, 0., Some(([12., 7. + PLACE_REACH + 1., 1.], heading))).is_none());
 }
 
 impl Handle {
