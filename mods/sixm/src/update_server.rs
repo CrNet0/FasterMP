@@ -69,6 +69,8 @@ enum Plan {
     Nothing,
     /// That build is in place already: only a restart loads it here.
     Restart,
+    /// That build was put in place a moment ago: the host loads it next.
+    Reloading,
     /// A change is under way (to that build, or still fetching another).
     Busy(u32),
     /// The player turned updates off.
@@ -88,8 +90,9 @@ enum Plan {
 struct Given {
     off: bool,
     file: bool,
-    /// Put in place in this run, not loaded.
-    written: Option<u32>,
+    /// Put in place in this run, not loaded, and whether that was only a
+    /// moment ago (the host has not had its time to load it).
+    written: Option<(u32, bool)>,
     /// A change under way, and whether it is still fetching.
     changing: Option<(u32, bool)>,
     /// Downloaded by the updater, not installed.
@@ -102,8 +105,10 @@ fn plan(want: Option<u32>, running: u32, g: Given) -> Plan {
     let Some(want) = want.filter(|w| *w != running) else {
         return Plan::Nothing;
     };
-    if g.written == Some(want) {
-        return Plan::Restart;
+    match g.written {
+        Some((build, true)) if build == want => return Plan::Reloading,
+        Some((build, false)) if build == want => return Plan::Restart,
+        _ => {}
     }
     match g.changing {
         Some((build, _)) if build == want => return Plan::Busy(build),
@@ -131,7 +136,7 @@ fn hint(plan: Plan) -> Option<&'static str> {
     Some(match plan {
         Plan::Nothing => return None,
         Plan::Restart => "Server's SixM build is installed. Restart game.",
-        Plan::Busy(_) | Plan::Have | Plan::Get => {
+        Plan::Reloading | Plan::Busy(_) | Plan::Have | Plan::Get => {
             "Getting the server's SixM build. Rejoins itself."
         }
         Plan::Off => "Server needs another SixM build; updates are off.",
@@ -148,6 +153,9 @@ fn words(plan: Plan, want: u32, running: u32) -> String {
         Plan::Nothing => String::new(),
         Plan::Restart => format!(
             "SixM build {want} is installed for this server. Restart the game to use it, then join again."
+        ),
+        Plan::Reloading => format!(
+            "{asks} Build {want} is in place already: SixM reloads now and joins the server again by itself."
         ),
         Plan::Busy(build) if build == want => format!(
             "SixM is getting build {want} for this server already. It joins the server again by itself when the build is in."
@@ -192,7 +200,9 @@ pub fn refused(m: &Mod, reason: &str, server: Option<String>) -> Option<&'static
         Given {
             off: super::off(m),
             file: super::file().is_some(),
-            written: s.written.map(|(build, _)| build),
+            written: s
+                .written
+                .map(|(build, at)| (build, at.elapsed() < super::RESTART_AFTER)),
             changing: change.as_ref().map(|c| (c.build, c.fetch.is_some())),
             waiting: s.waiting.as_ref().map(|(build, _)| *build),
             in_a_row: lock(&ARRIVED)
@@ -248,6 +258,13 @@ pub fn refused(m: &Mod, reason: &str, server: Option<String>) -> Option<&'static
                 Err(_) => plan = Plan::NoFile,
             }
         }
+        // The updater put that build in a moment ago: joined again once
+        // the host has loaded it.
+        Plan::Reloading => {
+            if let Some(server) = &server {
+                crate::net::rejoin_after_reload(m, server);
+            }
+        }
         // The same change, asked for again: join the server it is for now.
         Plan::Busy(build) if build == want => {
             if let Some(c) = change.as_mut() {
@@ -257,7 +274,10 @@ pub fn refused(m: &Mod, reason: &str, server: Option<String>) -> Option<&'static
         _ => {}
     }
     drop(change);
-    let (tone, ms) = if matches!(plan, Plan::Have | Plan::Get | Plan::Busy(_)) {
+    let (tone, ms) = if matches!(
+        plan,
+        Plan::Reloading | Plan::Have | Plan::Get | Plan::Busy(_)
+    ) {
         (Tone::Value, 10_000)
     } else {
         (Tone::Warn, 14_000)
@@ -598,18 +618,31 @@ mod tests {
                 Some(running - 1),
                 running,
                 Given {
-                    written: Some(running - 1),
+                    written: Some((running - 1, false)),
                     ..here
                 }
             ),
             Plan::Restart
+        );
+        // Put in place a moment ago by the updater, as the join went out:
+        // the host loads it next, and the server is joined again after.
+        assert_eq!(
+            plan(
+                Some(running - 1),
+                running,
+                Given {
+                    written: Some((running - 1, true)),
+                    ..here
+                }
+            ),
+            Plan::Reloading
         );
         assert_eq!(
             plan(
                 Some(running - 2),
                 running,
                 Given {
-                    written: Some(running - 1),
+                    written: Some((running - 1, true)),
                     ..here
                 }
             ),
@@ -668,6 +701,7 @@ mod tests {
         let (want, running) = (OLDEST, OLDEST + 2);
         for plan in [
             Plan::Restart,
+            Plan::Reloading,
             Plan::Busy(want),
             Plan::Busy(want + 1),
             Plan::Off,
