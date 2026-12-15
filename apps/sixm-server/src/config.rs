@@ -51,6 +51,7 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("peds/ui/index.html", include_str!("../resources/peds/ui/index.html")),
     ("peds/ui/menu.css", include_str!("../resources/peds/ui/menu.css")),
     ("peds/ui/menu.js", include_str!("../resources/peds/ui/menu.js")),
+    ("peds/ui/coast.svg", include_str!("../resources/peds/ui/coast.svg")),
     ("roster/resource.toml", include_str!("../resources/roster/resource.toml")),
     ("roster/client.luau", include_str!("../resources/roster/client.luau")),
     ("roster/ui/index.html", include_str!("../resources/roster/ui/index.html")),
