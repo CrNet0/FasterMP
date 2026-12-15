@@ -45,7 +45,7 @@ pub(crate) fn note(receiver: Option<u32>, b: &[u8]) {
     } else if let Some((id, ms, _)) = proto::decode_voice(b) {
         ("voice", id, ms)
     } else {
-        match Datagram::decode(b) {
+        match Datagram::decode(crate::compact_state::unpack(b).as_deref().unwrap_or(b)) {
             Some(Datagram::State { from, state }) => ("state", from, state.time),
             Some(Datagram::Object { id, state }) => ("car", id, state.time),
             _ => return,

@@ -2,9 +2,11 @@
 use serde::{Deserialize, Serialize};
 pub const MAP: u32 = 1;
 pub const COMPACT_POSE: u32 = 8;
-const ENABLED: u32 = COMPACT_POSE; // MAP stays off
+/// States without their default fields: [`crate::compact_state`].
+pub const COMPACT_STATE: u32 = 16;
+const ENABLED: u32 = COMPACT_POSE | COMPACT_STATE; // MAP stays off
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
-    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE);
+    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE | COMPACT_STATE);
     (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
@@ -70,7 +72,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(COMPACT_POSE));
+        assert_eq!(offer(), Some(COMPACT_POSE | COMPACT_STATE));
     }
     #[test]
     fn snapshot_checks() {
