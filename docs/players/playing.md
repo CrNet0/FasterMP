@@ -9,6 +9,9 @@ Up and Down recall sent lines; Page Up and Page Down scroll; Tab completes
 a command or inserts a player's `#id`, and `/help <command>` explains one. Plain chat
 goes to everyone. Use `/near hello` for people within 40 m in the same
 zone or `/w #12 hello` for player 12. Whispers still pass through the server.
+To see each player's ID by their name in chat (`Ann #5: hello`), tick
+**Settings > Players > Show player IDs in chat** while on a server. It's
+off at first, saved, and shows at once, on lines already there too.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. If `/players` shows them but the roster doesn't, compare
@@ -86,6 +89,11 @@ a preference to stop voice altogether; `voice on` restores it.
   compatible clients. F9 `outfit` inspects yours; `outfit 12` inspects
   player 12's data. Neither changes your clothes.
 
+### Barber shops and salons
+
+In Free Roam, follow the game's prompts to sit down and choose a cut.
+SixM sends hair and facial hair changes with your outfit.
+
 ## Controls
 
 On Windows you can use the keyboard and controller at the same time.
@@ -121,6 +129,8 @@ and press the D-pad direction. A dash means no default.
 | `tertiary` | Third action, e.g. confirm a mode switch in classic view | M | Y |
 | `page_up` | Previous page or tab | Page Up | LB |
 | `page_down` | Next page or tab | Page Down | RB |
+| `hotmic` | Hot mic on or off | — | — |
+| `voicemap` | Voice range map: who is around you and inside your voice range | F11 | — |
 
 On a fresh Neo launcher profile, use **Home** for the browser and **F8**
 for the console. In the console, type a command such as `players` and
