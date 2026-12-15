@@ -4880,6 +4880,10 @@ const GLIDE_TAKEN: f32 = 0.4;
 /// The gap to the owner's place is closed over about this long (s).
 const GLIDE_CLOSE: f32 = 0.3;
 
+/// How often a gliding copy is given one tick of velocity alone, to see
+/// whether the game moves it again (a place written zeroes what is read).
+const GLIDE_ASK: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Default)]
 struct Glide {
     car: Option<Guid>,
@@ -4887,25 +4891,48 @@ struct Glide {
     on: bool,
     /// Set when gliding begins, for one event.
     started: bool,
+    /// When the game was last asked, and whether that was the last tick.
+    asked: Option<Instant>,
+    asking: bool,
 }
 
-/// Whether the copy `car` glides this tick, given its owner's speed and the
-/// speed it read back (`taken`, none when unreadable).
-fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: Instant) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum GlideStep {
+    /// Left to the usual rules.
+    Off,
+    /// Moved along its owner's path this tick.
+    Move,
+    /// Given its owner's velocity only, read back next tick.
+    Ask,
+}
+
+/// What the copy `car` gets this tick, given its owner's speed and the
+/// speed it read back (`taken`, none when unreadable). A copy that reads
+/// at least half its owner's speed after an ask is let go.
+fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: Instant) -> GlideStep {
     if g.car != Some(car) { *g = Glide { car: Some(car), ..Glide::default() }; }
     let owner = if owner.is_finite() { owner.abs() } else { 0.0 };
     if g.on {
-        if owner < GLIDE_UNTIL { g.on = false; g.slow_since = None; }
-        return g.on;
+        let answered = std::mem::take(&mut g.asking);
+        if owner < GLIDE_UNTIL || (answered && taken.is_some_and(|t| t >= 0.5 * owner)) {
+            *g = Glide { car: Some(car), ..Glide::default() };
+            return GlideStep::Off;
+        }
+        if g.asked.is_none_or(|at| now.saturating_duration_since(at) >= GLIDE_ASK) {
+            g.asked = Some(now);
+            g.asking = true;
+            return GlideStep::Ask;
+        }
+        return GlideStep::Move;
     }
     let moving = taken.is_none_or(|t| t >= GLIDE_TAKEN * owner);
-    if owner < GLIDE_FROM || moving { g.slow_since = None; return false; }
+    if owner < GLIDE_FROM || moving { g.slow_since = None; return GlideStep::Off; }
     let since = *g.slow_since.get_or_insert(now);
-    if now.saturating_duration_since(since) >= GLIDE_AFTER {
-        g.on = true;
-        g.started = true;
-    }
-    g.on
+    if now.saturating_duration_since(since) < GLIDE_AFTER { return GlideStep::Off; }
+    g.on = true;
+    g.started = true;
+    g.asked = Some(now);
+    GlideStep::Move
 }
 
 /// The next place of a gliding copy: on along its owner's velocity, plus a
@@ -4929,20 +4956,30 @@ fn a_copy_that_does_not_take_its_velocity_glides() {
     let t = Instant::now();
     let mut g = Glide::default();
     // Moving with its owner: never.
-    assert!(!glide_state(&mut g, car, 20.0, Some(19.0), t));
+    use GlideStep::*;
+    let ms = |n| t + Duration::from_millis(n);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(19.0), t), Off);
     // Standing while its owner rides on: after a quarter of a second.
-    assert!(!glide_state(&mut g, car, 20.0, Some(0.0), t));
-    assert!(!glide_state(&mut g, car, 20.0, Some(0.0), t + Duration::from_millis(100)));
-    assert!(glide_state(&mut g, car, 20.0, Some(0.0), t + Duration::from_millis(260)));
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), t), Off);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), ms(100)), Off);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), ms(260)), Move);
     assert!(g.started);
     // Kept while its owner goes on, even at walking pace; stops when they stop.
-    assert!(glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_millis(300)));
-    assert!(!glide_state(&mut g, car, 1.0, Some(0.0), t + Duration::from_millis(400)));
+    assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), ms(300)), Move);
+    assert_eq!(glide_state(&mut g, car, 1.0, Some(0.0), ms(400)), Off);
     // A slow owner never starts it; a third of their speed does.
-    assert!(!glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_secs(2)));
+    assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_secs(2)), Off);
     let mut g = Glide::default();
-    assert!(!glide_state(&mut g, car, 30.0, Some(10.0), t));
-    assert!(glide_state(&mut g, car, 30.0, Some(10.0), t + Duration::from_millis(300)));
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), t), Off);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), ms(300)), Move);
+    // Every 3 s the game is asked; still standing, the glide goes on.
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3200)), Move);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3300)), Ask);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3333)), Move);
+    // Asked again later, it moves by itself: let go.
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(6400)), Ask);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(16.0), ms(6433)), Off);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(29.0), ms(6466)), Off);
 }
 
 #[cfg(test)]
@@ -5811,12 +5848,19 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     let taken = measured.map(|r| r.x.hypot(r.y));
     // Far copies the game has stopped are carried below (`carry_next`);
     // the glide takes the rest, near ones included.
-    if !protect && fresh_owner && (source == "player_copy" || watched) && !carried_now(veh)
-        && glide_state(&mut p.glide, veh, s.speed, taken, now) {
-        let to = glide_step([observed_at.x, observed_at.y, observed_at.z], [target.x, target.y, target.z], s.velocity, dt);
+    let glide = if !protect && fresh_owner && (source == "player_copy" || watched) && !carried_now(veh) {
+        glide_state(&mut p.glide, veh, s.speed, taken, now)
+    } else {
+        p.glide = Glide::default();
+        GlideStep::Off
+    };
+    if glide != GlideStep::Off {
         if p.glide.started { crate::stats::event(format!("ev=vehicle_glide src={source} car={car_id} err_m={error:.1} took_mps={:.1} owner_mps={:.1} rtt_ms={:.0}", taken.unwrap_or(-1.0), s.speed, p.last_rtt_ms)); p.glide.started = false; }
-        world::set_coords_no_offset(m, veh, Vector3::new(to[0], to[1], to[2]));
-        world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+        if glide == GlideStep::Move {
+            let to = glide_step([observed_at.x, observed_at.y, observed_at.z], [target.x, target.y, target.z], s.velocity, dt);
+            world::set_coords_no_offset(m, veh, Vector3::new(to[0], to[1], to[2]));
+            world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+        }
         world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
         p.far_since = None;
         p.ambient_burst = None;
