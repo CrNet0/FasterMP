@@ -770,13 +770,27 @@ async fn reach(endpoint: &quinn::Endpoint, socket: &Arc<Shared>, to: Option<Sock
             else => break,
         }
     }
-    // What its own address said counts most; by code there is only the other.
-    let why = match (to, no_direct.flatten(), no_led.flatten()) {
-        (_, Some(e), _) => return Err(e),
-        (None, None, Some(e)) => return Err(e),
+    Err(route_failure(to, no_direct.flatten(), no_led.flatten()))
+}
+
+fn route_failure(to: Option<SocketAddr>, direct: Option<Error>, led: Option<Error>) -> Error {
+    // Only called after both routes fail. A local setup failure is terminal.
+    let why = match (to, direct, led) {
+        (_, _, Some(e @ Error::SocketSetup(_))) => return e,
+        (_, Some(e), _) => return e,
+        (None, None, Some(e)) => return e,
         _ => "the server didn't answer: it may be off, or a router isn't letting you through",
     };
-    Err(Error::Io(why.into()))
+    Error::Io(why.into())
+}
+
+#[test]
+fn failed_direct_join_keeps_hard_introducer_error() {
+    let to = Some("127.0.0.1:1".parse().unwrap());
+    let failed = route_failure(to, Some(Error::Io("direct timeout".into())), Some(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
+    assert!(matches!(failed, Error::SocketSetup(_)));
+    assert!(failed.to_string().starts_with("This system's network refused SixM's socket:"));
+    assert!(matches!(route_failure(to, Some(Error::Io("direct timeout".into())), Some(Error::Io("invite timeout".into()))), Error::Io(e) if e == "direct timeout"));
 }
 
 /// Echo ticks (a second each) between automatic pings of every player.

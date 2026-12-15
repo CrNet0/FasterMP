@@ -194,7 +194,7 @@ impl AsyncUdpSocket for Transport {
                 }) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) if matches!(e.raw_os_error(), Some(10040 | 10054)) => {
-                        return Poll::Ready(Ok(0));
+                        return discarded(meta);
                     }
                     result => return Poll::Ready(result),
                 }
@@ -204,7 +204,7 @@ impl AsyncUdpSocket for Transport {
         let addr = match ready!(self.io.poll_recv_from(cx, &mut buf)) {
             // Oversized datagram or an ICMP port-unreachable on Winsock.
             // Lose that datagram, not every connection on the endpoint.
-            Err(e) if e.raw_os_error() == Some(10040 | 10054) => return Poll::Ready(Ok(0)),
+            Err(e) if matches!(e.raw_os_error(), Some(10040 | 10054)) => return discarded(meta),
             result => result?,
         };
         let len = buf.filled().len();
@@ -241,6 +241,15 @@ impl AsyncUdpSocket for Transport {
     fn max_receive_segments(&self) -> usize {
         self.receiver().map_or(1, UdpSocketState::gro_segments)
     }
+}
+
+// Quinn charges one work item per returned meta, then ignores empty data.
+fn discarded(meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+    meta[0] = RecvMeta {
+        stride: 1,
+        ..RecvMeta::default()
+    };
+    Poll::Ready(Ok(1))
 }
 
 #[cfg(test)]
@@ -315,6 +324,37 @@ mod tests {
             matches!(timeout(Duration::from_secs(2), heard.recv()).await, Ok(Ok(Heard::Knock(addr))) if addr == other.local_addr().unwrap())
         );
         assert_eq!(s.outside(&[stun_server(0)]).await, [me]);
+    }
+
+    #[test]
+    fn discarded_packets_count_towards_a_receive_slice() {
+        let mut meta = [RecvMeta {
+            len: 100,
+            ..RecvMeta::default()
+        }];
+        let mut reads = 0;
+        let mut yields = 0;
+        let mut delivered = false;
+        // Model Quinn's historical mode: charge msg count, skip empty data.
+        while !delivered {
+            let mut budget = 8;
+            while budget > 0 {
+                if reads == 32 {
+                    delivered = true;
+                    break;
+                }
+                let Poll::Ready(Ok(charged)) = discarded(&mut meta) else {
+                    panic!("not ready");
+                };
+                assert_eq!(charged, 1);
+                assert_eq!(meta[0].len, 0);
+                assert_eq!(meta[0].stride, 1);
+                budget -= charged;
+                reads += 1;
+            }
+            yields += usize::from(budget == 0);
+        }
+        assert_eq!((reads, yields), (32, 4));
     }
 
     #[tokio::test]

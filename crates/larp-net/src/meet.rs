@@ -182,8 +182,7 @@ async fn knock(socket: &Shared, at: SocketAddr) {
 /// from `socket`. Gives where it is and its fingerprint.
 pub async fn reach(socket: &Arc<Shared>, ways: &Ways, what: &str) -> Result<(SocketAddr, String), Error> {
     let (outside, introducer) = tokio::join!(socket.outside(&ways.stun), ways.introducer());
-    let mine = *outside.first().ok_or_else(|| Error::Io("our own internet address could not be learnt".into()))?;
-    let (_endpoint, conn) = introducer?;
+    let (mine, (_endpoint, conn)) = with_outside(&outside, introducer)?;
     let (fingerprint, at) = within(async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
         write_msg(&mut send, &Say::Want { server: what.to_owned(), at: mine }).await?;
@@ -484,3 +483,19 @@ impl Introducer {
 #[cfg(test)]
 #[path = "meet_tests.rs"]
 mod tests;
+
+fn with_outside<T>(outside: &[SocketAddr], introducer: Result<T, Error>) -> Result<(SocketAddr, T), Error> {
+    let introducer = match introducer {
+        Err(e @ Error::SocketSetup(_)) => return Err(e),
+        result => result,
+    };
+    let mine = *outside.first().ok_or_else(|| Error::Io("our own internet address could not be learnt".into()))?;
+    Ok((mine, introducer?))
+}
+
+#[test]
+fn code_only_keeps_local_socket_error_when_stun_is_down() {
+    let result = with_outside::<()>(&[], Err(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
+    assert!(matches!(result, Err(Error::SocketSetup(_))));
+    assert!(matches!(with_outside::<()>(&[], Err(Error::Io("timeout".into()))), Err(Error::Io(e)) if e.contains("outside")));
+}
