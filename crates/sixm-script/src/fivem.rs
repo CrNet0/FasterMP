@@ -291,6 +291,10 @@ impl Vm {
         if found(&self.env) {
             return true;
         }
+        // The chain is short: the env's `__index` is these globals, and in
+        // sandbox mode they in turn lead by `__index` to the read-only
+        // built-ins. 8 is only a bound, far past that, so a loop of tables
+        // can't hang it.
         let mut t = self.lua.globals();
         for _ in 0..8 {
             if found(&t) {

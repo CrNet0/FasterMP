@@ -315,7 +315,9 @@ fn what_is_missing_is_named() {
 }
 
 /// The check runs after the scripts, with no time limit: a resource's own
-/// `__index` on its globals must not run in it.
+/// `__index` on its globals must not run in it. If it does, the thread spins
+/// for the rest of the test run: it is left on purpose, as the timeout is the
+/// only way to see a hang.
 #[test]
 fn what_is_missing_runs_none_of_the_scripts() {
     let (done, finished) = std::sync::mpsc::channel();
