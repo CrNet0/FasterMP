@@ -58,6 +58,8 @@ struct Group {
     /// Where the target was when the group began: the one centre everybody's
     /// slot is laid out around.
     origin: [f32;3],
+    /// Other admins are moved too (`--force`).
+    force: bool,
     pending: std::collections::VecDeque<(u32, Life, usize)>,
     next: Instant,
     requested: usize,
@@ -103,9 +105,11 @@ fn ready(p: &Peer) -> bool {
             .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2))
 }
 
-fn pair(h: &Hub, roles: &HashSet<String>, admin: u32, id: u32) -> Option<Pair> {
+/// `force` lets `id` be an admin too.
+fn pair(h: &Hub, roles: &HashSet<String>, admin: u32, id: u32, force: bool) -> Option<Pair> {
     let (a,b) = (h.peers.get(&admin)?, h.peers.get(&id)?);
-    if admin == id || !crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()) || crate::server::is_admin(roles, &b.info.key, b.fluxer.as_ref()) { return None }
+    if admin == id || !crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref())
+        || (!force && crate::server::is_admin(roles, &b.info.key, b.fluxer.as_ref())) { return None }
     for p in [a,b] {
         if !ready(p) { return None }
     }
@@ -128,7 +132,7 @@ fn dispatch(p: &Peer, other: &Peer, op: &str, code: &str, anchors: [Option<(u32,
 
 impl Moves {
     pub fn start_group(&mut self, server: &Handle, roles: &HashSet<String>,
-        (session, queued): (Option<u64>, Instant), src: u32, target: u32) -> String {
+        (session, queued): (Option<u64>, Instant), src: u32, target: u32, force: bool) -> String {
         if self.group.is_some() { return "A group move is already running.".into(); }
         let h = hub(&server.hub);
         let Some(a) = h.peers.get(&src).filter(|a|
@@ -140,7 +144,7 @@ impl Moves {
             .and_then(|p| Some((life(p)?, p.raw_pose?.0)))
         else { return "The destination must be alive in main Free Roam.".into(); };
         let mut pending: std::collections::VecDeque<_> = h.peers.iter().filter_map(|(&id, p)| {
-            if id == src || id == target || crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref()) {
+            if id == src || id == target || (!force && crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref())) {
                 return None;
             }
             Some((id, life(p)?, 0))
@@ -150,7 +154,7 @@ impl Moves {
         pending.make_contiguous().sort_unstable_by_key(|p| p.0);
         for (slot, entry) in pending.iter_mut().enumerate() { entry.2 = slot; }
         self.group = Some(Group { admin: src, admin_session: admin_life.session, target,
-            target_session: target_life.session, origin, pending,
+            target_session: target_life.session, origin, force, pending,
             next: Instant::now() + GROUP_SETTLE, requested: 0, skipped: 0 });
         "Group move queued; arrival is not confirmed.".into()
     }
@@ -161,11 +165,11 @@ impl Moves {
         let admin = h.peers.get(&g.admin).filter(|p| p.session == g.admin_session);
         let destination = h.peers.get(&g.target).filter(|p| p.session == g.target_session && here(p));
         let authorised = admin.is_some_and(|a| crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()));
-        let centre = g.origin;
+        let (centre, force) = (g.origin, g.force);
         if g.advance(Instant::now(), enabled, authorised, destination.is_some(),
             |id, expected, slot| {
                 h.peers.get(&id).is_some_and(|p| life(p).as_ref() == Some(&expected)
-                    && !crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref())
+                    && (force || !crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref()))
                     && destination.is_some_and(|to| dispatch(p, to, "summon_group", &group_code(slot, centre), anchors(to))))
             })
         {
@@ -184,9 +188,20 @@ impl Moves {
         src: u32, action: &str, other: u32, code: &str) -> String {
         self.invites.retain(|_,e| e.at.elapsed() < Duration::from_secs(30));
         let (admin,id) = if action == "acceptbring" { (other,src) } else { (src,other) };
+        // A forced move (`tp`, code `<to> force`) moves an admin too.
+        let (code, force) = match code.strip_suffix(" force") {
+            Some(to) if action == "tp" => (to, true),
+            _ => (code, false),
+        };
         let h = hub(&server.hub);
-        let Some(p) = pair(&h,roles,admin,id) else {
-            return "Check the player number. Both players must be alive in main Free Roam with one admin.".into()
+        let Some(p) = pair(&h, roles, admin, id, force) else {
+            let admin_there =
+                action == "tp" && admin != id && pair(&h, roles, admin, id, true).is_some();
+            return if admin_there {
+                "That player is an admin. Add --force to move them.".into()
+            } else {
+                "Check the player number. Both players must be alive in main Free Roam with one admin.".into()
+            };
         };
         if session != Some(h.peers[&src].session) || queued.elapsed() >= Duration::from_secs(2)
             || p.since.iter().any(|t| *t > queued) { return "Please try again.".into() }
@@ -261,7 +276,7 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
     let now = Instant::now();
     let life = |session| Life { session, since: now };
     let mut g = Group {
-        admin: 1, admin_session: 1, target: 2, target_session: 2, origin: [0.; 3],
+        admin: 1, admin_session: 1, target: 2, target_session: 2, origin: [0.; 3], force: false,
         pending: (0..2 * GROUP_BATCH as u32 + 1).map(|i| (3 + i, life(3 + u64::from(i)), i as usize)).collect(),
         next: now, requested: 0, skipped: 0,
     };
@@ -271,7 +286,10 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
         slot == 0
     }));
     assert_eq!(slots, (0..GROUP_BATCH).collect::<Vec<_>>());
-    assert_eq!((g.requested, g.skipped, g.pending.len()), (1, GROUP_BATCH - 1, GROUP_BATCH + 1));
+    assert_eq!(
+        (g.requested, g.skipped, g.pending.len()),
+        (1, GROUP_BATCH - 1, GROUP_BATCH + 1)
+    );
     let early = now + Duration::from_millis(499);
     let never = |_, _, _| -> bool { panic!("unexpected dispatch") };
     assert!(g.advance(early, true, true, true, never));

@@ -248,7 +248,8 @@ you) or `@r` (random other player). Only the first may be `@a` (group);
 only the second may be `@s` (you). For example, `/tp @a @s` requests moves
 to you without asking for consent. A name, even two words, is a visit,
 as is `/tp player #5`. Admins aren't moved by other
-admins, and both players must be alive in main free roam. A player on an older
+admins unless the command ends in `--force` (`/tp @a @s --force`,
+`/tp #5 @s --force`), and both players must be alive in main free roam. A player on an older
 SixM isn't moved. A moved player in a car gets out and goes on foot; the car
 stays. A group goes on while the admin and the destination stay connected in
 main free roam: it lands around where the destination was when it began, even
