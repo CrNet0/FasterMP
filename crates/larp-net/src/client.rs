@@ -147,6 +147,9 @@ pub struct View {
     /// Voice frames heard and not yet taken ([`Client::take_voice`]), oldest
     /// first: who, their count, the codec's bytes, when it came.
     pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant)>,
+    /// Last twelve accepted packets (at most 13,200 payload bytes per
+    /// active body). View snapshots share each queue until the next arrival.
+    pub pose_windows: HashMap<(bool,u32), std::sync::Arc<std::collections::VecDeque<(u32,std::sync::Arc<[u8]>,Instant)>>>,
     /// Each player's latest body pose: its count, its bytes, when it came.
     pub poses: HashMap<u32, (u32, std::sync::Arc<[u8]>, Instant)>,
     /// What each player wears (clothing items' hashes).
@@ -190,6 +193,15 @@ pub struct View {
 }
 
 impl View {
+    /// A moving thing's newer place; older ones and other revisions are nothing.
+    fn thing_moved(&mut self, m: &crate::proto::ThingMotion) {
+        use crate::proto::Place::Loose;
+        let Some(item) = self.things.get_mut(&m.id).filter(|t| t.rev == m.rev) else { return };
+        if let Loose { pos, moving: true, seq } = &mut item.place
+            && m.seq > *seq && m.pos.iter().all(|x| x.is_finite() && x.abs() <= 100_000.0) {
+            (*pos, *seq) = (m.pos, m.seq);
+        }
+    }
     fn remember_departure(&mut self, id: u32) {
         let Some(peer) = self.players.remove(&id) else { return };
         let recent = Arc::make_mut(&mut self.departed);
@@ -218,6 +230,7 @@ impl View {
         self.states.remove(&id);
         self.history.remove(&id);
         self.poses.remove(&id);
+        self.pose_windows.remove(&(false,id));
         self.player_radios.remove(&id);
         self.looks.remove(&id);
         self.look_variants.remove(&id);
@@ -233,9 +246,19 @@ impl View {
         while self.voice.len() > 512 { self.voice.pop_front(); }
     }
 
+    fn save_pose(&mut self, npc: bool, id: u32, seq: u32, bytes: std::sync::Arc<[u8]>) {
+        if bytes.len() > crate::proto::MAX_POSE { return }
+        let packet = (seq, bytes, Instant::now());
+        let q = std::sync::Arc::make_mut(self.pose_windows.entry((npc,id)).or_default());
+        if q.len() == 12 { q.pop_front(); }
+        q.push_back(packet.clone());
+        let latest = if npc { &mut self.object_poses } else { &mut self.poses };
+        latest.insert(id, packet);
+    }
+
     fn heard_pose(&mut self, id: u32, seq: u32, bytes: &[u8]) {
         if self.players.contains_key(&id) && self.poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2)) {
-            self.poses.insert(id, (seq, bytes.into(), Instant::now()));
+            self.save_pose(false,id,seq,bytes.into());
         }
     }
 
@@ -284,8 +307,9 @@ impl View {
     /// ownership period its own radio sequence.
     fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
         let Some(o) = self.objects.get(&id) else { return };
-        if o.owner != owner {
+        if (o.owner,o.owner_epoch) != (owner,epoch) {
             self.object_poses.remove(&id);
+            self.pose_windows.remove(&(true,id));
         }
         if (o.owner, o.owner_epoch) != (owner, epoch) {
             self.object_radios.remove(&id);
@@ -365,6 +389,7 @@ enum Cmd {
     State(PlayerState),
     Pose(u32, Vec<u8>),
     ObjectPose(u32, u32, Vec<u8>),
+    ThingAt(crate::proto::ThingMotion),
     Radio(EntityRef, u32, VehicleRadio),
     Voice(u32, Vec<u8>),
     Msg(ClientMsg),
@@ -573,6 +598,11 @@ impl Client {
         let _ = self.cmd.send(Cmd::Pose(seq, pose));
     }
 
+    /// Where a thing we let go of is now, while it moves.
+    pub fn thing_at(&self, motion: crate::proto::ThingMotion) {
+        if lock(&self.view).things_enabled { let _ = self.cmd.send(Cmd::ThingAt(motion)); }
+    }
+
     /// The body pose of a shared ped we own.
     pub fn send_object_pose(&self, id: u32, seq: u32, pose: Vec<u8>) {
         if pose.len() <= crate::proto::MAX_POSE {
@@ -755,13 +785,27 @@ async fn reach(endpoint: &quinn::Endpoint, socket: &Arc<Shared>, to: Option<Sock
             else => break,
         }
     }
-    // What its own address said counts most; by code there is only the other.
-    let why = match (to, no_direct.flatten(), no_led.flatten()) {
-        (_, Some(e), _) => return Err(e),
-        (None, None, Some(e)) => return Err(e),
+    Err(route_failure(to, no_direct.flatten(), no_led.flatten()))
+}
+
+fn route_failure(to: Option<SocketAddr>, direct: Option<Error>, led: Option<Error>) -> Error {
+    // Only called after both routes fail. A local setup failure is terminal.
+    let why = match (to, direct, led) {
+        (_, _, Some(e @ Error::SocketSetup(_))) => return e,
+        (_, Some(e), _) => return e,
+        (None, None, Some(e)) => return e,
         _ => "the server didn't answer: it may be off, or a router isn't letting you through",
     };
-    Err(Error::Io(why.into()))
+    Error::Io(why.into())
+}
+
+#[test]
+fn failed_direct_join_keeps_hard_introducer_error() {
+    let to = Some("127.0.0.1:1".parse().unwrap());
+    let failed = route_failure(to, Some(Error::Io("direct timeout".into())), Some(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
+    assert!(matches!(failed, Error::SocketSetup(_)));
+    assert!(failed.to_string().starts_with("This system's network refused SixM's socket:"));
+    assert!(matches!(route_failure(to, Some(Error::Io("direct timeout".into())), Some(Error::Io("invite timeout".into()))), Error::Io(e) if e == "direct timeout"));
 }
 
 /// Echo ticks (a second each) between automatic pings of every player.
@@ -779,8 +823,8 @@ async fn run(
     farewell: Arc<Farewell>,
 ) -> Result<String, Error> {
     let bind: SocketAddr = if to.is_some_and(|t| t.is_ipv6()) { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
-    let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(|e| Error::Io(e.to_string()))?;
-    let mut endpoint = socket.endpoint(None).map_err(|e| Error::Io(e.to_string()))?;
+    let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(crate::socket::refused)?;
+    let mut endpoint = socket.endpoint(None).map_err(crate::socket::refused)?;
     // Which server: its certificate, its code, or only an address.
     let named = pin.clone().or(code);
     let what = named.clone().or(to.map(|t| t.to_string())).unwrap_or_default();
@@ -850,6 +894,7 @@ async fn run(
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
             v.object_poses.clear();
+            v.pose_windows.retain(|(npc,_),_| !*npc);
             v.player_radios.clear();
             v.object_radios.clear();
             drop(v);
@@ -877,6 +922,8 @@ async fn run(
     }
     let _ = events.send(Event::Connected { id, players: players.len() });
 
+    let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
+    let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -925,6 +972,10 @@ async fn run(
                 }
                 Some(Cmd::Radio(target, seq, radio)) => {
                     let _ = conn.send_datagram(crate::proto::encode_radio(target, seq, radio).into());
+                }
+                Some(Cmd::ThingAt(m)) => {
+                    let mut b = b"TH1:".to_vec();
+                    if serde_json::to_writer(&mut b, &m).is_ok() { let _ = conn.send_datagram(b.into()); }
                 }
                 Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
                 Some(Cmd::Object(id, s)) => {
@@ -1034,6 +1085,7 @@ async fn run(
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
+                    v.pose_windows.remove(&(true,object));
                     v.object_radios.remove(&object);
                     v.object_history.remove(&object);
                     v.object_handoff.remove(&object);
@@ -1048,10 +1100,19 @@ async fn run(
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
             },
-            d = conn.read_datagram() => match d {
+            d = conn.read_datagram() => match {
+                #[cfg(test)]
+                if let Ok(b) = &d { crate::server::crowd_meter::note(Some(id), b); }
+                d
+            } {
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
+                    }
+                }
+                Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {
+                    if let Some((from, seq, pose)) = crate::compact_pose::unpack(&bytes) {
+                        lock(&view).heard_pose(from, seq, &pose);
                     }
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
@@ -1066,7 +1127,7 @@ async fn run(
                         let known = v.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Ped);
                         let newer = v.object_poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2));
                         if known && newer {
-                            v.object_poses.insert(id, (seq, pose.into(), Instant::now()));
+                            v.save_pose(true,id,seq,pose.into());
                         }
                     }
                 }
@@ -1075,7 +1136,13 @@ async fn run(
                         lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
                     }
                 }
-                Ok(bytes) => match Datagram::decode(&bytes) {
+                Ok(bytes) if bytes.starts_with(b"TH1:") => {
+                    if let Ok(m) = serde_json::from_slice(&bytes[4..]) { lock(&view).thing_moved(&m); }
+                }
+                Ok(bytes) => match {
+                    let legacy = if compact_states { crate::compact_state::unpack(&bytes) } else { None };
+                    Datagram::decode(legacy.as_deref().unwrap_or(&bytes))
+                } {
                     Some(Datagram::State { from, state }) => lock(&view).heard_motion(from, state, false),
                     Some(Datagram::Object { id, state }) => lock(&view).heard_motion(id, state, true),
                     Some(Datagram::Echo { sent_micros, .. }) => {
@@ -1153,6 +1220,9 @@ mod order_tests {
         v.heard_pose(id, 80, &[1]);
         assert_eq!(v.history[&id].len(), 1);
         assert_eq!(v.poses[&id].0, 80);
+        for seq in 81..101 { v.heard_pose(id,seq,&[1]); }
+        let q = &v.pose_windows[&(false,id)];
+        assert_eq!((q.len(), q[0].0, q[11].0), (12,89,100));
         v.clear_peer_samples(id);
         assert!(!v.poses.contains_key(&id) && !v.states.contains_key(&id) && !v.history.contains_key(&id));
         v.heard_pose(id, 1, &[2]);
@@ -1257,6 +1327,10 @@ mod order_tests {
         // ...taken once it has been quiet for a second.
         let quiet = Instant::now() - Duration::from_millis(1100);
         assert!(in_order(1665, 1, quiet));
+        // New timing rides in pose bytes, never a half-range jump in the serial.
+        assert!(!in_order(80,3_633_266_791,fresh));
+        assert!(in_order(80,81,fresh));
+        assert!(in_order(3_633_266_791,1,quiet));
     }
 
     #[test]
@@ -1511,4 +1585,18 @@ mod old_server_tests {
         assert!(client.joined(), "{}", view.status);
         assert_eq!(view.objects.len(), 9_000);
     }
+}
+
+#[test]
+fn a_things_place_only_moves_forward() {
+    use crate::proto::{Place, Prop, SmallThing, ThingMotion};
+    let mut v = View { things_enabled: true, ..View::default() };
+    let prop = Prop { model: 7, bone: 0, offset: None, rotation: None };
+    v.things.insert(3, SmallThing { id: 3, rev: 2, prop, place: Place::Loose { pos: [0.0; 3], moving: true, seq: 0 } });
+    let to = |rev, seq, x| ThingMotion { id: 3, rev, seq, pos: [x, 0.0, 0.0] };
+    let x = |v: &View| match v.things[&3].place { Place::Loose { pos, .. } => pos[0], _ => -1.0 };
+    v.thing_moved(&to(2, 2, 5.0));
+    assert_eq!(x(&v), 5.0);
+    for late in [to(2, 1, 9.0), to(2, 2, 9.0), to(1, 3, 9.0), to(2, 3, f32::NAN)] { v.thing_moved(&late); }
+    assert_eq!(x(&v), 5.0);
 }
