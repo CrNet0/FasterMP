@@ -679,6 +679,8 @@ pub fn fatal_scope() -> Option<String> {
 pub fn disconnect() -> bool {
     #[cfg(windows)]
     crate::rig::drive::session_end();
+    // Leaving, or off to another server: no admin tag goes with us.
+    crate::nameplates::clear_tags();
     cancel_startup(&AUTOJOIN);
     *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     crate::ride::clear_pending();
@@ -1000,6 +1002,11 @@ pub fn tick(m: &Mod) {
             send_flight(m, client, why, crate::recorder::current(), "auto");
         }
         for e in events {
+            // An ended connection keeps no admin tag for the next server. Not
+            // on Connected: the new server's own list may already be here.
+            if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
+                crate::nameplates::clear_tags();
+            }
             #[cfg(windows)]
             if matches!(e, Event::Connected { .. } | Event::Disconnected(_) | Event::Refused(_)) { crate::rig::drive::session_end(); }
             progress.observe(&e);

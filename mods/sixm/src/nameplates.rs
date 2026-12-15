@@ -60,6 +60,12 @@ pub fn set_tags(list: &mlua::Table) {
     *TAGS.lock().unwrap_or_else(|e| e.into_inner()) = tags;
 }
 
+/// Forgets every tag: the chat stopped or the connection ended, so none is
+/// left for a former admin or for someone on another server.
+pub fn clear_tags() {
+    TAGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Player `id`'s tag, if the chat gave one for them by this `name`.
 fn tag_of(id: u32, name: &str) -> Option<crate::ui::plates::Tag> {
     let tags = TAGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -488,13 +494,15 @@ pub(crate) fn pick(view: &View) {
     let (list, at) = &mut *picked;
     list.clear();
     *at = Some(began);
+    // Off a server no tag is kept, names shown or not.
+    if view.id.is_none() {
+        clear_tags();
+    }
     // Hidden, nobody is picked: names then cost nothing.
     if !shown() {
         return;
     }
-    if view.id.is_none() {
-        TAGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    } else {
+    if view.id.is_some() {
         list.extend(
             crate::puppets::plate_guids()
                 .into_iter()
@@ -1077,6 +1085,9 @@ mod tests {
         assert_eq!(tag_of(8, "Di").map(|t| t.color), Some([255, 0, 0]));
         set_tags(&lua.create_table().unwrap());
         assert_eq!(tag_of(5, "Ann"), None);
+        set_tags(&list);
+        clear_tags();
+        assert_eq!(tag_of(5, "Ann"), None, "cleared");
     }
 
     #[test]
