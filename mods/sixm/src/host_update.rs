@@ -1,5 +1,5 @@
 //! A missing host cannot run recovery. Never move the original out of the way.
-use larp_net::update::sha256_hex;
+use larp_net::{host_release::version, update::sha256_hex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::{
@@ -14,7 +14,46 @@ const MAX: usize = 32 * 1024 * 1024;
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sixm_host.dll"));
 type Result<T> = std::result::Result<T, &'static str>;
 
+// An early notification can expire before the first rendered frame.
+// Keep only a static string; never hold a lock across a game callback.
+type Pending = std::sync::Mutex<Option<&'static str>>;
+static NOTICE: Pending = std::sync::Mutex::new(None);
+const UPDATED: &str = "Helper updated. Use the latest SixM launcher next start.";
+const REVERTED: &str = "Old launcher reset the helper. Update the SixM launcher first.";
+const REPAIR: &str = "Helper repair failed. Close the game. Use the latest SixM launcher.";
+
+fn take_visible(pending: &Pending, visible: impl FnOnce() -> bool) -> Option<&'static str> {
+    let waiting = pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if waiting && visible() {
+        pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+    } else {
+        None
+    }
+}
+
+pub(super) fn clear_notice() {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(super) fn show_notice(m: &larp_mod_api::Mod) {
+    if let Some(text) = take_visible(&NOTICE, || crate::world::screen_faded_in(m)) {
+        crate::ui::notify(m, text, 15000);
+    }
+}
+
+// Tick zero is installation, before the watcher runs. On reload, don't even
+// look up the helper path. No background callback survives the client DLL.
+fn cold_only(ticks: u64, install: impl FnOnce()) {
+    if ticks == 0 {
+        install();
+    }
+}
+
 pub(super) fn start(m: &larp_mod_api::Mod, provider: *const ()) {
+    cold_only(m.tick_count(), || cold_start(m, provider));
+}
+
+fn cold_start(m: &larp_mod_api::Mod, provider: *const ()) {
     if PAYLOAD.is_empty() {
         return;
     }
@@ -25,17 +64,23 @@ pub(super) fn start(m: &larp_mod_api::Mod, provider: *const ()) {
     if !siblings(&module, &client) {
         return;
     }
+    // Old launchers save the helper they replace before every Play.
+    // A matching backup is a diagnostic, never an authority to install it.
+    let reverted = read(&module.with_extension("dll.before-launcher.bak"))
+        .is_ok_and(|bytes| bytes == PAYLOAD);
     match install(&module, PAYLOAD, |f, b| f.write_all(b), publish) {
         Ok(true) => {
             m.log("ev=host_updated");
-            crate::ui::notify(
-                m,
-                "SixM updated its helper. Restart the game once to use it.",
-                8000,
-            );
+            *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(if reverted { REVERTED } else { UPDATED });
         }
         Ok(false) => (),
-        Err(reason) => m.log(&format!("ev=host_update_failed reason={reason}")),
+        Err(reason) => {
+            m.log(&format!("ev=host_update_failed reason={reason}"));
+            if reason == "recovery" {
+                *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(REPAIR);
+            }
+        }
     }
 }
 
@@ -87,36 +132,6 @@ fn siblings(module: &Path, client: &Path) -> bool {
         && client
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("sixm.dll"))
-}
-
-fn version(bytes: &[u8]) -> Result<u32> {
-    if !bytes.starts_with(b"MZ") || !(4096..=MAX).contains(&bytes.len()) {
-        return Err("invalid_image");
-    }
-    const TAG: &[u8] = b"SIXM-HOST-V";
-    let mut seen = None;
-    for (i, _) in bytes
-        .windows(TAG.len())
-        .enumerate()
-        .filter(|(_, w)| *w == TAG)
-    {
-        let v = bytes.get(i + TAG.len()..i + 24).ok_or("marker")?;
-        if seen.is_some()
-            || !v.starts_with(b"1:")
-            || v[12] != b';'
-            || !v[2..12].iter().all(u8::is_ascii_digit)
-        {
-            return Err("marker");
-        }
-        seen = Some(
-            std::str::from_utf8(&v[2..12])
-                .ok()
-                .and_then(|n| n.parse::<u32>().ok())
-                .filter(|&n| n != 0)
-                .ok_or("marker")?,
-        );
-    }
-    Ok(seen.unwrap_or(0))
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -268,9 +283,23 @@ fn install(
         }
         return Err("replace");
     }
-    if read(&host).map(|b| sha256_hex(&b)) != Ok(sha256_hex(bytes)) {
-        restore(&host, &backup, &old, false)?;
-        return Err("verify_restored");
+    match read(&host) {
+        Ok(actual) if actual == bytes => (),
+        Ok(_) => {
+            restore(&host, &backup, &old, false)?;
+            return Err("verify_restored");
+        }
+        Err(_) => {
+            // A failed open may be a lock, reparse point or reappearance,
+            // not absence. Never replace on the strength of that failure.
+            match fs::symlink_metadata(&host) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    restore(&host, &backup, &old, true)?;
+                    return Err("verify_restored");
+                }
+                _ => return Err("recovery"),
+            }
+        }
     }
     if read(&backup).map_err(|_| "recovery")? != old {
         return Err("recovery");
@@ -412,6 +441,54 @@ mod tests {
         );
         assert_eq!(fs::read(&p).unwrap(), image(1));
         assert_eq!(run(&p, 2), Ok(true));
+    }
+
+    #[test]
+    fn missing_after_success_restores_only_the_uncontested_original() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(HOST);
+        let old = image(1);
+        fs::write(&p, &old).unwrap();
+        assert_eq!(
+            install(&p, &image(2), |f, b| f.write_all(b), |src, dst| {
+                publish(src, dst)?;
+                fs::remove_file(dst)
+            }),
+            Err("verify_restored")
+        );
+        assert_eq!(fs::read(&p).unwrap(), old);
+        let backup = p.with_extension("dll.previous");
+        fs::rename(&p, &backup).unwrap();
+        // A file won the race between confirming absence and committing recovery.
+        fs::write(&p, image(3)).unwrap();
+        assert_eq!(restore(&p, &backup, &old, true), Err("recovery"));
+        assert_eq!(fs::read(&p).unwrap(), image(3));
+        assert_eq!(fs::read(&backup).unwrap(), old);
+    }
+
+    #[test]
+    fn cold_notices_wait_for_visibility_and_show_once() {
+        for text in [UPDATED, REVERTED, REPAIR] {
+            assert!(text.chars().count() <= 70);
+            let notice = std::sync::Mutex::new(Some(text));
+            assert_eq!(take_visible(&notice, || false), None);
+            assert_eq!(take_visible(&notice, || true), Some(text));
+            assert_eq!(take_visible(&notice, || panic!("nothing pending")), None);
+        }
+    }
+
+    #[test]
+    fn reload_never_enters_slow_storage_and_leaves_no_worker() {
+        let mut calls = 0;
+        let mut slow_storage = || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            calls += 1;
+        };
+        cold_only(0, &mut slow_storage);
+        for tick in [1, 2, 1234, u64::MAX] {
+            cold_only(tick, &mut slow_storage);
+        }
+        assert_eq!(calls, 1);
     }
 
     #[test]
