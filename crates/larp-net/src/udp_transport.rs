@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 
 pub(crate) fn refused(e: io::Error) -> crate::Error {
     // The mod treats "refused" as terminal, unlike loss of a connection.
-    crate::Error::Io(format!("This system's network refused SixM's socket: {e}"))
+    crate::Error::SocketSetup(e)
 }
 
 #[derive(Debug)]
