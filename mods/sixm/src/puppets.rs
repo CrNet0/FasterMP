@@ -162,6 +162,44 @@ const CAUGHT_FOR: Duration = Duration::from_millis(800);
 /// game's own fight on it ended.
 const HOLD_AFTER_FIGHT: Duration = Duration::from_millis(1500);
 
+/// How long after a blow of ours a copy's fall still counts as that blow's.
+/// A fall goes to its owner only with the blow that caused it, and only when
+/// it starts within 250 ms of it. The game dropped copies later than that
+/// (about 300 ms and 700 ms after the blow, seen 2026-12-15, two players):
+/// none of 83 blows in the fight logs took a fall with it.
+const FELLED_AFTER: Duration = Duration::from_millis(1500);
+
+/// Since when a copy has been down, and whether our blows put it there: it
+/// went down within [`FELLED_AFTER`] of one. `blow` is our last blow before
+/// now. One down from our blows has our next blow tell its owner so.
+fn felled(was: Option<(Instant, bool)>, down: bool, blow: Option<Instant>, now: Instant) -> Option<(Instant, bool)> {
+    if !down {
+        return None;
+    }
+    Some(was.unwrap_or_else(|| (now, blow.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER))))
+}
+
+#[test]
+fn a_copy_our_blows_put_down_is_told_to_its_owner_by_the_next_blow() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    // Standing: nothing.
+    assert_eq!(felled(None, false, Some(t), t + ms(100)), None);
+    // Down 700 ms after our blow: ours, since then.
+    let down = felled(None, true, Some(t), t + ms(700));
+    assert_eq!(down, Some((t + ms(700), true)));
+    // Still down later, and a later blow changes nothing about whose it is.
+    assert_eq!(felled(down, true, Some(t + ms(900)), t + ms(1000)), down);
+    // Up again: over.
+    assert_eq!(felled(down, false, Some(t + ms(900)), t + ms(2000)), None);
+    // Down long after our last blow, or with no blow at all: not ours,
+    // and a blow on it as it lies there does not make it ours.
+    let other = felled(None, true, Some(t), t + ms(1501));
+    assert_eq!(other, Some((t + ms(1501), false)));
+    assert_eq!(felled(other, true, Some(t + ms(1600)), t + ms(1700)), other);
+    assert_eq!(felled(None, true, None, t), Some((t, false)));
+}
+
 /// How long a copy that cannot follow at all is left that far off: one a
 /// blow of ours holds, knocked over or getting up, while its owner is on their
 /// feet and walks on. The game knocks a copy over where it only makes its
@@ -1367,6 +1405,9 @@ struct Puppet {
     fought_at: Option<Instant>,
     /// Since when this copy has been held or down, metres from an owner who walks on.
     left_since: Option<Instant>,
+    /// When a blow of ours last hurt this copy, and since when it is down ([`felled`]).
+    blow_at: Option<Instant>,
+    felled: Option<(Instant, bool)>,
     /// Its owner's last state with the weapon up ([`weapon_up`]).
     aim_kept: Option<AimKept>,
     player_hard_floor_since: Option<Instant>,
@@ -1477,7 +1518,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, left_since: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1553,6 +1594,7 @@ fn forget_pending(players: &mut BTreeMap<u32, Puppet>, id: u32) {
             p.cancel_swing();
             p.swung_at = None;
             p.fall = Default::default(); p.firing = None;
+            p.felled = None; p.blow_at = None;
             p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
         } else if p.swing_queued.is_some_and(|q| q.peer == Some(id)) {
             p.cancel_swing();
@@ -2822,6 +2864,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         }
         if before.is_some() && before != p.ped.guid() {
             p.fall = Default::default(); p.firing = None;
+            p.felled = None; p.blow_at = None;
             p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
             p.swung_at = None;
         }
@@ -3444,6 +3487,16 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         push.ragdoll = true;
         push.impulse = delta;
         p.impact = Some(push);
+    }
+    // Whether it is down, and from our blows: looked at on a blow of ours
+    // and for a while after one, and until it is up again.
+    let now = Instant::now();
+    let ours = blame == Some(Some(false));
+    let watched = ours || p.felled.is_some() || p.blow_at.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER);
+    let down = eligible && watched && (world::is_ragdoll(m, ped) || world::getting_up(m, ped));
+    p.felled = felled(p.felled, down, p.blow_at, now);
+    if ours {
+        p.blow_at = Some(now);
     }
     if let Some(source) = blame {
         if let Some(by_car) = source {
@@ -6731,6 +6784,10 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     if kind == ImpactKind::Melee && let Some(push) = p.impact.filter(|i| i.ragdoll) {
         impact.ragdoll = true;
         impact.impulse = push.impulse;
+    } else if kind == ImpactKind::Melee && matches!(target, EntityRef::Player(_)) && p.felled.is_some_and(|(_, ours)| ours) {
+        // Down from our blows, too late for the blow that did it to say so:
+        // this one does. No push: it lies there already.
+        impact.ragdoll = true;
     }
     impact.bone = world::last_damage_bone(m, ped).unwrap_or(-1);
     p.impact = Some(impact);
