@@ -1189,6 +1189,8 @@ struct Puppet {
     stale_knockdown: Option<(Guid, Instant)>,
     knockdown_repair_at: Option<Instant>,
     owner_walking_now: bool,
+    owner_grounded_now: bool,
+    handback: Handback,
     /// The impact we gave it this tick, for its player.
     impact: Option<Impact>,
     /// Impacts given since it came.
@@ -1216,7 +1218,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
@@ -1264,7 +1266,7 @@ pub fn local_changed() {
         p.hurt_by_vehicle = false;
         p.impact = None;
         p.fall = Default::default(); p.firing = None;
-        p.hit_visual = None; p.struck_at = None;
+        p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
         if p.swing_queued.is_some_and(|q| !q.nobody && q.peer.is_none()) {
             p.cancel_swing();
         }
@@ -1292,7 +1294,7 @@ fn forget_pending(players: &mut BTreeMap<u32, Puppet>, id: u32) {
             p.cancel_swing();
             p.swung_at = None;
             p.fall = Default::default(); p.firing = None;
-            p.hit_visual = None; p.struck_at = None;
+            p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
         } else if p.swing_queued.is_some_and(|q| q.peer == Some(id)) {
             p.cancel_swing();
         }
@@ -2461,6 +2463,8 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.air.ingest_history(history);
         p.owner_walking_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && owner_walking(newest);
+        p.owner_grounded_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
+            && grounded_owner(newest);
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
         p.window.frame(*id, history, now, DELAY.saturating_sub(compensation), rtt);
         let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
@@ -2526,13 +2530,12 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                 {
                     throws.push((actor, *id));
                 }
-                p.struck_at = Some(now);
-                p.melee_reaction = true; p.hit_visual = p.struck_at;
+                begin_melee(&mut p, now);
             }
         }
         if before.is_some() && before != p.ped.guid() {
             p.fall = Default::default(); p.firing = None;
-            p.hit_visual = None; p.struck_at = None;
+            p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
             p.swung_at = None;
         }
         puppets().by_player.insert(*id, p);
@@ -2865,12 +2868,16 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // In a group the player can fight, the game's own AI would fight back:
     // a puppet only does what its player does (a swing they threw plays for
     // SWING_HOLD), so a fight of its own is ended and the steering tasks it
-    // again. Gently (`CLEAR_PED_TASKS`, at most every FIGHT_CLEAR_EVERY):
+    // again. Gently (`CLEAR_PED_TASKS`, periodic AI clear plus hit handback):
     // clearing a ped's tasks at once mid-melee with the player crashed the
     // game in the player's melee update (title+0x8119FD, 2026-12-07).
     let me = if on_foot { local } else { None };
     let near = on_foot && me.and_then(|me| game::coords(m, me)).zip(game::coords(m, ped)).is_some_and(|(a, b)| a.distance(b) < REACT_RANGE);
-    if on_foot {
+    let now = Instant::now();
+    let grounded = on_foot && grounded_owner(s) && p.owner_grounded_now && !p.air.is_active();
+    let active = reaction(p, ped);
+    let reclaim = advance_melee(p, now, grounded, active);
+    if on_foot && !p.handback.guarding(now) {
         throw_queued(m, p, ped, me);
     } else if p.swing_queued.take().is_some() {
         p.swing_dropped += 1;
@@ -2879,6 +2886,7 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // Near our player it reacts to events, so a hit plays the game's own
     // reaction on it; farther, it ignores them.
     // A nearby occupant must not react independently to a local threat.
+    let near = near && !p.handback.guarding(now);
     if near != p.events_open {
         world::block_events(m, ped, !near);
         p.events_open = near;
@@ -2887,13 +2895,18 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // A shove takes no health: the copy stumbling by itself is its only sign.
     let level = if !npc && near { world::melee_level(m, ped) } else { None };
     let rise = stumble_edge(&mut p.reaction_level, ped, level, me, p.aim);
-    if rise && !swinging && p.struck_at.is_none() && p.action.is_some() {
-        p.struck_at = Some(Instant::now());
-        p.melee_reaction = true; p.hit_visual = p.struck_at;
+    if rise && p.struck_at.is_none() && p.action.is_some() {
+        begin_melee(p, now);
     }
     let reacting = reaction(p, ped);
     finish_hit(p, reacting, Instant::now());
-    if on_foot && !swinging && !reacting && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY) && world::in_combat(m, ped) {
+    // One gentle clear even for a non-combat stumble. Never interrupt
+    // the owner's knockdown, or a real seat/air task for this handback.
+    let ordinary = on_foot && !swinging && !reacting && p.handback != Handback::Pending
+        && (npc || s.flags & flags::RAGDOLL == 0)
+        && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY);
+    if reclaim || (ordinary && world::in_combat(m, ped)) {
+        p.aiming = None;
         world::end_tasks(m, ped);
         p.fight_cleared_at = Some(Instant::now());
         p.walk.reset(m, Some(ped));
@@ -3904,6 +3917,11 @@ fn replica_health(owner: i32, npc: bool) -> i32 {
     if npc { owner } else { owner.saturating_add(256) }
 }
 
+fn grounded_owner(s: &PlayerState) -> bool {
+    s.health > 0 && s.flags & flags::DEAD == 0 && foot_sample(s)
+        && !player_airborne(s.flags, s.velocity[2])
+}
+
 fn owner_walking(s: &PlayerState) -> bool {
     s.health > 0 && s.flags & (flags::DEAD | flags::RAGDOLL | flags::IN_VEHICLE | flags::JUMPING | flags::CLIMBING | flags::VAULTING | flags::IN_AIR) == 0
         && s.vehicle == 0 && s.speed > 0.35 && s.velocity[2].abs() < 1.5
@@ -3984,6 +4002,45 @@ fn stumble_only_on_targeted_rise() {
     assert!(!stumble_edge(&mut last, b, Some(true), Some(c), aim));
 }
 
+// Task ownership is separate from visual weight. A second contact
+// (including the damage sample following a shove) must not renew it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handback {
+    Idle,
+    Pending,
+    Returned(Instant),
+}
+
+impl Handback {
+    fn guarding(self, now: Instant) -> bool {
+        matches!(self, Self::Returned(at) if now.saturating_duration_since(at) < FIGHT_CLEAR_EVERY)
+    }
+
+    fn advance(&mut self, now: Instant, grounded: bool, active: bool) -> bool {
+        if *self != Self::Pending || !grounded || active { return false; }
+        *self = Self::Returned(now);
+        true
+    }
+}
+
+fn advance_melee(p: &mut Puppet, now: Instant, grounded: bool, active: bool) -> bool {
+    let reclaim = p.handback.advance(now, grounded, active);
+    if p.handback.guarding(now) {
+        // Legacy retries cannot retake ownership during the handoff.
+        p.cancel_swing();
+        p.swung_at = None;
+    }
+    reclaim
+}
+
+fn begin_melee(p: &mut Puppet, now: Instant) {
+    if p.handback == Handback::Pending || p.handback.guarding(now) { return; }
+    p.handback = Handback::Pending;
+    p.struck_at = Some(now);
+    p.melee_reaction = true;
+    p.hit_visual = Some(now);
+}
+
 fn reaction(p: &Puppet, ped: Guid) -> bool {
     let Some(hit) = p.struck_at else { return false };
     let enabled = p.owner.is_some() && crate::combat::reactions();
@@ -4029,6 +4086,67 @@ pub(crate) fn hit_weight(id: u32) -> f32 {
 }
 
 #[test]
+fn repeated_contacts_cannot_renew_a_local_task_or_its_blend() {
+    for hold in [REACT_LOCAL, IMPACT_HOLD] {
+        let mut p = Puppet::new();
+        let start = Instant::now();
+        begin_melee(&mut p, start);
+        begin_melee(&mut p, start + hold / 2);
+        assert_eq!(p.struck_at, Some(start));
+        assert_eq!(p.hit_visual, Some(start));
+        assert!(!p.handback.advance(start, true, true));
+        let end = start + hold;
+        assert!(p.handback.advance(end, true, false));
+        finish_hit(&mut p, false, end);
+        begin_melee(&mut p, end);
+        assert_eq!(p.struck_at, None);
+        assert!(!p.handback.advance(end, true, false));
+        begin_melee(&mut p, end + FIGHT_CLEAR_EVERY);
+        assert_eq!(p.handback, Handback::Pending);
+    }
+}
+
+#[test]
+fn targeted_shove_reclaims_even_with_legacy_retries_and_late_poses() {
+    let mut p = Puppet::new();
+    let start = Instant::now();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let mut last = Some((ped, false));
+    assert!(stumble_edge(&mut last, ped, Some(true), Some(me), Some((me, ped))));
+    begin_melee(&mut p, start);
+    assert!(hold_reaction(false, REACT_LOCAL));
+    assert!(!advance_melee(&mut p, start + REACT_LOCAL, true, true));
+    let end = start + Duration::from_millis(300);
+    assert!(!hold_reaction(true, end.duration_since(start)));
+    for (i, at) in [end, end + Duration::from_millis(100)].into_iter().enumerate() {
+        p.swing_queued = Some(PendingSwing { probe: None, body: Some(ped), target: None,
+            peer: Some(7), shown: false, nobody: false, at, tries: 0 });
+        p.swung_at = Some(at);
+        assert_eq!(advance_melee(&mut p, at, true, false), i == 0);
+        assert!(p.swing_queued.is_none() && p.swung_at.is_none());
+    }
+    assert_eq!(p.swing_dropped, 2);
+}
+
+#[test]
+fn handback_waits_for_owner_recovery_not_for_walking() {
+    let now = Instant::now();
+    for flags in [0, flags::AIMING, flags::WALKING] {
+        let mut s = PlayerState { health: 100, flags, ..Default::default() };
+        let mut h = Handback::Pending;
+        for bit in [flags::RAGDOLL, flags::IN_AIR, flags::IN_VEHICLE, flags::DEAD] {
+            s.flags |= bit;
+            assert!(!h.advance(now, grounded_owner(&s), false));
+            s.flags &= !bit;
+        }
+        assert!(h.advance(now, grounded_owner(&s), false));
+        assert!(h.guarding(now));
+        assert!(!h.guarding(now + FIGHT_CLEAR_EVERY));
+    }
+}
+
+#[test]
 fn a_copy_shows_a_hit_until_its_player_can_have_answered_it() {
     assert!(hold_reaction(true, Duration::from_millis(159)));
     assert_eq!(blend_hit(REACT_LOCAL),0.);
@@ -4054,14 +4172,27 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let reacting = reaction(p, ped);
     let airborne_task = p.air.is_active();
     // Do not task or teleport a body across the map when its owner has already
-    // recovered. Only a sustained disagreement with fresh walking samples qualifies.
-    let stuck = player_replica && p.owner_walking_now && owner_walking(s) && !airborne_task && !reacting
-        && world::is_ragdoll(m, ped);
+    // recovered. After a hit, standing and fighting also prove disagreement
+    // if both the newest and displayed samples are grounded.
+    let after_hit = p.handback != Handback::Idle;
+    let mismatch = if after_hit {
+        p.owner_grounded_now && grounded_owner(s)
+    } else {
+        p.owner_walking_now && owner_walking(s)
+    };
+    // A new blow may delay retirement but must not erase a continuously
+    // observed discrepancy. Stop widening the check once this body recovers.
+    let stuck = player_replica && mismatch && !airborne_task
+        && (!reacting || after_hit) && world::is_ragdoll(m, ped);
     let now = Instant::now();
+    if matches!(p.handback, Handback::Returned(_)) && !p.handback.guarding(now)
+        && mismatch && !airborne_task && !stuck {
+        p.handback = Handback::Idle;
+    }
     if stuck {
         let (g, since) = *p.stale_knockdown.get_or_insert((ped, now));
         if g != ped { p.stale_knockdown = Some((ped, now)); }
-        else if knockdown_repair_due(now.saturating_duration_since(since), p.knockdown_repair_at.map(|t| now.saturating_duration_since(t))) {
+        else if !reacting && knockdown_repair_due(now.saturating_duration_since(since), p.knockdown_repair_at.map(|t| now.saturating_duration_since(t))) {
             // No immediate task clear on an active melee/ragdoll ped.
             p.dressed.clear_hat(m);
             retire_ped(m, ped, false, PedExit::Player);
@@ -6111,7 +6242,7 @@ fn road_push(heading: f32, velocity: [f32; 3]) -> Option<f32> {
 /// After this many seat tries in a row that left the ped out, the ped is
 /// placed aboard first; after `ABOARD_AFTER`, kept aboard between tries.
 /// A copy facing `copy_heading` may be pushed along its nose when its owner,
-/// facing `owner_heading`, travels forwards and the two face within 45°.
+/// facing `owner_heading`, travels forwards and the two face within 45Ã‚Â°.
 fn boat_may_push(copy_heading: f32, owner_heading: f32, owner_velocity: [f32; 3], speed: f32) -> bool {
     let off = ((owner_heading - copy_heading + 540.0) % 360.0) - 180.0;
     let h = owner_heading.to_radians();
@@ -6204,7 +6335,7 @@ fn a_sleeping_car_is_pushed_along_its_nose_either_way() {
 
 #[test]
 fn a_boat_is_pushed_only_along_its_owners_way() {
-    // Seen 2026-12-12: owner 107° going (-6.7,-2.1); copy left at 277°.
+    // Seen 2026-12-12: owner 107Ã‚Â° going (-6.7,-2.1); copy left at 277Ã‚Â°.
     assert!(boat_may_push(107.0, 107.0, [-6.7, -2.1, 0.0], 7.0));
     assert!(!boat_may_push(277.0, 107.0, [-6.7, -2.1, 0.0], 7.0));
     assert!(boat_may_push(350.0, 10.0, [-0.17 * 7.0, 0.98 * 7.0, 0.0], 7.0));
