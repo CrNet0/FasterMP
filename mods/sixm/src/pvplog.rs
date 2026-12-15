@@ -88,6 +88,10 @@ fn marker() -> Option<PathBuf> {
 }
 
 pub fn on() -> bool {
+    // A test run must not write into the logs folder of whoever runs it.
+    if cfg!(test) {
+        return false;
+    }
     match ON.load(Ordering::Relaxed) {
         0 => {
             let on = marker().is_some_and(|p| p.exists());
