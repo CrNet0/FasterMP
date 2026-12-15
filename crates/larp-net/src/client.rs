@@ -846,8 +846,9 @@ async fn run(
             f.into_iter().find(|n| crate::nearby::may_join(named.as_deref(), n))
         })
     };
-    // Found by its code: the certificate it answers with is the one to have.
-    let near_pin = named.is_some().then(|| near.as_ref().map(|n| n.listing.fingerprint.clone())).flatten();
+    // The certificate it answered with is the one to have, also when only its
+    // address was given: what answered, not some other listener at its port.
+    let near_pin = near.as_ref().map(|n| n.listing.fingerprint.clone());
     let near = near.and_then(|n| n.join.parse::<SocketAddr>().ok());
     let mut conn = None;
     if let Some(near) = near
