@@ -51,7 +51,9 @@ Commands call `fn(source, args, raw)`. Console source is 0; client uses its own 
 ## Server
 
 Moderation also uses `moderate` for goto, bring and acceptbring (code in reason)
-from a live player command. Reserve `moderation:move` for server replies.
+from a live player command, and for admin moves: `tp` (the destination's id in
+reason, `"<id> force"` to move an admin too) and `tp_group` (`"force"` in
+reason for the same). Reserve `moderation:move` for server replies.
 
 A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` and `car`: `{object, driver}` for the shared car their game says they are in (`driver` true while they drive it), or false for none. `car` is nil on older servers and in `player_joined`/`player_left`. Keep the key private. IDs and zone numbers are unsigned 32-bit integers. Use the server's own checks for permissions and zone policy, not client UI.
 
@@ -101,6 +103,9 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `skin.set` | `hex` | Void. Request a ped by 64-bit hex string; optional `0x`. Invalid hex raises. | `skin.set(pedHex)` |
 | `skin.reset` | none | Void. Request return to original appearance. | `skin.reset()` |
 | `skin.current` | none | 16-digit hex model string or nil. | `skin.current()` |
+| `anim.play` | `dict, clip, opts?` | True. Plays a clip on your own ped by dictionary and clip name (printable, 1 to 200 characters), loaded first and started within 5 s or dropped. `opts.mode`: `"loop"` (default) runs until stopped or for `opts.duration`; `"once"` needs the clip's length as `opts.duration` and ends after it (without a duration a one-shot holds its last frame). `opts.duration`: whole ms, 1 to 600000. `opts.cancel_on_move`: walking (W, A, S, D or the left stick) ends it. `opts.prop = {model = hex, bone = number}`: that object is in the hand on that bone while the clip plays and goes with it; the others see it when held items are on (client and server). The whole body plays it: the ped does not walk meanwhile. Others see it through the body pose when their copy of you has your model. Replaces what any resource played; bad options raise. | `anim.play(dict, "idle_a", {mode = "loop", duration = 30000, cancel_on_move = true})` |
+| `anim.stop` | `blend?` | Boolean: whether this resource had a clip asked for or running, which then ends (blend 0 to 10, default 1). | `anim.stop()` |
+| `anim.playing` | none | Boolean: this resource's clip is asked for or the game plays it. A stopped resource's clip ends with it. | `anim.playing()` |
 | `waypoint` | none | Three numbers x, y, z or nil if unavailable. Read only; map z is not ground. | `local x,y,z = waypoint()` |
 | `teleport.to` | `x, y, z, ground?` | Void. Request a move. Optional true ignores map height and requires a ground reading from above before landing. Finite numbers with magnitude below 100000 each, otherwise error. | `teleport.to(pos.x, pos.y, pos.z)` |
 | `teleport.busy` | none | Boolean: move pending. | `teleport.busy()` |
