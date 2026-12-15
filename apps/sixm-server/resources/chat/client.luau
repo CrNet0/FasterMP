@@ -13,6 +13,9 @@ end
 -- lines show for FADE seconds. Text goes to the server as `chat:message`;
 -- a line starting with / runs a command (execute): this resource's own
 -- (/clear, /help), else the server's (/me, /l, /w, /r, /players...).
+-- With Settings > Players > Show player IDs in chat, names show their
+-- player's ID (`Ann #5: hello`), on lines already there too. An admin's
+-- lines come with their tag (`[Admin] Ann: hello`), as the server sets it.
 
 local COLUMNS = 64
 local KEEP = 200 -- lines kept to scroll back through
@@ -21,7 +24,9 @@ local FADE = 12 -- seconds a new line stays while the box is closed
 local MAX_INPUT = 200
 local RECALL = 50
 
-type Piece = { text: string, color: any }
+-- `with_id`: the text with the player's ID by their name, where it has one.
+-- `bold`: shown bold, where the page can (an admin's tag).
+type Piece = { text: string, color: any, with_id: string?, bold: boolean? }
 type Line = { at: number, pieces: { Piece } }
 
 local lines: { Line } = {}
@@ -31,7 +36,11 @@ local sent: { string } = {}
 local recall: number? = nil -- where Up/Down are in `sent`
 local draft = "" -- the line being typed before Up
 local scroll = 0 -- rows scrolled back from the newest
-type Command = { name: string, help: string, usage: string?, details: { string }?, complete: { { string } }? }
+type Command = { name: string, help: string, usage: string?, details: { string }?, complete: { { string } }?,
+	-- The second value's words, by the first value: /tag colour <colour>.
+	after: { [string]: { string } }?,
+	-- The first value may be a player's #id, the rest after it: /tag #5 bold on.
+	player_first: boolean? }
 local suggestions: { Command } = {}
 -- Tab's completion: what was typed before the first Tab, and how many since.
 local tab_base: string? = nil
@@ -57,6 +66,65 @@ local function system(text: string, color: any?)
 	push({ { text = text, color = color or "dim" } })
 end
 
+-- Whether names show their player's ID (the settings). Asked each time the
+-- box is drawn, so a change shows at once; a game that can't say has none.
+local function show_ids(): boolean
+	return type(chat) == "table" and type(chat.show_ids) == "function" and chat.show_ids() == true
+end
+
+-- `name` with player `id`'s ID by it, as "Ann #5"; nil if `id` is no player's.
+local function tagged(name: string, id: any): string?
+	if type(id) ~= "number" or id < 1 or id % 1 ~= 0 or name == "#" .. id then
+		return nil
+	end
+	return name .. " #" .. id
+end
+
+-- A piece showing `name` (player `id`'s) between `before` and `after`.
+local function named(before: string, name: string, id: any, after: string, color: any): Piece
+	local tag = tagged(name, id)
+	return { text = before .. name .. after, color = color, with_id = tag and (before .. tag .. after) }
+end
+
+-- A line's pieces as shown: with IDs by names when `ids`.
+local function as_shown(pieces: { Piece }, ids: boolean): { Piece }
+	local out = {}
+	for _, p in pieces do
+		table.insert(out, { text = if ids and p.with_id then p.with_id else p.text, color = p.color, bold = p.bold })
+	end
+	return out
+end
+
+-- An admin's tag (the server's `tag`: {text, color, bold}) as the piece
+-- before their name; nil for none, or one that isn't right.
+local function tag_piece(tag: any): Piece?
+	if type(tag) ~= "table" or type(tag.text) ~= "string" or tag.text == "" or tag.text:find("%c") then
+		return nil
+	end
+	local length = utf8.len(tag.text)
+	local c = tag.color
+	if not length or length > 24 or type(c) ~= "table" then
+		return nil
+	end
+	for i = 1, 3 do
+		if type(c[i]) ~= "number" then
+			return nil
+		end
+	end
+	return { text = tag.text .. " ", color = { c[1], c[2], c[3] }, bold = tag.bold == true }
+end
+
+-- The pieces given, leaving out those that are nil.
+local function joined(...: Piece?): { Piece }
+	local all, out = table.pack(...), {}
+	for i = 1, all.n do
+		if all[i] then
+			table.insert(out, all[i])
+		end
+	end
+	return out
+end
+
 local function add(m)
 	if type(m) ~= "table" or type(m.text) ~= "string" then
 		return
@@ -64,18 +132,19 @@ local function add(m)
 	local who = tostring(m.author or "?")
 	local c = m.color or "accent"
 	local kind = m.kind
+	local tag = tag_piece(m.tag)
 	if kind == "say" then
-		push({ { text = who .. ": ", color = c }, { text = m.text, color = "text" } })
+		push(joined(tag, named("", who, m.author_id, ": ", c), { text = m.text, color = "text" }))
 	elseif kind == "near" then
-		push({ { text = "(near) ", color = "dim" }, { text = who .. ": ", color = c }, { text = m.text, color = "text" } })
+		push(joined({ text = "(near) ", color = "dim" }, tag, named("", who, m.author_id, ": ", c), { text = m.text, color = "text" }))
 	elseif kind == "me" then
-		push({ { text = "* " .. who .. " " .. m.text, color = c } })
+		push(joined({ text = "* ", color = c }, tag, named("", who, m.author_id, " " .. m.text, c)))
 	elseif kind == "whisper" then
 		local mine = me()
 		if mine and m.author_id == mine.id then
-			push({ { text = "(to " .. tostring(m.to_name or "?") .. ") " .. m.text, color = "accent" } })
+			push({ named("(to ", tostring(m.to_name or "?"), m.to, ") " .. m.text, "accent") })
 		else
-			push({ { text = "(from " .. who .. ") " .. m.text, color = "accent" } })
+			push(joined({ text = "(from ", color = "accent" }, tag, named("", who, m.author_id, ") " .. m.text, "accent")))
 		end
 	elseif kind == "server" then
 		push({ { text = "server: " .. m.text, color = "warn" } })
@@ -84,6 +153,16 @@ local function add(m)
 	end
 end
 net.on("chat:add", add)
+
+-- Admins' tags, for their nameplates: a game that can show them takes them.
+local function set_tags(list: any)
+	if type(list) == "table" and type(chat) == "table" and type(chat.set_tags) == "function" then
+		pcall(chat.set_tags, list)
+	end
+end
+net.on("chat:tags", set_tags)
+-- None from the server before, until this one sends its own.
+set_tags({})
 -- A line only this player sees, from another resource's script here.
 on("chat:add", add)
 
@@ -166,12 +245,38 @@ local function complete(text: string, step: number): (string, { string })
 	do
 		local head, last = rest:match("^(.*%s)(%S*)$")
 		head, last = head or "", last or rest
-		local at = 1
-		for _ in head:gmatch("%S+") do at += 1 end
+		local said = {}
+		for w in head:gmatch("%S+") do table.insert(said, w) end
 		local words: { string }? = nil
 		for _, c in known() do
-			if c.name == string.lower(name) and type(c.complete) == "table" and type(c.complete[at]) == "table" then
-				words = c.complete[at]
+			if c.name == string.lower(name) then
+				-- A player's #id first: the words go on after it.
+				local first = c.player_first == true and said[1] ~= nil and said[1]:match("^#%d+$") ~= nil
+				local at = #said + 1 - (if first then 1 else 0)
+				local key = string.lower(said[if first then 2 else 1] or "")
+				if c.player_first == true and #said == 0 and last:sub(1, 1) == "#" then
+					-- `#` first: the players, by number or name, inserted as their #id.
+					local mine = me()
+					local start = string.lower(last:sub(2))
+					if type(players) == "function" then
+						for _, p in players() do
+							if type(p) == "table" and type(p.name) == "string" and type(p.id) == "number"
+								and (not mine or p.id ~= mine.id)
+								and (tostring(p.id):sub(1, #start) == start or string.lower(p.name):sub(1, #start) == start) then
+								local label = p.name .. " (#" .. p.id .. ")"
+								tokens[label] = "#" .. p.id
+								table.insert(matches, label)
+							end
+						end
+					end
+					return pick(text:sub(1, #text - #last), " ")
+				elseif at == 2 and type(c.after) == "table" then
+					-- The first value picks the second's words; none listed, none.
+					local list = c.after[key]
+					words = if type(list) == "table" then list else nil
+				elseif type(c.complete) == "table" and type(c.complete[at]) == "table" then
+					words = c.complete[at]
+				end
 			end
 		end
 		if words and #words > 0 then
@@ -544,9 +649,10 @@ end
 local function draw()
 	local t = now()
 	local all = {}
+	local ids = show_ids()
 	for _, l in lines do
 		if open or t - l.at < FADE then
-			for _, r in rows(l.pieces, COLUMNS) do
+			for _, r in rows(as_shown(l.pieces, ids), COLUMNS) do
 				table.insert(all, r)
 			end
 		end
@@ -608,11 +714,12 @@ local function draw_web()
     local view = {}
     local interactive = open and web
     local max = interactive and ROWS_OPEN or ROWS_CLOSED
+    local ids = show_ids()
     for i = #lines, 1, -1 do
         if #view >= max then break end
-        if interactive or t - lines[i].at < FADE then table.insert(view, 1, lines[i].pieces) end
+        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids)) end
     end
-    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive)
+    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
     if key == last_web then return end
     local history, commands = {}, {}
     if interactive then
