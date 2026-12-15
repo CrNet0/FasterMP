@@ -248,6 +248,8 @@ struct Shared {
     game_notices: Vec<(String, &'static crate::game_notice::Kind, String, String, Option<f32>)>,
     car_tool: Option<String>,
     repair: Option<crate::damage::tools::Pending>,
+    /// `god(on)` since the last frame.
+    god: Option<bool>,
     /// The running resources' own commands, with the resource each is from,
     /// for `commands()`.
     commands: Vec<(sixm_script::CommandInfo, String)>,
@@ -605,6 +607,21 @@ fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
     })
 }
 
+/// A resource's scripts end: `resource_stopping` runs first, then the clip
+/// they played on our ped goes, so nothing asked for while stopping is left.
+fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
+    let errors = vm.fire("resource_stopping", &[]);
+    crate::anim::release(name);
+    errors
+}
+
+/// A resource that never ran: what its scripts asked for while loading goes.
+fn drop_claims(shared: &RefCell<Shared>, name: &str) {
+    // input claims and map marks
+    shared.borrow_mut().release_failed_start(name);
+    crate::anim::release(name);
+}
+
 /// Only the failing handler's new claims are lost. Never undo a release.
 fn run_started(shared: &RefCell<Shared>, vm: &Vm) -> Vec<String> {
     let owner = vm.name();
@@ -647,7 +664,7 @@ type GroupSpot = (u8, [f32; 3]);
 /// Reads `5 1.5 -20 3.25` (`group_code` in larp-net).
 fn group_spot(code: &str) -> Option<GroupSpot> {
     let mut words = code.split(' ');
-    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < 64)?;
+    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < crate::tp::GROUP_SLOTS)?;
     let mut centre = [0f32; 3];
     for n in &mut centre { *n = words.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?; }
     words.next().is_none().then_some((slot, centre))
@@ -678,6 +695,7 @@ struct Runtime {
     race_prompt: Option<(i32, (String, u32))>,
     race_focus_how: Option<&'static str>,
     race_car: crate::race::RaceCar,
+    god: crate::god::God,
     /// The last game notice each resource posted of each kind: a new one
     /// takes its place.
     notice_ids: BTreeMap<(String, &'static str), u32>,
@@ -896,7 +914,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             *car_tool = None;
             *repair = None;
         }
+        if let Some(on) = shared.god.take() {
+            rt.god.want(on);
+        }
         drop(shared);
+        rt.god.tick(m);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
         {
@@ -1045,6 +1067,7 @@ pub fn stop_all(m: &Mod) {
         rt.map_marks.clear(m);
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
+        rt.god.clear(m);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -1407,7 +1430,7 @@ impl Runtime {
             VOICE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             VOICE_WIDEBAND.store(false, std::sync::atomic::Ordering::Release);
         }
-        for e in r.vm.fire("resource_stopping", &[]) {
+        for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
         let mut s = self.shared.borrow_mut();
@@ -1448,6 +1471,7 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
+        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); }
         // Its notices go with it: one asked for a long time (a tip held
         // while a menu is open) would otherwise stay with nothing to end it.
         s.game_notices.retain(|(owner, ..)| owner != name);
@@ -1549,10 +1573,9 @@ impl Runtime {
                 self.refresh_commands();
             }
             Err(e) => {
-                // A script can ask for input or map marks before a later
-                // load fails. No running VM means stop() will never release
-                // them.
-                self.shared.borrow_mut().release_failed_start(&name);
+                // A script can ask for input, map marks or animations before a
+                // later load fails. No running VM means stop() will never release them.
+                drop_claims(&self.shared, &name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -2338,6 +2361,7 @@ impl Runtime {
             Ok(())
         })?;
         vm.function("skin", "current", move |_, ()| Ok(crate::skin::current().map(|model| format!("{model:016x}"))))?;
+        anim_api(vm)?;
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
@@ -2385,11 +2409,101 @@ impl Runtime {
                 Ok(())
             })?;
         }
+        // Only the server's god resource, which lets admins alone ask.
+        if b.name == crate::god::RESOURCE {
+            let shared = self.shared.clone();
+            vm.function("", "god", move |_, on: bool| {
+                shared.borrow_mut().god = Some(on);
+                crate::god::asked();
+                Ok(())
+            })?;
+            // Whether it is on as the game has done it: nil while a change
+            // is still pending (an off whose undo fails stays nil).
+            vm.function("", "god_state", move |_, ()| Ok(crate::god::state()))?;
+        }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
         vm.set("CLIENT", true)?;
         Ok(())
     }
+}
+
+/// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
+/// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
+/// its names. The others see it through the pose; which clips a server
+/// allows is the server's to say.
+fn anim_api(vm: &Vm) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function(
+        "anim",
+        "play",
+        move |_, (dict, clip, opts): (String, String, Option<Table>)| {
+            let how = match opts {
+                Some(t) => anim_how(&t)?,
+                None => crate::anim::How::default(),
+            };
+            crate::anim::request(&owner, &dict, &clip, how).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        },
+    )?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "stop", move |_, blend: Option<f32>| {
+        Ok(crate::anim::request_stop(&owner, blend.unwrap_or(1.)))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "playing", move |_, ()| {
+        Ok(crate::anim::playing_for(&owner))
+    })
+}
+
+/// `anim.play`'s options: `mode` "loop" (default) or "once", `duration` in
+/// whole ms, `cancel_on_move`.
+fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
+    let bad = |what: &str| mlua::Error::runtime(what.to_owned());
+    let once = match t.get::<Value>("mode")? {
+        Value::Nil => false,
+        Value::String(s) if s.to_str()? == "loop" => false,
+        Value::String(s) if s.to_str()? == "once" => true,
+        _ => return Err(bad("mode: \"loop\" or \"once\"")),
+    };
+    let duration = match t.get::<Value>("duration")? {
+        Value::Nil => None,
+        Value::Integer(ms) => Some(u32::try_from(ms).map_err(|_| bad("duration: 1 to 600000 ms"))?),
+        Value::Number(ms) if ms.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(&ms) => {
+            Some(ms as u32)
+        }
+        _ => return Err(bad("duration: whole ms, 1 to 600000")),
+    };
+    let cancel_on_move = match t.get::<Value>("cancel_on_move")? {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        _ => return Err(bad("cancel_on_move: true or false")),
+    };
+    let prop = match t.get::<Value>("prop")? {
+        Value::Nil => None,
+        Value::Table(p) => {
+            let model: String = p
+                .get("model")
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let model = u64::from_str_radix(model.trim_start_matches("0x"), 16)
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let bone: i64 = p.get("bone").map_err(|_| bad("prop.bone: a bone number"))?;
+            let bone = u16::try_from(bone).map_err(|_| bad("prop.bone: 0 to 4095"))?;
+            Some(larp_net::proto::Prop {
+                model,
+                bone,
+                offset: None,
+                rotation: None,
+            })
+        }
+        _ => return Err(bad("prop: {model = hex, bone = number}")),
+    };
+    Ok(crate::anim::How {
+        duration,
+        once,
+        cancel_on_move,
+        prop,
+    })
 }
 
 #[cfg(test)]
@@ -2530,6 +2644,20 @@ mod input_tests {
         let shared = Rc::new(RefCell::new(Shared::default()));
         input_claims(&vm, &shared).unwrap();
         (vm, shared)
+    }
+
+    #[test]
+    fn a_clip_asked_for_while_stopping_or_before_a_failed_start_goes() {
+        let _turn = crate::anim::OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (vm, shared) = editor();
+        super::anim_api(&vm).unwrap();
+        vm.load("handlers", r#"on("resource_stopping", function() anim.play("dict", "clip") end)"#).unwrap();
+        assert!(super::end_scripts(&vm, "editor").is_empty());
+        assert!(!crate::anim::playing_for("editor"), "asked while stopping, after the release");
+        vm.load("loading", r#"anim.play("dict", "clip")"#).unwrap();
+        assert!(crate::anim::playing_for("editor"));
+        super::drop_claims(&shared, "editor");
+        assert!(!crate::anim::playing_for("editor"), "a start that failed leaves no clip");
     }
 
     #[test]
@@ -3043,7 +3171,8 @@ fn only_the_oldest_bundles_go_when_they_take_too_much() {
 #[test]
 fn a_group_spot_is_a_slot_and_a_centre() {
     assert_eq!(group_spot("5 1.5 -20 3.25"), Some((5, [1.5, -20.0, 3.25])));
-    for bad in ["", "5", "64 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
+    assert_eq!(group_spot("249 0 0 0"), Some((249, [0.; 3])));
+    for bad in ["", "5", "250 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
         assert_eq!(group_spot(bad), None, "{bad}");
     }
 }
