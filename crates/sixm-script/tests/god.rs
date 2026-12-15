@@ -216,39 +216,53 @@ fn a_restarted_game_is_told_again_and_a_stop_turns_it_off() {
 }
 
 #[test]
-fn the_game_does_what_the_server_says_and_says_whether_it_could() {
+fn the_game_answers_once_it_has_done_it_and_says_when_it_cant() {
     let fixture = r#"
-        asked, said = {}, {}
+        asked, said, state = {}, {}, false
         function net.emit(...) table.insert(said, {...}) end
     "#;
     let vm = Vm::new("god", Limits::CLIENT, |_| {}).unwrap();
     vm.load("fixture", fixture).unwrap();
-    vm.load("game", "function god(on) table.insert(asked, on) end")
-        .unwrap();
+    vm.load(
+        "game",
+        "function god(on) table.insert(asked, on) end function god_state() return state end",
+    )
+    .unwrap();
     vm.load("client.luau", CLIENT).unwrap();
     assert!(vm.fire("resource_started", &[json!("god")]).is_empty());
     assert_eq!(vm.eval("return said").unwrap(), json!([["god:hello"]]));
-    for value in [json!(true), json!(false), json!("yes")] {
+    let said = || vm.eval("return #said").unwrap();
+    assert!(vm.fire_net("god:set", None, &[json!(true)]).is_empty());
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert_eq!(said(), json!(1), "asked, not done yet: no answer");
+    vm.load("applied", "state = true").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert_eq!(
+        vm.eval("return {#said, said[2]}").unwrap(),
+        json!([2, ["god:done", true, true]]),
+        "answered once"
+    );
+    for value in [json!(false), json!("yes")] {
         assert!(vm.fire_net("god:set", None, &[value]).is_empty());
     }
+    vm.load("applied", "state = false").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
     assert_eq!(
         vm.eval("return asked").unwrap(),
         json!([true, false, false]),
         "only true is on"
     );
     assert_eq!(
-        vm.eval("return {said[2], said[3], said[4]}").unwrap(),
-        json!([
-            ["god:done", true, true],
-            ["god:done", false, true],
-            ["god:done", false, true]
-        ])
+        vm.eval("return {#said, said[3]}").unwrap(),
+        json!([3, ["god:done", false, true]])
     );
 
     let old = Vm::new("god", Limits::CLIENT, |_| {}).unwrap();
     old.load("fixture", fixture).unwrap();
     old.load("client.luau", CLIENT).unwrap();
     assert!(old.fire_net("god:set", None, &[json!(true)]).is_empty());
+    assert!(old.fire("tick", &[]).is_empty());
     assert_eq!(
         old.eval("return said").unwrap(),
         json!([["god:done", true, false]]),

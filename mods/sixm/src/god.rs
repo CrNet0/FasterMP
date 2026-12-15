@@ -38,8 +38,8 @@ trait Game {
 /// The character god mode is on.
 struct Held {
     ped: Guid,
-    /// When it was last set or looked at.
-    at: Instant,
+    /// When it was last set or looked at; None: set it now.
+    at: Option<Instant>,
     /// Whether this set it: false while the game kept it from harm itself.
     ours: bool,
 }
@@ -67,37 +67,52 @@ impl God {
         {
             self.undo.push(h.ped);
         }
+        // A character back before its undo worked: still ours, not undone.
+        if want
+            && self.held.is_none()
+            && let Some(p) = ped
+            && let Some(i) = self.undo.iter().position(|&u| u == p)
+        {
+            self.undo.remove(i);
+            self.held = Some(Held {
+                ped: p,
+                at: None,
+                ours: true,
+            });
+        }
         self.undo
             .retain(|&p| g.exists(p) != Some(false) && g.set(p, false).is_none());
-        let (true, Some(ped)) = (self.want, ped) else {
+        let (true, Some(ped)) = (want, ped) else {
             return;
         };
         match &mut self.held {
-            Some(h) if now.saturating_duration_since(h.at) < REFRESH => {}
+            Some(Held { at: Some(at), .. }) if now.saturating_duration_since(*at) < REFRESH => {}
             Some(h) if h.ours => {
                 if g.set(ped, true).is_some() {
-                    h.at = now;
+                    h.at = Some(now);
                 }
             }
-            // The game's own protection: it waits for that to end.
+            // New, or the game's own protection: whether it can be hurt
+            // decides. Unreadable for now: it waits, so it never takes what
+            // the game set for its own.
             held => match g.hurtable(ped) {
                 Some(false) => {
                     *held = Some(Held {
                         ped,
-                        at: now,
+                        at: Some(now),
                         ours: false,
                     })
                 }
-                // Unreadable: the game can't say, so it is taken as ours.
-                Some(true) | None => {
+                Some(true) => {
                     if g.set(ped, true).is_some() {
                         *held = Some(Held {
                             ped,
-                            at: now,
+                            at: Some(now),
                             ours: true,
                         });
                     }
                 }
+                None => {}
             },
         }
     }
@@ -263,17 +278,53 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_character_is_still_kept_from_harm() {
-        let (mut g, mut game, t) = (
-            God::default(),
-            Fake {
-                unreadable: true,
-                ..Fake::default()
-            },
-            Instant::now(),
-        );
+    fn an_unreadable_character_waits_until_the_game_can_say() {
+        let mut game = Fake {
+            unreadable: true,
+            ..Fake::default()
+        };
+        let (mut g, t) = (God::default(), Instant::now());
         g.want(true);
         g.step(&mut game, Some(A), t);
+        assert_eq!(game.sets, 0, "not taken while it can't be read");
+        game.unreadable = false;
+        g.step(&mut game, Some(A), t);
         assert!(game.on(A));
+        // Protected by the game but unreadable at first: never taken.
+        let mut game = Fake {
+            unreadable: true,
+            ..Fake::default()
+        };
+        game.protected.insert(B.low);
+        let mut g = God::default();
+        g.want(true);
+        g.step(&mut game, Some(B), t);
+        game.unreadable = false;
+        g.step(&mut game, Some(B), t);
+        g.want(false);
+        g.step(&mut game, Some(B), t);
+        assert_eq!(game.sets, 0);
+    }
+
+    #[test]
+    fn a_character_back_before_its_undo_worked_keeps_it() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        game.failing = true;
+        g.step(&mut game, Some(B), t);
+        // Back to A while its undo is still waiting: the undo is called off.
+        g.step(&mut game, Some(A), t);
+        game.failing = false;
+        // Read as protected now (ours): still taken as ours, not the game's.
+        game.protected.insert(A.low);
+        for later in [t, t + REFRESH, t + REFRESH * 2] {
+            g.step(&mut game, Some(A), later);
+            assert!(game.on(A));
+        }
+        assert!(!game.on(B), "B's undo went ahead");
+        g.want(false);
+        g.step(&mut game, Some(A), t + REFRESH * 2);
+        assert!(!game.on(A), "and A is undone when off");
     }
 }

@@ -2225,6 +2225,8 @@ impl Runtime {
                 shared.borrow_mut().god = Some(on);
                 Ok(())
             })?;
+            // Whether it is on now: true only once the game applied it.
+            vm.function("", "god_state", move |_, ()| Ok(crate::god::on()))?;
         }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
