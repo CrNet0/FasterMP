@@ -91,21 +91,29 @@ pub(super) fn group_slot(centre: [f32; 3], seen: [f32; 3], age: Duration, slot: 
     group_destination(centre, Duration::ZERO, slot)
 }
 
-/// How many slots each ring has, and how far (m) it is from the target. Nobody
-/// lands nearer than [`BY_AIRCRAFT`], and cars have over 12 m between them.
-const RINGS: [(u8, f32); 4] = [(6, 16.0), (12, 29.0), (18, 42.0), (28, 55.0)];
+/// How many players a group can place (`GROUP_LIMIT` in larp-net).
+pub(crate) const GROUP_SLOTS: u8 = 250;
+/// How far apart (m) slots are, along a ring and between rings: an admin's
+/// move takes everybody out of their car, so all arrive on foot.
+const SLOT_SPACING: f32 = 5.0;
+/// The nearest ring (m): clear of an aircraft the target may be in.
+const FIRST_RING: f32 = 16.0;
 
 /// The slot's place around the locally seen target, the nearest ring first.
+/// The last of [`GROUP_SLOTS`] is 46 m out.
 pub(super) fn group_destination(pos: [f32; 3], age: Duration, slot: u8) -> Result<[f32; 3], String> {
-    let mut at = slot;
-    let (count, radius) = RINGS
-        .into_iter()
-        .find(|(count, _)| {
-            let here = at < *count;
-            if !here { at -= count; }
-            here
-        })
-        .ok_or("Invalid group landing slot.")?;
+    if slot >= GROUP_SLOTS {
+        return Err("Invalid group landing slot.".into());
+    }
+    let (mut at, mut radius) = (u16::from(slot), FIRST_RING);
+    let count = loop {
+        let count = (std::f32::consts::TAU * radius / SLOT_SPACING) as u16;
+        if at < count {
+            break count;
+        }
+        at -= count;
+        radius += SLOT_SPACING;
+    };
     let [x, y, z] = destination(pos, age, 0.0)?;
     let angle = f32::from(at) * std::f32::consts::TAU / f32::from(count);
     let (dy, dx) = angle.sin_cos();
@@ -203,19 +211,19 @@ mod tests {
 }
 
 #[test]
-fn group_slots_fit_cars_and_reject_unusable_targets() {
+fn group_slots_are_apart_and_reject_unusable_targets() {
     use std::time::Duration;
     let at = |slot| group_destination([0.; 3], Duration::ZERO, slot).unwrap();
-    for i in 0..64 {
-        for j in i+1..64 {
+    for i in 0..GROUP_SLOTS {
+        for j in i+1..GROUP_SLOTS {
             let [x,y,_] = at(i);
             let [a,b,_] = at(j);
-            assert!((x-a).hypot(y-b) > 12.0);
+            assert!((x-a).hypot(y-b) > 4.9);
         }
         let [x,y,_] = at(i);
-        assert!(x.hypot(y) >= BY_AIRCRAFT);
+        assert!(x.hypot(y) >= BY_AIRCRAFT && x.hypot(y) < 47.0);
     }
-    assert!(group_destination([0.; 3], Duration::ZERO, 64).is_err());
+    assert!(group_destination([0.; 3], Duration::ZERO, GROUP_SLOTS).is_err());
     assert!(group_destination([0.; 3], Duration::from_secs(4), 0).is_err());
     assert!(group_destination([99_999., 0., 0.], Duration::ZERO, 0).is_err());
 }

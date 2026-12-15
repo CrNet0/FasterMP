@@ -36,13 +36,15 @@ impl Entry {
 pub struct Moves { invites: BTreeMap<u32, Entry>, group: Option<Group> }
 
 // VM-owned: stopping/reloading moderation drops the queue and its timer.
-const GROUP_LIMIT: usize = 64;
-const GROUP_BATCH: usize = 2;
+/// The most slots a game lays out (`GROUP_SLOTS` in sixm's `tp_target`).
+const GROUP_LIMIT: usize = 250;
+/// 32 a second: a full server is sent in a few seconds.
+const GROUP_BATCH: usize = 16;
 const GROUP_INTERVAL: Duration = Duration::from_millis(500);
 /// Before the first batch: long enough that everyone in the zone was sent the
 /// target's place since the group began (once in `FAR_EVERY`, 1 s), so each
 /// game can check the centre it is given against where it sees the target.
-const GROUP_SETTLE: Duration = Duration::from_millis(2500);
+const GROUP_SETTLE: Duration = Duration::from_secs(1);
 #[derive(PartialEq, Eq)]
 struct Life { session: u64, since: Instant }
 fn life(p: &Peer) -> Option<Life> {
@@ -260,7 +262,7 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
     let life = |session| Life { session, since: now };
     let mut g = Group {
         admin: 1, admin_session: 1, target: 2, target_session: 2, origin: [0.; 3],
-        pending: (0..5).map(|i| (3 + i, life(3 + u64::from(i)), i as usize)).collect(),
+        pending: (0..2 * GROUP_BATCH as u32 + 1).map(|i| (3 + i, life(3 + u64::from(i)), i as usize)).collect(),
         next: now, requested: 0, skipped: 0,
     };
     let mut slots = Vec::new();
@@ -268,8 +270,8 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
         slots.push(slot);
         slot == 0
     }));
-    assert_eq!(slots, [0, 1]);
-    assert_eq!((g.requested, g.skipped, g.pending.len()), (1, 1, 3));
+    assert_eq!(slots, (0..GROUP_BATCH).collect::<Vec<_>>());
+    assert_eq!((g.requested, g.skipped, g.pending.len()), (1, GROUP_BATCH - 1, GROUP_BATCH + 1));
     let early = now + Duration::from_millis(499);
     let never = |_, _, _| -> bool { panic!("unexpected dispatch") };
     assert!(g.advance(early, true, true, true, never));
@@ -283,5 +285,5 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
 #[test]
 fn a_group_is_told_one_centre() {
     assert_eq!(group_code(5, [1.5, -20.0, 3.25]), "5 1.5 -20 3.25");
-    assert!(GROUP_SETTLE >= 2 * crate::server::FAR_EVERY);
+    assert!(GROUP_SETTLE >= crate::server::FAR_EVERY);
 }
