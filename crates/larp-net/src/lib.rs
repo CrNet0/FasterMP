@@ -1228,6 +1228,7 @@ mod tests {
         let car = wait_for(&a, |v| !v.objects.is_empty()).objects.keys().next().copied().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let push = Impact {
+            shove_id: None,
             target: EntityRef::Object(car),
             kind: ImpactKind::Push,
             damage: 0,
