@@ -214,6 +214,17 @@ folder from a fresh `init`. The change is for everyone on the server.
 use `/fix` and `/flip`: `"admin"` (default), `"all"` or `"off"`. Run
 `restart car-tools` after a change. Each player can use one every five seconds; admins don't wait.
 
+## God mode
+
+An admin types `/god` in chat to switch god mode on or off for their own
+character, or `/god on` and `/god off`. While it is on, their character can't
+be hurt, by the world or by other players. Chat says whether it is on once
+their game confirms it. Only admins can use it: the server checks, not the
+game. It goes off when the admin leaves, when they are no longer an admin
+(within a second of `admin remove`) and when the `god` resource stops. Stop
+`god` to turn the command off for everyone. A game too old for it says to
+update SixM.
+
 ## Resources
 
 | Server command | Arguments | Result |
@@ -266,8 +277,13 @@ you) or `@r` (random other player). Only the first may be `@a` (group);
 only the second may be `@s` (you). For example, `/tp @a @s` requests moves
 to you without asking for consent. A name, even two words, is a visit,
 as is `/tp player #5`. Admins aren't moved by other
-admins, and both players must be alive in main free roam. A player on an older
-SixM isn't moved. The admin commands, `/time` and `/weather` included, show up
+admins unless the command ends in `--force` (`/tp @a @s --force`,
+`/tp #5 @s --force`), and both players must be alive in main free roam. A player on an older
+SixM isn't moved. A moved player in a car gets out and goes on foot; the car
+stays. A group goes on while the admin and the destination stay connected in
+main free roam: it lands around where the destination was when it began, even
+if they move (up to 500 m) in the meantime. A group takes up to 250 players,
+16 every half second after a 1 s wait, in rings 5 m apart from 16 m out. The admin commands, `/time` and `/weather` included, show up
 in an admin's chat suggestions, Tab and `/help`.
 
 Only players in free roam in the main zone take part. A friend who accepts
