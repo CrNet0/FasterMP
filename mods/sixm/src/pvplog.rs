@@ -29,8 +29,8 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -53,13 +53,13 @@ static COMPANY: AtomicBool = AtomicBool::new(false);
 /// and the newest with when it came.
 struct Seen {
     id: u32,
-    seqs: VecDeque<u32>,
+    seqs: VecDeque<(u32, Instant)>,
     last: Option<(u32, Instant)>,
 }
 
 struct Log {
     file: Option<BufWriter<File>>,
-    refused: bool,
+    stopped: Option<String>,
     bytes: u64,
     flushed: Option<Instant>,
     /// When a player's copy last had its line, and the newest state of theirs
@@ -73,7 +73,75 @@ struct Log {
     said: Option<Instant>,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { file: None, refused: false, bytes: 0, flushed: None, frames: Vec::new(), seen: Vec::new(), me: None, company: None, ticks: 0, said: None });
+impl Log {
+    const fn new() -> Self {
+        Self {
+            file: None, stopped: None, bytes: 0, flushed: None, frames: Vec::new(),
+            seen: Vec::new(), me: None, company: None, ticks: 0, said: None,
+        }
+    }
+
+    // Unload does not run static destructors. Move the writer out and
+    // close it explicitly, even when the flush fails. Reset *all* counters.
+    fn close(&mut self, reason: Option<String>) -> io::Result<()> {
+        let mut old = std::mem::replace(self, Self::new());
+        self.stopped = reason;
+        if let Some(writer) = old.file.as_mut()
+            && let Err(e) = writer.flush()
+        {
+            self.stopped = Some(format!("flush failed: {e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, folder: &Path, wall: Duration) -> io::Result<()> {
+        std::fs::create_dir_all(folder)?;
+        let stamp = wall.as_secs();
+        let mut suffix = 0;
+        let file = loop {
+            let name = if suffix == 0 { format!("sixm-pvp-{stamp}.txt") }
+                else { format!("sixm-pvp-{stamp}-{suffix}.txt") };
+            match File::create_new(folder.join(name)) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && suffix < 999 => suffix += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let writer = self.file.insert(BufWriter::with_capacity(64 * 1024, file));
+        let head = format!("{} start unix_ms={} build={} v=1\n", ms(), wall.as_millis(), crate::update::BUILD);
+        writer.write_all(head.as_bytes())?;
+        self.bytes = head.len() as u64;
+        Ok(())
+    }
+
+    fn append(&mut self, row: &str, limit: u64) -> io::Result<()> {
+        if self.stopped.is_some() { return Ok(()); }
+        if self.file.is_none() {
+            let folder = dir().ok_or_else(|| io::Error::other("no logs folder"))?;
+            let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            self.open(&folder, wall)?;
+        }
+        // Only whole lines. Flush both when a row exactly fills the file
+        // and when the next row would exceed its limit.
+        let bytes = self.bytes + row.len() as u64;
+        if bytes <= limit {
+            let f = self.file.as_mut().ok_or_else(|| io::Error::other("no open log"))?;
+            f.write_all(row.as_bytes())?;
+            self.bytes = bytes;
+            if self.flushed.is_none_or(|at| at.elapsed() >= FLUSH) {
+                f.flush()?;
+                self.flushed = Some(Instant::now());
+            }
+        }
+        if bytes >= limit {
+            self.close(Some("size limit reached".into()))?;
+        }
+        Ok(())
+    }
+}
+
+static LOG: Mutex<Log> = Mutex::new(Log::new());
 
 fn log() -> std::sync::MutexGuard<'static, Log> {
     LOG.lock().unwrap_or_else(PoisonError::into_inner)
@@ -94,9 +162,12 @@ pub fn on() -> bool {
     }
     match ON.load(Ordering::Relaxed) {
         0 => {
-            let on = marker().is_some_and(|p| p.exists());
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
+            let _guard = log();
+            if ON.load(Ordering::Relaxed) == 0 {
+                let on = marker().is_some_and(|p| p.exists());
+                ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            }
+            ON.load(Ordering::Relaxed) == 2
         }
         v => v == 2,
     }
@@ -112,86 +183,75 @@ pub fn ms_at(at: Instant) -> i64 {
     i64::from(ms()) - at.elapsed().as_millis() as i64
 }
 
-/// `pvplog on|off`, or how it stands.
+fn disable() {
+    ON.store(1, Ordering::Relaxed);
+    COMPANY.store(false, Ordering::Relaxed);
+}
+
+/// Keep the user's preference on reload. A stale writer waiting on the
+/// mutex must see off before it can reopen a file.
+pub fn stop(m: &larp_mod_api::Mod) {
+    let mut l = log();
+    disable();
+    if let Err(e) = l.close(None) {
+        drop(l);
+        m.log(&format!("pvplog: flush failed: {e}"));
+    }
+}
+
 pub fn command(words: &[&str]) -> Result<String, String> {
     match words.first().copied() {
         Some("on") => {
+            if cfg!(test) { return Err("pvplog disabled in tests".into()); }
+            let mut l = log();
+            disable();
+            l.close(None).map_err(|e| format!("pvplog: flush failed: {e}"))?;
             ON.store(2, Ordering::Relaxed);
+            write_line(&mut l, "note", "pvplog on");
+            if let Some(reason) = &l.stopped { return Err(format!("pvplog off: {reason}")); }
             let kept = marker().is_some_and(|p| std::fs::write(p, "on\n").is_ok());
-            line("note", "pvplog on");
-            Ok(format!("pvplog on{}: {}", if kept { " (and at the next start)" } else { "" }, status()))
+            Ok(format!("pvplog on{}: {}", if kept { " (and at the next start)" } else { "" }, status(&l)))
         }
         Some("off") => {
-            line("note", "pvplog off");
-            ON.store(1, Ordering::Relaxed);
-            if let Some(p) = marker() {
-                let _ = std::fs::remove_file(p);
-            }
+            if cfg!(test) { return Err("pvplog disabled in tests".into()); }
             let mut l = log();
-            if let Some(f) = l.file.as_mut() {
-                let _ = f.flush();
+            write_line(&mut l, "note", "pvplog off");
+            disable();
+            let reason = l.stopped.take();
+            let closed = l.close(None);
+            if let Some(p) = marker()
+                && let Err(e) = std::fs::remove_file(p)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!("pvplog off: could not clear saved preference: {e}"));
             }
-            l.file = None;
-            l.refused = false;
-            Ok("pvplog off".into())
+            closed.map_err(|e| format!("pvplog: flush failed: {e}"))?;
+            Ok(reason.map_or_else(|| "pvplog off".into(), |why| format!("pvplog off: {why}")))
         }
-        None => Ok(format!("pvplog {}: {}", if on() { "on" } else { "off" }, status())),
+        None => Ok(format!("pvplog {}: {}", if on() { "on" } else { "off" }, status(&log()))),
         _ => Err("pvplog on|off".into()),
     }
 }
 
-fn status() -> String {
-    let l = log();
-    match (&l.file, l.refused) {
-        (Some(_), _) => format!("{} KB written to sixm-pvp-*.txt in the logs folder", l.bytes / 1024),
-        (None, true) => "the file could not be made".into(),
-        (None, false) => "no line yet (lines come while connected)".into(),
+fn status(l: &Log) -> String {
+    if let Some(reason) = &l.stopped { return reason.clone(); }
+    if l.file.is_some() {
+        format!("{} KB written to sixm-pvp-*.txt in the logs folder", l.bytes / 1024)
+    } else {
+        "no line yet (lines come while connected)".into()
     }
 }
 
-/// One line: our clock, what it is, the rest.
 pub fn line(kind: &str, text: &str) {
-    if !on() {
-        return;
-    }
-    let mut l = log();
-    write_line(&mut l, kind, text);
+    if on() { write_line(&mut log(), kind, text); }
 }
 
 fn write_line(l: &mut Log, kind: &str, text: &str) {
-    if l.refused || l.bytes > MOST_BYTES {
-        return;
+    if ON.load(Ordering::Relaxed) != 2 { return; }
+    if let Err(e) = l.append(&format!("{} {kind} {text}\n", ms()), MOST_BYTES) {
+        let _ = l.close(Some(format!("write failed: {e}")));
     }
-    if l.file.is_none() {
-        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let made = dir().and_then(|d| {
-            std::fs::create_dir_all(&d).ok()?;
-            File::create(d.join(format!("sixm-pvp-{}.txt", wall.as_secs()))).ok()
-        });
-        let Some(f) = made else {
-            l.refused = true;
-            return;
-        };
-        let mut f = BufWriter::with_capacity(64 * 1024, f);
-        let head = format!("{} start unix_ms={} build={} v=1\n", ms(), wall.as_millis(), crate::update::BUILD);
-        l.bytes = head.len() as u64;
-        let _ = f.write_all(head.as_bytes());
-        l.file = Some(f);
-    }
-    let Some(f) = l.file.as_mut() else { return };
-    let now = ms();
-    if writeln!(f, "{now} {kind} {text}").is_err() {
-        l.file = None;
-        l.refused = true;
-        return;
-    }
-    l.bytes += text.len() as u64 + kind.len() as u64 + 12;
-    if l.flushed.is_none_or(|at| at.elapsed() >= FLUSH) {
-        l.flushed = Some(Instant::now());
-        if let Some(f) = l.file.as_mut() {
-            let _ = f.flush();
-        }
-    }
+    if l.stopped.is_some() { disable(); }
 }
 
 fn p3(v: [f32; 3]) -> String {
@@ -224,38 +284,48 @@ pub fn sent(s: &larp_net::PlayerState, bypass: bool) {
     line("tx", &text);
 }
 
-/// The states of `id` that have come since the last call, oldest first.
-pub fn received(id: u32, history: &std::collections::VecDeque<(larp_net::PlayerState, Instant)>) {
-    if !on() {
-        return;
-    }
-    let mut l = log();
-    let i = match l.seen.iter().position(|k| k.id == id) {
-        Some(i) => i,
-        None => {
-            l.seen.push(Seen { id, seqs: VecDeque::new(), last: None });
-            l.seen.len() - 1
-        }
-    };
-    for (s, at) in history {
-        // The history holds its last twenty: one whose count is not among the
-        // last 64 written is new (a late one that came out of turn too).
-        if l.seen[i].seqs.contains(&s.seq) {
+// History is retained even when the puppet retires. Drop stale rows
+// individually: when a peer resumes, old rows can precede one fresh row.
+// Receipt time distinguishes a reused id/sequence from the same stored row.
+fn visit_fresh(seen: &mut Vec<Seen>, view: &larp_net::View, now: Instant, max_age: Duration,
+    mut visit: impl FnMut(u32, &larp_net::PlayerState, Instant, i64, i64) -> bool)
+{
+    let fresh = |at| now.saturating_duration_since(at) <= max_age;
+    seen.retain(|k| view.players.contains_key(&k.id) && view.history.contains_key(&k.id)
+        && k.last.is_some_and(|(_, at)| fresh(at)));
+    for (&id, history) in &view.history {
+        if !view.players.contains_key(&id) || !history.back().is_some_and(|(_, at)| fresh(*at)) {
             continue;
         }
-        let (gap, step) = l.seen[i].last.map_or((-1, 0), |(seq, was)| {
-            (at.saturating_duration_since(was).as_millis() as i64, i64::from(s.seq) - i64::from(seq))
+        let i = seen.iter().position(|k| k.id == id).unwrap_or_else(|| {
+            seen.push(Seen { id, seqs: VecDeque::new(), last: None });
+            seen.len() - 1
         });
-        let text = format!("id={id} at={} gap={gap} step={step} {}", ms_at(*at), state_text(s));
-        write_line(&mut l, "rx", &text);
-        let k = &mut l.seen[i];
-        k.seqs.push_back(s.seq);
-        if k.seqs.len() > 64 {
-            k.seqs.pop_front();
+        let k = &mut seen[i];
+        for (s, at) in history {
+            if !fresh(*at) || k.seqs.contains(&(s.seq, *at)) { continue; }
+            let (gap, step) = k.last.map_or((-1, 0), |(seq, was)| {
+                (at.saturating_duration_since(was).as_millis() as i64, i64::from(s.seq) - i64::from(seq))
+            });
+            if !visit(id, s, *at, gap, step) { return; }
+            k.seqs.push_back((s.seq, *at));
+            if k.seqs.len() > larp_net::HISTORY { k.seqs.pop_front(); }
+            k.last = Some((s.seq, *at));
         }
-        k.last = Some((s.seq, *at));
     }
-    l.seen.retain(|k| k.last.is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(60)));
+}
+
+pub fn received(view: &larp_net::View, now: Instant, max_age: Duration) {
+    if !on() { return; }
+    let mut l = log();
+    if ON.load(Ordering::Relaxed) != 2 { return; }
+    let mut seen = std::mem::take(&mut l.seen);
+    visit_fresh(&mut seen, view, now, max_age, |id, s, at, gap, step| {
+        let text = format!("id={id} at={} gap={gap} step={step} {}", ms_at(at), state_text(s));
+        write_line(&mut l, "rx", &text);
+        l.stopped.is_none()
+    });
+    if l.stopped.is_none() { l.seen = seen; }
 }
 
 /// Whether the copy of `id`, `away` m from us, gets a line this frame.
@@ -265,6 +335,7 @@ pub fn frame_due(id: u32, away: Option<f32>) -> bool {
     }
     let now = Instant::now();
     let mut l = log();
+    if ON.load(Ordering::Relaxed) != 2 { return false; }
     l.company = Some(now);
     COMPANY.store(true, Ordering::Relaxed);
     match l.frames.iter_mut().find(|(who, _)| *who == id) {
@@ -306,6 +377,7 @@ pub fn second(text: impl FnOnce() -> String) {
         return;
     }
     let mut l = log();
+    if ON.load(Ordering::Relaxed) != 2 { return; }
     l.ticks += 1;
     let now = Instant::now();
     let Some(was) = l.said else {
@@ -327,6 +399,85 @@ pub fn second(text: impl FnOnce() -> String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_cap_and_unload_flush_whole_rows_to_distinct_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        let contents = |name| std::fs::read_to_string(folder.join(name)).unwrap();
+        let wall = Duration::from_secs(123);
+        let mut l = Log::new();
+        l.open(folder, wall).unwrap();
+        l.append("1 note on\n", MOST_BYTES).unwrap();
+        l.append("2 shot first\n", MOST_BYTES).unwrap();
+        l.frames.push((1, Instant::now()));
+        l.ticks = 5;
+        l.close(None).unwrap();
+        assert!(l.file.is_none() && l.flushed.is_none() && l.frames.is_empty());
+        assert_eq!((l.ticks, l.bytes), (0, 0));
+        let first = contents("sixm-pvp-123.txt");
+        assert!(first.ends_with("1 note on\n2 shot first\n"));
+
+        l.open(folder, wall).unwrap();
+        l.append("3 note on\n", MOST_BYTES).unwrap();
+        let row = "4 shot last\n";
+        let cap = l.bytes + row.len() as u64;
+        l.append(row, cap).unwrap();
+        assert!(l.file.is_none() && l.stopped.is_some());
+        assert_eq!(l.bytes, 0);
+        assert!(contents("sixm-pvp-123-1.txt").ends_with(row));
+
+        l.close(None).unwrap();
+        l.open(folder, wall).unwrap();
+        l.append("5 note on\n", MOST_BYTES).unwrap();
+        l.append("6 shot saved\n", MOST_BYTES).unwrap();
+        let cap = l.bytes + 1;
+        l.append("7 shot too long\n", cap).unwrap();
+        assert!(l.file.is_none() && l.stopped.is_some());
+        assert!(contents("sixm-pvp-123-2.txt").ends_with("6 shot saved\n"));
+
+        l.close(None).unwrap();
+        l.open(folder, wall).unwrap();
+        l.append("8 note on\n", MOST_BYTES).unwrap();
+        l.append("9 shot unload\n", MOST_BYTES).unwrap();
+        l.close(None).unwrap();
+        assert!(contents("sixm-pvp-123-3.txt").ends_with("9 shot unload\n"));
+        assert_eq!(first, contents("sixm-pvp-123.txt"));
+    }
+
+    #[test]
+    fn a_silent_peer_never_replays_history_and_a_reused_id_starts_fresh() {
+        let mut view = larp_net::View::default();
+        let mut seen = Vec::new();
+        let t = Instant::now();
+        let sec = Duration::from_secs;
+        let player = || larp_net::PlayerInfo { id: 7, name: String::new(), key: String::new(), fluxer: None };
+        let state = |seq| larp_net::PlayerState { seq, ..Default::default() };
+        let mut poll = |view: &larp_net::View, now| {
+            let mut rows = Vec::new();
+            visit_fresh(&mut seen, view, now, sec(3), |id, s, _, gap, step| {
+                rows.push((id, s.seq, gap, step));
+                true
+            });
+            rows
+        };
+        view.players.insert(7, player());
+        let h = view.history.entry(7).or_default();
+        h.push_back((state(8), t));
+        h.push_back((state(9), t + sec(1)));
+        assert_eq!(poll(&view, t + sec(1)), [(7, 8, -1, 0), (7, 9, 1000, 1)]);
+        for n in [2, 4, 11, 61, 62, 80] { assert!(poll(&view, t + sec(n)).is_empty()); }
+        // Resume without clearing the retained history.
+        view.history.get_mut(&7).unwrap().push_back((state(10), t + sec(81)));
+        assert_eq!(poll(&view, t + sec(81)), [(7, 10, -1, 0)]);
+        assert!(poll(&view, t + sec(81)).is_empty());
+        view.players.remove(&7);
+        assert!(poll(&view, t + sec(81)).is_empty());
+        view.players.insert(7, player());
+        view.history.insert(7, VecDeque::from([(state(10), t + sec(82))]));
+        assert_eq!(poll(&view, t + sec(82)), [(7, 10, -1, 0)]);
+    }
 
     #[test]
     fn a_state_line_has_the_aim_on_foot_and_the_seat_in_a_car() {

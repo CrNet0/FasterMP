@@ -100,6 +100,14 @@ impl Gate {
         if hurt && !fall && source == Some(actor) { self.swings.insert(from,(actor,cue,now)); }
         Some((actor,cue,last))
     }
+    // Validate the same cue we saw before calling into the game. A shove
+    // consumes it once; zero damage never extends a combo.
+    fn take_shove(&mut self, c: &Check, now: Instant) -> bool {
+        if self.body != Some(c.ped) || self.swings.get(&c.from) != Some(&(c.actor,c.cue,c.alive))
+            || c.fresh(now).is_err() || !self.reserve(c.from,now) { return false; }
+        self.swings.remove(&c.from);
+        true
+    }
     fn ready(&self, from:u32, now:Instant) -> bool {
         self.limit(from, now).is_ok()
     }
@@ -223,22 +231,17 @@ fn shove_requires_live_free_roam_on_foot_outside_scenes_and_grid() {
 
 pub(super) fn shove(m:&Mod, ped:Guid, actor:Guid, from:u32, hit:&Impact) {
     let now = Instant::now();
-    let Some((who,cue)) = gate().swings.get(&from).copied() else { return };
+    let Some((who,cue,alive)) = gate().swings.get(&from).copied() else { return };
     if who != actor || actor == ped || !shove_allowed(crate::story::free(m),crate::resources::race_grid_busy(),
         crate::tp::busy(),world::can_take_task(m,ped),life_sample(m,ped,game::health(m,ped)) == Some(false),
         game::in_any_vehicle(m,ped) == Some(false),crate::scene::alone()) { return; }
-    let check = Check {ped,actor,from,cue,received:now,contact:Vector3::new(hit.at[0],hit.at[1],hit.at[2]),
+    let check = Check {ped,actor,from,cue,alive,received:now,contact:Vector3::new(hit.at[0],hit.at[1],hit.at[2]),
         delta:hit.impulse,hp:0};
     if check.validate(m).is_err() { return; }
     let (Some(a),Some(b),Some(v)) = (game::coords(m,actor),game::coords(m,ped),world::velocity_read(m,ped)) else { return };
     let Some([x,y]) = knockback(a,b,hit) else { return };
     if !v.z.is_finite() || !(v.x.hypot(v.y) <= 7.) { return; }
-    {
-        let mut g = gate();
-        if g.body != Some(ped) || g.swings.get(&from) != Some(&(actor,cue))
-            || !g.reserve(from,Instant::now()) { return; }
-        g.swings.remove(&from);
-    }
+    if !gate().take_shove(&check, Instant::now()) { return; }
     if hit.ragdoll && !world::trigger_nm_ragdoll(m,ped,crate::takeoff::RAGDOLL_INITIAL_MIN_MS,crate::takeoff::RAGDOLL_INITIAL_MAX_MS) { return; }
     if world::set_velocity(m,ped,Vector3::new(v.x+x,v.y+y,v.z))
         && let Some(contact)=hit.shove_id {
@@ -357,6 +360,28 @@ pub(crate) fn finish(m:&Mod, view:&View) {
         decide(m,c,true)
     })();
     report_result(m,result);
+}
+
+#[test]
+fn a_shove_consumes_the_checked_combo_without_refreshing_it() {
+    let mut g = Gate::default();
+    let ped = Guid { low: 1, high: 2 };
+    let actor = Guid { low: 3, high: 4 };
+    let start = Instant::now();
+    g.rearm(Some(ped), start);
+    let cue = start + Duration::from_secs(3);
+    let alive = cue + Duration::from_secs(1);
+    let now = alive + Duration::from_secs(1);
+    g.swings.insert(7, (actor,cue,cue));
+    assert!(g.cue(7, Some(actor), true, false, alive).is_some());
+    let c = Check { ped, actor, from: 7, cue, alive, received: now,
+        contact: Vector3::new(0.,0.,0.), delta: [0.;3], hp: 0 };
+    // A changed third field invalidates a snapshot, not the newer cue.
+    assert!(!g.take_shove(&Check { alive: cue, ..c }, alive));
+    assert_eq!(g.swings.get(&7), Some(&(actor,cue,alive)));
+    assert!(g.take_shove(&c, now));
+    assert!(g.cue(7, Some(actor), true, true, now).is_none());
+    assert!(!g.take_shove(&c, now));
 }
 
 #[test]

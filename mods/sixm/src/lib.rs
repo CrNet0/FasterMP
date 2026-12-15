@@ -453,6 +453,7 @@ fn main(m: Mod) {
         net::away(&unloader);
         net::disconnect_and_clear(&unloader);
         puppets::finish_unload(&unloader);
+        pvplog::stop(&unloader);
         carinput::tick(&unloader);
         drive::tick(&unloader);
         // The DLL has no more ticks for retirement. As with remote replicas,

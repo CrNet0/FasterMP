@@ -2669,6 +2669,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         return (hits, throws);
     }
     let now = Instant::now();
+    crate::pvplog::received(view, now, STALE);
     // Players gone: their puppets go.
     let gone: Vec<(u32, Puppet)> = {
         let mut p = puppets();
@@ -2699,13 +2700,14 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             continue;
         }
         let Some((newest, received)) = history.back() else { continue };
-        crate::pvplog::received(*id, history);
         let here_already = puppets().by_player.contains_key(id);
         let far = here.is_some_and(|here| past_shown(by_now(newest, now.saturating_duration_since(*received)).distance(here), here_already));
         match player_freshness(far, now.saturating_duration_since(*received)) {
             PlayerFreshness::Update => {}
             PlayerFreshness::Hold => {
                 if let Some(p) = puppets().by_player.get_mut(id) {
+                    p.caught_since = None;
+                    p.left_since = None;
                     p.doing = "waiting for player state";
                 }
                 continue;
@@ -3434,19 +3436,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // Near our player it reacts to events, so a hit plays the game's own
     // reaction on it; farther, it ignores them.
     // A nearby occupant must not react independently to a local threat.
-    let near = near && !p.handback.guarding(now);
-    // Nor while the game has it in a fight of its own: with its events open
-    // it took the fight up again after every clear (23 clears in 12 s,
-    // 2026-12-15) and stood by our player while its owner walked away.
-    let near = near && p.fought_at.is_none();
-    if near != p.events_open {
-        world::block_events(m, ped, !near);
-        p.events_open = near;
-    }
-    // A hit's reaction is the game's melee playing on it: left alone.
-    // A shove takes no health: the copy stumbling by itself is its only sign.
-    let level = if !npc && near { world::melee_level(m, ped) } else { None };
-    let rise = stumble_edge(&mut p.reaction_level, ped, level, me, p.aim);
+    let (near, rise) = fight_reactions(p, now, near, ped, me,
+        |block| world::block_events(m, ped, block),
+        || if npc { None } else { world::melee_level(m, ped) });
     if rise && p.struck_at.is_none() && p.action.is_some() {
         begin_melee(p, now);
     }
@@ -4088,6 +4080,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
     let previous_body = p.ped.guid();
+    let mut waits = FootWaits::begin(p);
     if player_replica && !in_vehicle && matches!(p.ped, Slot::None) && p.pending_swap.is_none()
         && player_airborne(s.flags, s.velocity[2])
     {
@@ -4164,6 +4157,11 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         return;
     };
     if player_replica && previous_body != Some(ped) {
+        waits = FootWaits::default();
+        p.fought_at = None;
+        p.blow_at = None;
+        p.felled = None;
+        p.aim_kept = None;
         p.handback = Handback::Idle;
         p.hit_visual = None;
         p.struck_at = None;
@@ -4472,8 +4470,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         world::shoot(m, ped, v3(s.aim), s.weapon);
     }
     // Crouching only while standing: a crouch task would end a walk.
-    let still = s.flags & (flags::WALKING | flags::RUNNING | flags::SPRINTING) == 0;
-    if s.flags & flags::CROUCHING != 0 && s.flags & flags::AIMING == 0 && still {
+    if crouch_requested(s) {
         if p.ducked_at.is_none_or(|at| at.elapsed() >= DUCK_FOR) {
             p.ducked_at = Some(Instant::now());
             world::duck(m, ped, DUCK_FOR.as_millis() as i32 + 250);
@@ -4492,7 +4489,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.doing = "placed";
         return;
     }
-    steer_on_foot(m, p, ped, s, player_replica);
+    steer_on_foot(m, p, ped, s, player_replica, waits);
 }
 
 /// Whether other games' people walk by go-to tasks (`mod sixm npctasks off`
@@ -4850,7 +4847,107 @@ fn a_copy_shows_a_hit_until_its_player_can_have_answered_it() {
     assert!(!hold_reaction(false, IMPACT_HOLD));
 }
 
-fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool) {
+// Aiming and crouching can both skip the end of steering indefinitely.
+// Expire the guard before deciding on events AND observing a stumble.
+fn fight_reactions(p: &mut Puppet, now: Instant, near: bool, ped: Guid, me: Option<Guid>,
+    set_blocked: impl FnOnce(bool), sample_melee: impl FnOnce() -> Option<bool>,
+) -> (bool, bool) {
+    if p.fought_at.is_some_and(|at| now.saturating_duration_since(at) >= HOLD_AFTER_FIGHT) {
+        p.fought_at = None;
+    }
+    let near = near && !p.handback.guarding(now) && p.fought_at.is_none();
+    if near != p.events_open {
+        set_blocked(!near);
+        p.events_open = near;
+    }
+    // A hit's reaction is the game's melee playing on it: left alone.
+    // A shove takes no health: the copy stumbling by itself is its only sign.
+    let level = if near { sample_melee() } else { None };
+    let rise = stumble_edge(&mut p.reaction_level, ped, level, me, p.aim);
+    (near, rise)
+}
+
+fn crouch_requested(s: &PlayerState) -> bool {
+    let still = s.flags & (flags::WALKING | flags::RUNNING | flags::SPRINTING) == 0;
+    s.flags & flags::CROUCHING != 0 && s.flags & flags::AIMING == 0 && still
+}
+
+// Only consecutive eligible steps count. Take the clocks on entry and
+// carry each forward only at its own decision, so an early return cannot
+// leave an old start time behind. A held body has its own shorter wait.
+#[derive(Default)]
+struct FootWaits {
+    obstacle: Option<Instant>,
+    left: Option<Instant>,
+}
+
+impl FootWaits {
+    fn begin(p: &mut Puppet) -> Self {
+        Self { obstacle: p.caught_since.take(), left: p.left_since.take() }
+    }
+
+    fn after_air_drive(self, p: &mut Puppet, outcome: crate::takeoff::AirDriveOutcome) -> Option<Self> {
+        if let crate::takeoff::AirDriveOutcome::Hold(doing) = outcome {
+            p.doing = doing;
+            return None;
+        }
+        Some(self)
+    }
+
+    fn obstacle_due(self, p: &mut Puppet, now: Instant, flat: f32, free: bool) -> bool {
+        p.caught_since = self.obstacle;
+        caught(&mut p.caught_since, now, flat, free, CAUGHT_FOR)
+    }
+}
+
+#[test]
+fn swing_holds_interrupt_an_obstacle_wait_before_the_first_free_tick() {
+    use crate::takeoff::AirDriveOutcome::{Continue, Hold};
+    let t = Instant::now();
+    let mut p = Puppet::new();
+    let mut tick = |elapsed, outcome| {
+        FootWaits::begin(&mut p).after_air_drive(&mut p, outcome)
+            .is_some_and(|waits| waits.obstacle_due(&mut p, t + elapsed, 3.0, true))
+    };
+    assert!(!tick(Duration::ZERO, Continue));
+    let start = Duration::from_millis(100);
+    assert!(!tick(start, Hold("swinging")));
+    let free = start + SWING_HOLD;
+    assert!(!tick(free, Continue));
+    assert!(!tick(free + Duration::from_millis(799), Continue));
+    assert!(tick(free + CAUGHT_FOR, Continue));
+}
+
+#[test]
+fn fight_event_guard_expires_even_if_every_step_aims_or_crouches() {
+    let t = Instant::now();
+    for flags in [flags::CROUCHING, flags::AIMING] {
+        let mut p = Puppet::new();
+        p.fought_at = Some(t);
+        let s = PlayerState { flags, health: 200, weapon: 7, aim: [1.; 3], ..Default::default() };
+        let me = Guid { low: 1, high: 0 };
+        let ped = Guid { low: 2, high: 0 };
+        p.aim = Some((me, ped));
+        let mut blocked = Vec::new();
+        let mut sampled = 0;
+        for elapsed in [0, 500, 1499, 1500, 2000] {
+            let now = t + Duration::from_millis(elapsed);
+            let result = fight_reactions(&mut p, now, true, ped, Some(me),
+                |block| blocked.push(block),
+                || { sampled += 1; Some(elapsed == 2000) });
+            assert_eq!(result, (elapsed >= 1500, elapsed == 2000));
+            // Ignore the normal end of steering just like step's crouch
+            // or steer_on_foot's successful aiming branch.
+            if crouch_requested(&s) { continue; }
+            assert!(weapon_up(&mut p.aim_kept, &s, now).is_some());
+        }
+        assert_eq!(blocked, [false]);
+        assert_eq!(sampled, 2);
+        assert!(p.fought_at.is_none());
+    }
+}
+
+fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool, waits: FootWaits) {
     let Some(at) = game::coords(m, ped) else { return };
     let target = v3(s.pos);
     let error = at.distance(target);
@@ -4904,6 +5001,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         && !airborne_task && !swinging && sunk.abs() <= 0.75 && since.elapsed() >= FRESH;
     let left = owner_up && flat_error > CAUGHT_M && !world::is_dead(m, ped)
         && (reacting || world::is_ragdoll(m, ped) || world::getting_up(m, ped));
+    p.left_since = waits.left;
     if caught(&mut p.left_since, now, flat_error, left, LEFT_FOR) {
         let body = if crate::pvplog::on() { world::body(m, ped) } else { "" };
         if try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target)) {
@@ -4939,10 +5037,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     if walk_order.is_none() {
         p.walk.reset(m, Some(ped));
     }
-    if let crate::takeoff::AirDriveOutcome::Hold(doing) = outcome {
-        p.doing = doing;
-        return;
-    }
+    let Some(waits) = waits.after_air_drive(p, outcome) else { return };
     // A refused lift or snap must not starve guarded walking and aiming.
     if error > snap && foot_move_ready(p.move_refused_at, now) {
         let mut kind = FootMove::Snap;
@@ -4984,7 +5079,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         return;
     }
     let free = player_replica && grounded && !swinging && sunk.abs() <= 0.75;
-    if caught(&mut p.caught_since, now, flat_error, free, CAUGHT_FOR)
+    if waits.obstacle_due(p, now, flat_error, free)
         && try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target))
     {
         world::set_heading(m, ped, s.heading);
@@ -5040,8 +5135,6 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let watched = p.events_open || p.handback != Handback::Idle || p.fought_at.is_some();
     if player_replica && watched && !reacting && world::in_combat(m, ped) {
         p.fought_at = Some(now);
-    } else if p.fought_at.is_some_and(|at| now.saturating_duration_since(at) >= HOLD_AFTER_FIGHT) {
-        p.fought_at = None;
     }
     let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
     p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now), hold);
