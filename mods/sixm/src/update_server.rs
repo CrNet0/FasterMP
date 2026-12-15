@@ -9,7 +9,7 @@
 //! back to the latest release. Joining a server that takes any build, or
 //! `update now`, ends that.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -54,6 +54,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn mods_dir() -> Option<PathBuf> {
     super::file()?.parent().map(PathBuf::from)
+}
+
+/// Where a server's build is fetched to, apart from the updater's own
+/// download of the latest.
+fn fetched(keep: &Path) -> PathBuf {
+    keep.join("server")
+}
+
+/// Removes what was fetched for a server. Once that build is in place, or
+/// the game plays somewhere that takes the build it has, those megabytes are
+/// of no more use; a later change fetches again.
+fn clear_fetched_in(keep: &Path) {
+    let _ = std::fs::remove_dir_all(fetched(keep));
+}
+
+/// Not while a fetch still writes there.
+fn clear_fetched() {
+    if lock(&CHANGE).as_ref().is_some_and(|c| c.fetch.is_some()) {
+        return;
+    }
+    if let Some(keep) = super::KEEP.get() {
+        clear_fetched_in(keep);
+    }
 }
 
 fn tell(m: &Mod, text: &str, ms: u32, tone: Tone) {
@@ -226,10 +249,7 @@ pub fn refused(m: &Mod, reason: &str, server: Option<String>) -> Option<&'static
             });
         }
         Plan::Get => {
-            let (from, keep) = (
-                super::from(),
-                super::KEEP.get().map(|dir| dir.join("server")),
-            );
+            let (from, keep) = (super::from(), super::KEEP.get().map(|dir| fetched(dir)));
             PROGRESS.got.store(0, Ordering::Relaxed);
             PROGRESS.total.store(0, Ordering::Relaxed);
             let fetch = std::thread::Builder::new()
@@ -345,6 +365,8 @@ pub(super) fn tick(m: &Mod, playing: bool) {
     // Joined another server meanwhile: its build is the one that counts now.
     if playing {
         *guard = None;
+        drop(guard);
+        clear_fetched();
         return m.log(&format!(
             "update: build {build} was for a server no longer wanted: left as it is"
         ));
@@ -402,6 +424,8 @@ fn put_in(m: &Mod, change: Change) {
                 s.written = Some((build, Instant::now()));
                 s.restart_said = false;
             }
+            // In place now: the copy it came from is not needed again.
+            clear_fetched();
             super::say(
                 m,
                 format!(
@@ -467,6 +491,8 @@ pub(super) fn start(m: &Mod) {
 /// Joined a server. One that lets in only the build that runs keeps SixM on
 /// it; any other lets it follow the releases again.
 pub fn joined(m: &Mod, same: Option<u32>) {
+    // In with the build that runs: nothing fetched for a server is wanted.
+    clear_fetched();
     let Some(mods) = mods_dir() else { return };
     let mut pin = lock(&PIN);
     if same == Some(BUILD) {
@@ -520,6 +546,24 @@ mod tests {
     use super::*;
 
     const OLDEST: u32 = same_build::OLDEST;
+
+    #[test]
+    fn what_was_fetched_for_a_server_goes_once_it_is_used() {
+        let keep = tempfile::tempdir().unwrap();
+        let fetched = fetched(keep.path());
+        std::fs::create_dir_all(&fetched).unwrap();
+        for name in ["sixm.dll", "update.json", "update.sig", "sixm-190-abc.part"] {
+            std::fs::write(fetched.join(name), b"for a server").unwrap();
+        }
+        // The updater's own download of the latest, beside it, stays.
+        let latest = keep.path().join("sixm.dll");
+        std::fs::write(&latest, b"the latest").unwrap();
+        clear_fetched_in(keep.path());
+        assert!(!fetched.exists());
+        assert_eq!(std::fs::read(&latest).unwrap(), b"the latest");
+        // Nothing there: nothing to do.
+        clear_fetched_in(keep.path());
+    }
 
     #[test]
     fn a_game_changes_to_the_build_its_server_asks_for() {

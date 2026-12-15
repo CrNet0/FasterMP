@@ -40,7 +40,9 @@ the server's build by itself:
 After that SixM stays on the server's build, even when a newer release is out. The newer build is still
 downloaded and kept; `update` in F9 says "not installed while the server you play on runs build …". SixM
 follows the latest release again when you join a server that takes any build, after three days without
-playing on that server, or when you type `update now`. The launcher leaves SixM alone for the same time.
+playing on that server, or when you type `update now`. The launcher leaves SixM alone for the same time when
+it starts the game; run with `--install-only` it puts the latest release in, which also mends a damaged
+`sixm.dll`. The download of the server's build is removed once that build is in place.
 
 SixM does not change its build when updates are turned off: it tells you so, and you can turn them on or pick
 another server. It never goes back further than build 193, and after two changes in a row it waits a few
