@@ -225,10 +225,11 @@ impl PlayerBlips {
         let batch_due = self
             .open_added
             .is_none_or(|t| now.saturating_duration_since(t) >= OPEN_ADD_EVERY);
+        // Markers kept for those who went count too: never past the cap.
         let mut budget = if map_open && !batch_due {
             0
         } else {
-            ADD_PER_UPDATE
+            ADD_PER_UPDATE.min(MAX_MARKERS.saturating_sub(self.live.len()))
         };
         let had = self.live.len();
         for &(id, pos) in target.iter().take(MAX_MARKERS) {
@@ -441,5 +442,34 @@ mod tests {
         tracker.reconcile(&targets, false, now, &mut engine);
         assert!(tracker.live[&1].handle > ADD_PER_UPDATE as i32);
         assert!(tracker.live.len() < MAX_MARKERS);
+    }
+
+    #[test]
+    fn markers_kept_on_an_open_map_never_pass_the_cap() {
+        let mut engine = Mock::default();
+        let mut tracker = PlayerBlips::default();
+        let t = Instant::now();
+        let window = |from: u32, n: u32| -> Vec<_> { (from..from + n).map(|i| (i, [i as f32; 3])).collect() };
+        let fill = |tracker: &mut PlayerBlips, engine: &mut Mock, targets: &[(u32, Pos)]| {
+            for _ in 0..MAX_MARKERS.div_ceil(ADD_PER_UPDATE) {
+                tracker.reconcile(targets, false, t, engine);
+            }
+        };
+        fill(&mut tracker, &mut engine, &window(1, 60));
+        assert_eq!(engine.handles.len(), 60);
+        // Map open: each batch 8 go and 8 come. Those gone keep theirs, so
+        // only the 4 free slots are used, then nothing until it closes.
+        for round in 1..=10u32 {
+            let targets = window(1 + 8 * round, 60);
+            tracker.reconcile(&targets, true, t + OPEN_ADD_EVERY * round, &mut engine);
+            assert_eq!(engine.handles.len(), tracker.live.len());
+            assert!(engine.handles.len() <= MAX_MARKERS, "round {round}: {}", engine.handles.len());
+        }
+        assert_eq!((engine.next, engine.removed), (64, 0));
+        // Closed: the gone are removed and the rest come in batches.
+        let last = window(1 + 8 * 10, 60);
+        fill(&mut tracker, &mut engine, &last);
+        assert_eq!(engine.handles.len(), 60);
+        assert!(tracker.live.keys().copied().eq(last.iter().map(|&(id, _)| id)));
     }
 }
