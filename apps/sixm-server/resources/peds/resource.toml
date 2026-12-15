@@ -4,4 +4,4 @@ version = "2.1"
 server_scripts = ["server.luau"]
 client_scripts = ["menu.luau", "client.luau"]
 ui_page = "ui/index.html"
-files = ["peds.txt", "vehicles.txt", "ui/index.html", "ui/menu.css", "ui/menu.js", "ui/coast.svg"]
+files = ["peds.txt", "vehicles.txt", "ui/index.html", "ui/menu.css", "ui/menu.js"]
