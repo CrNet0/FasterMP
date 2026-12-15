@@ -835,7 +835,11 @@ fn keep(m: &Mod, b: &Bundle) {
 /// of the same name can't read or change them (as in FiveM). Both names are
 /// the server's, so only plain ones name a file.
 fn kept_file(data: &std::path::Path, server: Option<&str>, name: &str) -> Result<std::path::PathBuf, String> {
-    let server = server.filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).ok_or("no server to keep its values for")?;
+    let server = server.filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).ok_or(
+        // Not the server's doing: sixm missed its certificate. Better no
+        // start than values another server could read.
+        "sixm didn't learn which server this is, so it can't keep the resource's saved values apart from other servers'. This is a fault in sixm: please report it",
+    )?;
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
         return Err("its name is no plain word".into());
     }
