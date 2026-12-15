@@ -748,6 +748,32 @@ fn voice_of(id: u32) -> crate::ui::plates::Voice {
     }
 }
 
+/// The fallback's plate for `name`, its label and cost: with the admin's
+/// `tag` before it if that fits in `rects_left` and misses the `placed`
+/// plates, else the name and ID alone, so a long tag never hides the name.
+fn fit_plate(
+    name: &str,
+    tag: Option<(String, [u8; 3])>,
+    badge: &str,
+    rects_left: usize,
+    placed: &[Bounds],
+    make: impl Fn(&str) -> Plate,
+) -> Option<(String, Plate, usize)> {
+    let tagged = tag.map(|(text, color)| (format!("{text} {name}"), Some((text.len(), color))));
+    tagged
+        .into_iter()
+        .chain([(name.to_owned(), None)])
+        .find_map(|(label, tag)| {
+            let mut plate = make(&label);
+            if let Some((letters, color)) = tag {
+                plate = plate.tagged(letters, color);
+            }
+            let needed = rect_count(&label, badge);
+            let free = !placed.iter().any(|&p| overlaps(plate.bounds(), p));
+            (needed <= rects_left && free).then_some((label, plate, needed))
+        })
+}
+
 /// The nearest plates in the game's own rectangles, where egui does not draw.
 fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], range: f32) {
     let aspect = m
@@ -760,21 +786,15 @@ fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], range: f32) {
     for &(distance, id, x, y, name) in tags {
         // An admin's tag goes before the name, in the letters this font has.
         let tag = tag_of(id, name).map(|t| (plate_tag(&t.text), t.color));
-        let label = match &tag {
-            Some((text, _)) => format!("{text} {}", plate_name(name)),
-            None => plate_name(name),
-        };
         let badge = format!("{id:02}");
         let (scale, opacity) = style(distance, range);
-        let mut plate = Plate::new(&label, &badge, x, y, aspect, scale);
-        if let Some((text, color)) = &tag {
-            plate = plate.tagged(text.len(), *color);
-        }
-        let bounds = plate.bounds();
-        let needed = rect_count(&label, &badge);
-        if needed > rects_left || placed.iter().any(|&p| overlaps(bounds, p)) {
+        let fit = fit_plate(&plate_name(name), tag, &badge, rects_left, &placed, |label| {
+            Plate::new(label, &badge, x, y, aspect, scale)
+        });
+        let Some((label, plate, needed)) = fit else {
             continue;
-        }
+        };
+        let bounds = plate.bounds();
         rects_left -= needed;
         let mut available = true;
         crate::low_fps::span("plate_fallback", || {
@@ -1088,6 +1108,12 @@ mod tests {
         set_tags(&list);
         clear_tags();
         assert_eq!(tag_of(5, "Ann"), None, "cleared");
+        // Off a server the tags go even with names hidden (nobody is picked).
+        set_tags(&list);
+        OFF.store(true, Ordering::Relaxed);
+        pick(&larp_net::View::default());
+        OFF.store(false, Ordering::Relaxed);
+        assert_eq!(tag_of(5, "Ann"), None, "cleared off a server, hidden");
     }
 
     #[test]
@@ -1436,6 +1462,26 @@ mod tests {
             });
             assert_eq!(drawn, rect_count(&widest, &id));
         }
+        // A tag too costly with the name: the name and ID are still drawn.
+        let name = plate_name(&"B".repeat(MAX_NAME_CHARS));
+        let tag = plate_tag(&"B".repeat(MAX_NAME_CHARS));
+        let make = |label: &str| Plate::new(label, &id, 0.5, 0.5, 16.0 / 9.0, 1.0);
+        assert!(rect_count(&format!("{tag} {name}"), &id) > MAX_DRAW_RECTS);
+        let (label, plate, needed) =
+            fit_plate(&name, Some((tag, [255, 0, 0])), &id, MAX_DRAW_RECTS, &[], make).unwrap();
+        assert_eq!((label.as_str(), plate.tag.0), (name.as_str(), 0));
+        assert_eq!(needed, rect_count(&name, &id));
+        let mut drawn = 0;
+        plate.draw(&label, &id, |_, _, _, _, _| drawn += 1);
+        assert_eq!(drawn, needed);
+        // A short one fits and is drawn before the name, within the cap.
+        let (label, plate, needed) =
+            fit_plate("Ann", Some(("[Admin]".into(), [255, 0, 0])), "02", MAX_DRAW_RECTS, &[], make)
+                .unwrap();
+        assert_eq!((label.as_str(), plate.tag.0), ("[Admin] Ann", 7));
+        assert!(MAX_FALLBACK * needed <= MAX_DRAW_RECTS);
+        // Nothing left: no plate at all.
+        assert!(fit_plate(&name, None, &id, rect_count(&name, &id) - 1, &[], make).is_none());
     }
 
     #[test]
