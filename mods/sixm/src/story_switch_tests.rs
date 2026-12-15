@@ -163,6 +163,7 @@ fn loaded_again(m: &Mod) {
 
 #[test]
 fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
+    let _mode = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("sixm-switch-test-{}", std::process::id()));
     let data = dir.join("mods-data/sixm");
     std::fs::create_dir_all(&data).unwrap();
@@ -188,11 +189,14 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     switch(&m, false);
     run(&m, "the story's scripts ended", || hashes() == [STORY000]);
     assert!(!script(MISSION), "a mission started in free roam");
+    let shops = crate::script_markers::joaat("worldshops");
+    assert!(script(shops), "the game's own shop event was refused");
+    assert!(!script(MISSION), "shop activity must not admit a mission");
 
     // An update of sixm in that world: still free roam, and what slipped in is ended.
     loaded_again(&m);
     TITLE.with_borrow_mut(|t| t.threads.push((900, MISSION)));
-    run(&m, "what slipped in ended", || hashes() == [STORY000]);
+    run(&m, "what slipped in ended", || hashes() == [STORY000, shops]);
     assert!(!script(MISSION) && TITLE.with_borrow(|t| t.bare) && !must_switch(&m, false));
 
     // The game started again: free roam at once, with nobody switching.
@@ -200,7 +204,8 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     loaded_again(&m);
     assert!(TITLE.with_borrow(|t| t.bare) && !active(&m) && !must_switch(&m, false));
     load_a_save(&m);
-    run(&m, "free roam after a restart", || hashes() == [STORY000]);
+    assert!(script(shops));
+    run(&m, "free roam after a restart", || hashes() == [STORY000, shops]);
 
     // And the story again, for good.
     switch(&m, true);
