@@ -1,6 +1,7 @@
 -- God mode for admins: their own character can't be hurt. The server
--- decides who has it; the game only does what it is told.
-local gods = {}
+-- decides who has it; the game only does what it is told, and says
+-- whether it could.
+local gods, asked, serial = {}, {}, 0
 
 local function say(id, text)
 	net.emit(id, "chat:add", {kind="system", text=text})
@@ -25,9 +26,30 @@ register_command("god", function(src, args)
 		return say(src, "Usage: /god [on|off]")
 	end
 	set(src, want)
-	say(src, if want then "God mode is on: you can't be hurt." else "God mode is off.")
+	-- Chat says so once the game answers.
+	serial += 1
+	local n = serial
+	asked[src] = {want=want, n=n}
+	set_timeout(5000, function()
+		if asked[src] and asked[src].n == n then
+			asked[src] = nil
+			say(src, "Your game didn't answer: god mode may not have changed.")
+		end
+	end)
 end, {restricted=true, help="God mode for yourself: /god [on|off]", usage="/god [on|off]",
 	details={"no value: switches it on or off", "on or off: sets it"}, complete={{"on", "off"}}})
+
+-- The game's answer: whether it could. It never turns god mode on.
+net.on("god:done", function(src, want, ok)
+	local a = asked[src]
+	if not a or a.want ~= want then return end
+	asked[src] = nil
+	if ok ~= true then
+		gods[src] = nil
+		return say(src, "Your game can't do god mode: update SixM.")
+	end
+	say(src, if want then "God mode is on: you can't be hurt." else "God mode is off.")
+end)
 
 -- The game started its side again (a restart there): it is told again.
 net.on("god:hello", function(src)
@@ -38,15 +60,16 @@ end)
 set_interval(1000, function()
 	for id in gods do
 		if not player(id) then
-			gods[id] = nil
+			gods[id], asked[id] = nil, nil
 		elseif not is_admin(id) then
 			set(id, false)
+			asked[id] = nil
 			say(id, "God mode is off: you are not an admin now.")
 		end
 	end
 end)
 
-on("player_left", function(p) gods[p.id] = nil end)
+on("player_left", function(p) gods[p.id], asked[p.id] = nil, nil end)
 
 on("resource_stopping", function()
 	for id in gods do net.emit(id, "god:set", false) end

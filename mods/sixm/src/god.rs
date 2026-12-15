@@ -1,10 +1,15 @@
 //! God mode, as the server's `god` resource asks (only for admins, which the
-//! server checks): the player's own character can't be hurt. Only the
-//! invincibility this set is undone, on the character it was set on.
+//! server checks): the player's own character can't be hurt.
+//!
+//! Only protection this set is undone: a character the game had made
+//! invincible already is left as the game had it. One whose undoing failed
+//! is tried again until it works or the character is gone. Other players'
+//! hits, which sixm relays itself, are not applied while it is on.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Guid, Mod, game};
+use larp_mod_api::{Args, Guid, Mod, game, natives as n};
 
 /// The resource that may ask for it.
 pub const RESOURCE: &str = "god";
@@ -12,11 +17,39 @@ pub const RESOURCE: &str = "god";
 /// cleared it (a cutscene, a mission's own setup).
 const REFRESH: Duration = Duration::from_secs(1);
 
+/// Whether the player's character is kept from harm now.
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether god mode is on: relayed hits on the player are not applied.
+pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+}
+
+/// What god mode needs of the game.
+trait Game {
+    /// Whether `ped` can be hurt: None if it could not be read.
+    fn hurtable(&mut self, ped: Guid) -> Option<bool>;
+    /// Sets it invincible or not: None if the call failed.
+    fn set(&mut self, ped: Guid, on: bool) -> Option<()>;
+    /// Whether it is still there: None if it could not be read.
+    fn exists(&mut self, ped: Guid) -> Option<bool>;
+}
+
+/// The character god mode is on.
+struct Held {
+    ped: Guid,
+    /// When it was last set or looked at.
+    at: Instant,
+    /// Whether this set it: false while the game kept it from harm itself.
+    ours: bool,
+}
+
 #[derive(Default)]
 pub struct God {
     want: bool,
-    /// The character it was set on, and when.
-    set: Option<(Guid, Instant)>,
+    held: Option<Held>,
+    /// Characters it was set on whose undoing hasn't worked yet.
+    undo: Vec<Guid>,
 }
 
 impl God {
@@ -24,97 +57,223 @@ impl God {
         self.want = on;
     }
 
-    /// What to set this frame, for the player's character `ped`: each
-    /// character with on or off.
-    fn plan(&mut self, ped: Option<Guid>, now: Instant) -> Vec<(Guid, bool)> {
-        let mut out = Vec::new();
-        if !self.want {
-            if let Some((old, _)) = self.set.take() {
-                out.push((old, false));
-            }
-            return out;
+    fn step(&mut self, g: &mut impl Game, ped: Option<Guid>, now: Instant) {
+        // The last character is someone else's now, or it is off.
+        let want = self.want;
+        if let Some(h) = self
+            .held
+            .take_if(|h| !want || ped.is_some_and(|p| p != h.ped))
+            && h.ours
+        {
+            self.undo.push(h.ped);
         }
-        // No character just now (loading, a switch): it waits for one.
-        let Some(ped) = ped else { return out };
-        match self.set {
-            Some((old, at)) if old == ped => {
-                if now.saturating_duration_since(at) < REFRESH {
-                    return out;
+        self.undo
+            .retain(|&p| g.exists(p) != Some(false) && g.set(p, false).is_none());
+        let (true, Some(ped)) = (self.want, ped) else {
+            return;
+        };
+        match &mut self.held {
+            Some(h) if now.saturating_duration_since(h.at) < REFRESH => {}
+            Some(h) if h.ours => {
+                if g.set(ped, true).is_some() {
+                    h.at = now;
                 }
             }
-            // A new character (a switch, a new model): the last one is
-            // someone else's now, and hurt like anyone.
-            Some((old, _)) => out.push((old, false)),
-            None => {}
+            // The game's own protection: it waits for that to end.
+            held => match g.hurtable(ped) {
+                Some(false) => {
+                    *held = Some(Held {
+                        ped,
+                        at: now,
+                        ours: false,
+                    })
+                }
+                // Unreadable: the game can't say, so it is taken as ours.
+                Some(true) | None => {
+                    if g.set(ped, true).is_some() {
+                        *held = Some(Held {
+                            ped,
+                            at: now,
+                            ours: true,
+                        });
+                    }
+                }
+            },
         }
-        out.push((ped, true));
-        self.set = Some((ped, now));
-        out
     }
 
     pub fn tick(&mut self, m: &Mod) {
-        if !self.want && self.set.is_none() {
-            return;
+        if self.want || self.held.is_some() || !self.undo.is_empty() {
+            let ped = game::player_ped(m);
+            self.step(&mut Live(m), ped, Instant::now());
         }
-        let ped = game::player_ped(m);
-        for (who, on) in self.plan(ped, Instant::now()) {
-            apply(m, who, on);
+        let on = self.want && self.held.is_some();
+        if ON.swap(on, Ordering::AcqRel) != on {
+            m.log(&format!("god: {}", if on { "on" } else { "off" }));
         }
     }
 
-    /// The resource stopped (or the server is left): off now.
+    /// The resource stopped (or the server is left): off now, and tried
+    /// again on later ticks if that failed.
     pub fn clear(&mut self, m: &Mod) {
         self.want = false;
-        if let Some((old, _)) = self.set.take() {
-            apply(m, old, false);
-        }
+        self.step(&mut Live(m), None, Instant::now());
+        ON.store(false, Ordering::Release);
     }
 }
 
-fn apply(m: &Mod, who: Guid, on: bool) {
-    if !on && crate::world::existence(m, who) != Some(true) {
-        return;
+struct Live<'a>(&'a Mod);
+
+impl Game for Live<'_> {
+    fn hurtable(&mut self, ped: Guid) -> Option<bool> {
+        self.0
+            .call(n::_GET_ENTITY_CAN_BE_DAMAGED, &Args::new().guid(ped))
+            .map(|r| r.bool())
     }
-    if game::set_invincible(m, who, on).is_some() {
-        m.log(&format!("god: {} on {who}", if on { "on" } else { "off" }));
+    fn set(&mut self, ped: Guid, on: bool) -> Option<()> {
+        game::set_invincible(self.0, ped, on)
+    }
+    fn exists(&mut self, ped: Guid) -> Option<bool> {
+        crate::world::existence(self.0, ped)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const A: Guid = Guid { low: 1, high: 2 };
     const B: Guid = Guid { low: 3, high: 4 };
 
+    /// A game of characters: who is invincible, who the game protects
+    /// itself, who is gone, and calls that fail for now.
+    #[derive(Default)]
+    struct Fake {
+        invincible: BTreeMap<u64, bool>,
+        protected: BTreeSet<u64>,
+        gone: BTreeSet<u64>,
+        failing: bool,
+        unreadable: bool,
+        sets: usize,
+    }
+
+    impl Game for Fake {
+        fn hurtable(&mut self, ped: Guid) -> Option<bool> {
+            (!self.unreadable).then(|| !self.protected.contains(&ped.low))
+        }
+        fn set(&mut self, ped: Guid, on: bool) -> Option<()> {
+            if self.failing {
+                return None;
+            }
+            self.sets += 1;
+            self.invincible.insert(ped.low, on);
+            Some(())
+        }
+        fn exists(&mut self, ped: Guid) -> Option<bool> {
+            (!self.failing).then(|| !self.gone.contains(&ped.low))
+        }
+    }
+
+    impl Fake {
+        fn on(&self, ped: Guid) -> bool {
+            self.invincible.get(&ped.low) == Some(&true)
+        }
+    }
+
     #[test]
     fn it_is_set_on_the_players_character_and_undone_when_off() {
-        let (mut g, t) = (God::default(), Instant::now());
-        assert!(g.plan(Some(A), t).is_empty(), "nothing until asked");
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.sets, 0, "nothing until asked");
         g.want(true);
-        assert_eq!(g.plan(Some(A), t), [(A, true)]);
-        assert!(g.plan(Some(A), t + Duration::from_millis(500)).is_empty());
-        assert_eq!(
-            g.plan(Some(A), t + REFRESH),
-            [(A, true)],
-            "set again in case the game cleared it"
-        );
+        g.step(&mut game, Some(A), t);
+        assert!(game.on(A));
+        g.step(&mut game, Some(A), t + Duration::from_millis(500));
+        assert_eq!(game.sets, 1);
+        game.invincible.insert(A.low, false);
+        g.step(&mut game, Some(A), t + REFRESH);
+        assert!(game.on(A), "set again in case the game cleared it");
         g.want(false);
-        assert_eq!(g.plan(Some(A), t + REFRESH), [(A, false)]);
-        assert!(g.plan(Some(A), t + REFRESH * 2).is_empty(), "undone once");
+        g.step(&mut game, Some(A), t + REFRESH);
+        assert!(!game.on(A));
+        let sets = game.sets;
+        g.step(&mut game, Some(A), t + REFRESH * 2);
+        assert_eq!(game.sets, sets, "undone once");
     }
 
     #[test]
     fn a_new_character_gets_it_and_the_last_one_loses_it() {
-        let (mut g, t) = (God::default(), Instant::now());
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
         g.want(true);
-        assert_eq!(g.plan(Some(A), t), [(A, true)]);
-        assert!(g.plan(None, t).is_empty(), "no character: it waits");
-        assert_eq!(g.plan(Some(B), t), [(A, false), (B, true)]);
+        g.step(&mut game, Some(A), t);
+        g.step(&mut game, None, t);
+        assert!(game.on(A), "no character for now: it stays");
+        g.step(&mut game, Some(B), t);
+        assert!(!game.on(A) && game.on(B));
         g.want(false);
-        assert!(
-            g.plan(None, t).contains(&(B, false)),
-            "off even with no character in view"
+        g.step(&mut game, None, t);
+        assert!(!game.on(B), "off even with no character in view");
+    }
+
+    #[test]
+    fn a_failed_undo_is_tried_again_until_it_works_or_the_character_is_gone() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        // A switch while the game's calls fail: A is not forgotten.
+        game.failing = true;
+        g.step(&mut game, Some(B), t);
+        assert!(game.on(A) && !game.on(B));
+        game.failing = false;
+        g.step(&mut game, Some(B), t);
+        assert!(!game.on(A) && game.on(B));
+        // Off while failing, then B is gone: nothing more is asked of it.
+        game.failing = true;
+        g.want(false);
+        g.step(&mut game, Some(B), t);
+        assert!(game.on(B));
+        game.failing = false;
+        game.gone.insert(B.low);
+        let sets = game.sets;
+        g.step(&mut game, None, t);
+        assert_eq!(game.sets, sets);
+        assert!(g.undo.is_empty());
+    }
+
+    #[test]
+    fn protection_the_game_gave_is_left_as_it_was() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        game.protected.insert(A.low);
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.sets, 0, "already kept from harm by the game");
+        g.want(false);
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.sets, 0, "and not undone");
+        // The game's protection ends while god mode is on: it takes over.
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        game.protected.clear();
+        g.step(&mut game, Some(A), t + REFRESH);
+        assert!(game.on(A));
+        g.want(false);
+        g.step(&mut game, Some(A), t + REFRESH);
+        assert!(!game.on(A));
+    }
+
+    #[test]
+    fn an_unreadable_character_is_still_kept_from_harm() {
+        let (mut g, mut game, t) = (
+            God::default(),
+            Fake {
+                unreadable: true,
+                ..Fake::default()
+            },
+            Instant::now(),
         );
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        assert!(game.on(A));
     }
 }

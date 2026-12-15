@@ -200,11 +200,12 @@ use `/fix` and `/flip`: `"admin"` (default), `"all"` or `"off"`. Run
 
 An admin types `/god` in chat to switch god mode on or off for their own
 character, or `/god on` and `/god off`. While it is on, their character can't
-be hurt. Chat says whether it is on. Only admins can use it: the server
-checks, not the game. It goes off when the admin leaves, when they are no
-longer an admin (within a second of `admin remove`) and when the `god`
-resource stops. Stop `god` to turn the command off for everyone. A game too
-old for it says to update SixM.
+be hurt, by the world or by other players. Chat says whether it is on once
+their game confirms it. Only admins can use it: the server checks, not the
+game. It goes off when the admin leaves, when they are no longer an admin
+(within a second of `admin remove`) and when the `god` resource stops. Stop
+`god` to turn the command off for everyone. A game too old for it says to
+update SixM.
 
 ## Resources
 
