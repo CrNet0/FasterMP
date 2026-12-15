@@ -1511,6 +1511,9 @@ impl Puppet {
     fn cancel_swing(&mut self) {
         if self.swing_queued.take().is_some_and(|q| !q.shown) {
             self.swing_dropped += 1;
+            if crate::pvplog::on() {
+                crate::pvplog::line("swing_drop", &format!("id={}", self.owner.map_or(-1, i64::from)));
+            }
         }
     }
 }
@@ -1643,7 +1646,14 @@ fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
         p.cancel_swing();
         return;
     }
-    if world::melee(m, ped, target).is_some() {
+    let tasked = world::melee(m, ped, target).is_some();
+    if crate::pvplog::on() {
+        let apart = game::coords(m, ped).zip(game::coords(m, target)).map_or(-1.0, |(a, b)| a.distance(b));
+        crate::pvplog::line("swing_play", &format!("id={} ok={} tries={} waited={} target={} apart={apart:.2}",
+            p.owner.map_or(-1, i64::from), u8::from(tasked), q.tries, q.at.elapsed().as_millis(),
+            q.peer.map_or("us".to_owned(), |t| t.to_string())));
+    }
+    if tasked {
         crate::protection::accepted(me, target, q.peer.is_some());
         swung(p);
         if q.shown { p.swings -= 1; }
@@ -2439,6 +2449,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             continue;
         }
         let Some((newest, received)) = history.back() else { continue };
+        crate::pvplog::received(*id, history);
         let here_already = puppets().by_player.contains_key(id);
         let far = here.is_some_and(|here| past_shown(by_now(newest, now.saturating_duration_since(*received)).distance(here), here_already));
         match player_freshness(far, now.saturating_duration_since(*received)) {
@@ -2585,6 +2596,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let previous_block = p.bullet_block;
         if let Slot::Asked { since, .. } = p.ped && p.wanted.is_some() { p.asked.get_or_insert(since); }
         step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now));
+        pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
         if p.ped.guid().is_some() { crate::low_fps::shown(); }
         if p.ped.guid().is_some() && let Some(wanted) = p.wanted.take() { shown(m, *id, wanted, p.asked.take(), now); }
         // step can retire the predecessor AND initialise its replacement.
@@ -2625,6 +2637,46 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     unseen::sample(view, here.filter(|_| !crate::tp::busy()), Instant::now());
     crate::timed(m, "outfit queue", || crate::outfit::step_queue(m));
     (hits, throws)
+}
+
+/// The fight log's line for one player's copy this frame ([`crate::pvplog`]):
+/// where it is, where it was told to be, and what it is doing. Reads only.
+fn pvp_trace(m: &Mod, view: &View, id: u32, p: &Puppet, s: &PlayerState, newest: &PlayerState, received: Instant, here: Option<Vector3>, lead: Duration) {
+    if !crate::pvplog::on() { return; }
+    let Some(ped) = p.ped.guid() else { return };
+    let Some(at) = game::coords(m, ped) else { return };
+    let away = here.map(|h| h.distance(at));
+    if !crate::pvplog::frame_due(id, away) { return; }
+    let target = v3(s.pos);
+    let since = |at: Option<Instant>| at.map_or(-1, |at| at.elapsed().as_millis() as i64);
+    let mut text = format!(
+        "id={id} at={:.2},{:.2},{:.2} tg={:.2},{:.2},{:.2} err={:.2} flat={:.2} hd={:.1} thd={:.1} spd={:.2} tspd={:.2} do={} fl={:x} tt={} seq={} nt={} age={} lead={} away={:.1} snaps={} held={}",
+        at.x, at.y, at.z, target.x, target.y, target.z,
+        at.distance(target), (target.x - at.x).hypot(target.y - at.y),
+        world::heading(m, ped).unwrap_or(-1.0), s.heading,
+        world::speed(m, ped), s.speed,
+        p.doing.replace(' ', "_"), s.flags, s.time, newest.seq, newest.time,
+        received.elapsed().as_millis(), lead.as_millis(), away.unwrap_or(-1.0), p.snaps, p.held,
+    );
+    if s.vehicle != 0 {
+        text.push_str(" veh=1");
+    }
+    // The body's own movements: the newest that came, and whether they are on it.
+    if let Some((count, _, came)) = view.poses.get(&id) {
+        let bones = match crate::pose::assignment(id, ped, None) { Some(true) => "1", Some(false) => "0", None => "?" };
+        text.push_str(&format!(" pose={count} pose_age={} bones={bones}", came.elapsed().as_millis()));
+    }
+    // A fight is within arm's reach: its state only where one can be.
+    if s.vehicle == 0 && away.is_some_and(|d| d < 2.0 * REACT_RANGE) {
+        let level = match world::melee_level(m, ped) { Some(true) => "1", Some(false) => "0", None => "?" };
+        let handback = match p.handback { Handback::Idle => 0, Handback::Pending => 1, Handback::Returned(_) => 2 };
+        text.push_str(&format!(
+            " mel={level} cmb={} swq={} swung={} struck={} hb={handback} ev={} aimt={} hp={} ohp={}",
+            u8::from(world::in_combat(m, ped)), u8::from(p.swing_queued.is_some()), since(p.swung_at), since(p.struck_at),
+            u8::from(p.events_open), u8::from(p.aiming.is_some()), world::health(m, ped).unwrap_or(-1), s.health,
+        ));
+    }
+    crate::pvplog::line("pup", &text);
 }
 
 /// Player ids, nearest to `here` first; those whose place is unknown last.
@@ -3140,6 +3192,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         && (npc || s.flags & flags::RAGDOLL == 0)
         && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY);
     if reclaim || (ordinary && world::in_combat(m, ped)) {
+        if !npc && crate::pvplog::on() {
+            crate::pvplog::line("fight_clear", &format!("id={} reclaim={}", p.owner.map_or(-1, i64::from), u8::from(reclaim)));
+        }
         p.aiming = None;
         world::end_tasks(m, ped);
         p.fight_cleared_at = Some(Instant::now());
@@ -4116,6 +4171,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
     }
     if s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3] && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY) {
+        if let EntityRef::Player(id) = entity && crate::pvplog::on() {
+            crate::pvplog::line("shot_play", &format!("id={id} seq={} tt={} since={} wpn={:x}", s.seq, s.time, p.shot_at.map_or(-1, |at| at.elapsed().as_millis() as i64), s.weapon & 0xffff_ffff));
+        }
         p.shot_at = Some(Instant::now());
         world::shoot(m, ped, v3(s.aim), s.weapon);
     }
@@ -4297,6 +4355,10 @@ fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, 
         if kind == FootMove::HardLift { p.player_hard_floor_since = None; }
         p.snaps += 1;
         p.doing = "put in place";
+    }
+    if crate::pvplog::on() {
+        let kind = match kind { FootMove::Lift => "lift", FootMove::HardLift => "hard_lift", FootMove::Snap => "snap" };
+        crate::pvplog::line("snap", &format!("id={} kind={kind} to={:.2},{:.2},{:.2}", p.owner.map_or(-1, i64::from), target.x, target.y, target.z));
     }
     true
 }

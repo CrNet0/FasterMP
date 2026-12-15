@@ -139,6 +139,7 @@ mod game_input;
 mod startup;
 mod update;
 mod vehtrace;
+mod pvplog;
 mod street;
 mod spawn_trace;
 mod walk;
@@ -672,6 +673,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "skycam" => sky_cam::command(m, &w.collect::<Vec<_>>()),
         "fxtrace" => fx_trace::command(m, &w.collect::<Vec<_>>()),
         "fight" => combat::option(w.next(), w.next()),
+        "pvplog" => pvplog::command(&w.collect::<Vec<_>>()),
         "puppets" => match w.next() {
             Some("on") => {
                 puppets::set_on(m, true);
