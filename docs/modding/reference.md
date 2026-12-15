@@ -67,6 +67,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Returns whether there are more requests to process. | `step_move_group(moves == "admin")` |
 | `kick` | `id, reason?` | Boolean success. Default reason `kicked`. | `kick(id, "Session ended")` |
 | `is_admin` | `id` | Boolean: console or current player's key in the admin set. | `is_admin(id)` |
+| `chat.admin_tag` | none | Only in chat. `[admin_tag]` from server.toml: `{enabled, text, color={r,g,b}, brackets, bold, colours, length}`, with `colours` the names a tag's colour may be given by and `length` the longest word. | `chat.admin_tag().text` |
 | `commands` | none | List of resource command records `{name, help, restricted, resource, usage, details, complete}`. | `commands()` |
 | `execute` | `line` | Void. Queues a resource console line as source 0. Never forward untrusted text. | `execute("resources")` |
 | `store.get` | `key` | Stored JSON value or nil. String key local to this resource. | `store.get("count")` |
@@ -110,6 +111,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `waypoint` | none | Three numbers x, y, z or nil if unavailable. Read only; map z is not ground. | `local x,y,z = waypoint()` |
 | `teleport.to` | `x, y, z, ground?` | Void. Request a move. Optional true ignores map height and requires a ground reading from above before landing. Finite numbers with magnitude below 100000 each, otherwise error. | `teleport.to(pos.x, pos.y, pos.z)` |
 | `teleport.busy` | none | Boolean: move pending. | `teleport.busy()` |
+| `teleport.sky_optional` | `may` | Void. Whether this player may turn the sky camera off with `skycam off` (otherwise it stays on); false again once off the server. The waypoint resource passes whether they are an admin. | `teleport.sky_optional(true)` |
 | `teleport.player` | `who` | Void. Go near a player, as `/tp who` does: a name start or `#id`. Errors if empty. | `teleport.player("#5")` |
 | `car_tool` | `action` | Only in car-tools. `fix` or `flip` for the car you drive; the result is shown as a notice. | `car_tool("fix")` |
 | `car.repair` | none | Boolean, and why when false. Repairs the car you drive: its body, windows and doors. Only from the driver's seat of your own car, standing still, in free roam; otherwise false and a short reason. A car that isn't damaged is not touched (false, "The car is not damaged."): calling it every frame is safe. The body reads full on the next frames; read `car.health()` to see it. Queues nothing, so nothing to give back when the resource stops. | `car.repair()` |
@@ -165,6 +167,7 @@ The functions down to `race.world` are limited to the named resources. The rest 
 | `voice.mutes` | none | Windows `roster` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
 | `chat.show_ids` | none | Only `chat`. Boolean: the player ticked Settings > Players > Show player IDs in chat. Read it each draw; older games lack it. | `chat.show_ids()` |
+| `chat.set_tags` | `list` | Only `chat`. Void. Admins' tags for their nameplates, replacing the last list: up to 64 `{id, name, text, color={r,g,b}, bold}`; text 1-24 characters. A tag shows only while that ID has that name. Bad entries are left out; older games lack it. | `chat.set_tags({{id=5,name="Ann",text="[Admin]",color={230,60,60}}})` |
 | `playerblips.enable` | `on` | Only `playerblips`. Boolean success; false if unsupported. Nearby players as a group, not custom coordinates. | `playerblips.enable(true)` |
 | `race.marks` | `list` | Only `race`. Replaces its map markers with up to 20 `{x,y,z,kind,label?}`; kind `next` or `finish` (the one beam), `after`, `grid`, `start` or `organizer` (blips; `start` is a saved race's start, marked on the ground too; `organizer` is where a race organizer stands, the blip alone); label up to 32 characters. Boolean: false if unsupported. Bad entries raise. Removed when the resource stops. | `race.marks({{x=1,y=2,z=3,kind="next"}})` |
 | `race.seat` | `object` or nil | Only `race`. Puts the player in the driver's seat of that shared car once it is here (tried for 20 s), after any move under way has landed, and starts its engine; once they have been in it, puts them back whenever they get out. Nil forgets it. True; a host with it draws only `next`/`finish` as beams. | `race.seat(102)` |
@@ -220,8 +223,9 @@ These are conventions, not extra VM functions. They depend on the [shipped resou
 
 | Event | Arguments | Result and limits | Example |
 |---|---|---|---|
-| `chat:add` | `line` | Client. `{kind,text}` plus optional author, author_id, color, to, to_name. Kinds say, near, me, whisper, server, system. Server send shown; local `emit` reaches only the same client VM. | `net.emit(id,"chat:add",{kind="system",text="Hi"})` |
-| `chat:suggestions` | `list` | Client. Array of `{name,help,usage,details,complete}` for the commands that player may use (an admin's include restricted ones), refreshed on join or chat start. | `net.on("chat:suggestions", fn)` |
+| `chat:add` | `line` | Client. `{kind,text}` plus optional author, author_id, color, to, to_name, and tag `{text,color={r,g,b},bold}` (an admin's, shown before the name). Kinds say, near, me, whisper, server, system. Server send shown; local `emit` reaches only the same client VM. | `net.emit(id,"chat:add",{kind="system",text="Hi"})` |
+| `chat:tags` | `list` | Client. Every admin's tag here, `{{id,name,text,color={r,g,b},bold}, ...}`, for nameplates: sent on joining and whenever it changes. | `net.on("chat:tags", function(list) end)` |
+| `chat:suggestions` | `list` | Client. Array of `{name,help,usage,details,complete,after}` for the commands that player may use (an admin's include restricted ones), refreshed on join or chat start. Optional `after` maps a first value to Tab's words for the second, as /tag's `{colour={...},bold={"on","off"}}`; optional `player_first` lets the first value be a player's `#id` (Tab lists players after `#`), the words then following it. | `net.on("chat:suggestions", fn)` |
 | `chat:message` | `src, text` | Server. Cleans UTF-8, caps at 200 characters, five-line burst then one per 1.5 s. | `net.on("chat:message", fn)` |
 | `peds:open` | `src, ticket` | Server. Positive connected source; one decimal ticket string (1-9 digits); one response per 0.5 seconds per player. |
 | `menu_select` | `id` | Client local, only to the page owner. Visibility never authorises gameplay. | `on("menu_select", print)` |
