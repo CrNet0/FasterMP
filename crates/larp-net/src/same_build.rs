@@ -76,6 +76,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_oldest_build_gone_back_to_is_no_further_than_the_next() {
+        // `OLDEST` is the build this change ships in. Before that release it
+        // is one ahead of `BUILD`; once the release raises `BUILD` it is that
+        // build or an older one. Set further ahead, no released build could
+        // be changed to at all. Shipping under another number means setting
+        // `OLDEST` to that number: this test can't see a release that went
+        // out in between without the change.
+        assert!(
+            OLDEST <= crate::BUILD + 1,
+            "OLDEST ({OLDEST}) is past the next build ({})",
+            crate::BUILD + 1
+        );
+    }
+
+    #[test]
     fn a_game_reads_the_build_a_server_asks_for() {
         assert_eq!(wanted(&refusal(193, Some(195))), Some(193));
         assert_eq!(wanted(&refusal(4_000_000, None)), Some(4_000_000));
