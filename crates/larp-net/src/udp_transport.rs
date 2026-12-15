@@ -193,6 +193,9 @@ impl AsyncUdpSocket for Transport {
                     state.recv((&self.io).into(), bufs, meta)
                 }) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) if matches!(e.raw_os_error(), Some(10040 | 10054)) => {
+                        return Poll::Ready(Ok(0));
+                    }
                     result => return Poll::Ready(result),
                 }
             }
@@ -360,15 +363,22 @@ mod tests {
             timeout(Duration::from_secs(2), async {
                 transport.io.writable().await.unwrap();
                 transport
-                    .send(&tx, || Err(io::Error::from_raw_os_error(errno)))
+                    .send(
+                        &Transmit {
+                            contents: b"xy",
+                            segment_size: Some(1),
+                            ..tx
+                        },
+                        || Err(io::Error::from_raw_os_error(errno)),
+                    )
                     .unwrap();
                 transport
                     .send(&tx, || panic!("tried tuning again"))
                     .unwrap();
-                for _ in 0..3 {
+                for byte in b"xyx" {
                     let mut b = [0; 4];
                     assert_eq!(dest.recv_from(&mut b).await.unwrap().0, 1);
-                    assert_eq!(b[0], b'x');
+                    assert_eq!(b[0], *byte);
                 }
             })
             .await
