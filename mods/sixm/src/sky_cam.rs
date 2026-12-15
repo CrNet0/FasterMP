@@ -676,9 +676,23 @@ fn switch_over(s: &mut Sky, now: Instant) {
     s.started = now;
 }
 
+/// A switch asked for with the camera already up: it holds at once, without
+/// the player's position (a tick without it must not leave the trip before
+/// it going on). False: there is no camera up, and a climb needs one.
+fn switch_up(sky: &mut Option<Sky>, now: Instant) -> bool {
+    let Some(s) = sky.as_mut().filter(|s| s.ending.is_none()) else {
+        return false;
+    };
+    switch_over(s, now);
+    true
+}
+
 pub fn tick(m: &Mod) {
     let now = Instant::now();
-    if std::mem::take(&mut *SWITCHING.lock().unwrap_or_else(PoisonError::into_inner))
+    let switch = std::mem::take(&mut *SWITCHING.lock().unwrap_or_else(PoisonError::into_inner));
+    let held = switch && switch_up(&mut sky(), now);
+    if switch
+        && !held
         && let Some(at) = here(m)
         && rise(m, at, LONG)
         && let Some(s) = sky().as_mut()
@@ -1024,6 +1038,33 @@ mod tests {
         let mut s = up_over(rise());
         switch_over(&mut s, Instant::now());
         assert!(matches!(s.phase, Phase::Rise { .. }) && s.land_at.is_none());
+    }
+
+    #[test]
+    fn a_switch_mid_pan_holds_without_the_players_position() {
+        // Mid-pan to the old server's destination, a drop there waiting; the
+        // switch's tick asks for no position, so one missing loses nothing.
+        let mut sky = Some(up_over(Phase::Travel {
+            from: AT,
+            to: [900.0, -400.0, 12.0],
+        }));
+        let now = Instant::now();
+        assert!(switch_up(&mut sky, now));
+        let s = sky.expect("still up");
+        assert!(s.switch.is_some_and(|w| w.asked == now));
+        // The position back, the old destination is gone: held where it is
+        // until the new server is joined.
+        assert!(s.land_at.is_none() && s.travel_to.is_none() && !s.back);
+        assert_eq!(s.phase, Phase::Hold { at: START.pos });
+        // No camera up, or one handing back: a climb (which needs the
+        // position) comes first.
+        assert!(!switch_up(&mut None, now));
+        let mut ending = Some(Sky {
+            ending: Some(now),
+            ..up_over(Phase::Hold { at: AT })
+        });
+        assert!(!switch_up(&mut ending, now));
+        assert!(ending.is_some_and(|s| s.switch.is_none() && s.land_at.is_some()));
     }
 
     #[test]
