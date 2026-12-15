@@ -668,7 +668,7 @@ impl Hub {
 
     /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
     /// ped they run).
-    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32) -> Vec<Outbox> {
+    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
         self.peers
@@ -676,7 +676,7 @@ impl Hub {
             .filter(|(id, p)| **id != but && p.zone == zone)
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
-                p.feed.pose(thing, d, now).then(|| p.out.clone())
+                p.feed.pose(thing, d, now).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
             })
             .collect()
     }
@@ -2668,8 +2668,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let Some(at) = h.peers.get(&id).and_then(|p| p.pos) else { continue };
                             h.pose_audience(Thing::Player(id), at, id)
                         };
-                        relay_to(others, || crate::proto::encode_pose(id, seq, pose),
-                            |o, out| o.send(Kind::Pose(Thing::Player(id)), out));
+                        if others.is_empty() { continue; }
+                        let original = bytes::Bytes::from(crate::proto::encode_pose(id, seq, pose));
+                        let compact = if others.iter().any(|(_, enabled)| *enabled) {
+                            crate::compact_pose::pack(&original)
+                        } else { None };
+                        for (o, enabled) in others {
+                            let packet = if enabled { compact.as_ref().unwrap_or(&original) } else { &original };
+                            o.send(Kind::Pose(Thing::Player(id)), packet.clone());
+                        }
                     }
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
@@ -2683,7 +2690,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 else { continue };
                             h.pose_audience(Thing::Object(oid), at, id)
                         };
-                        for o in others {
+                        for (o, _) in others {
                             o.send(Kind::Pose(Thing::Object(oid)), bytes.clone());
                         }
                     }

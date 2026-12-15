@@ -35,6 +35,13 @@ pub(crate) fn note(receiver: Option<u32>, b: &[u8]) {
     let (kind, from, ms) = if let Some((id, _, body)) = proto::decode_pose(b) {
         let Some(stamp) = stamp(body) else { return };
         ("pose", id, stamp)
+    } else if b.first() == Some(&crate::compact_pose::TAG) {
+        let Some(header) = b.get(21..23) else { return };
+        let mask = usize::from(u16::from_le_bytes([header[0],header[1]])).div_ceil(8);
+        let Some(bits) = b.get(27+mask..32+mask) else {return};
+        let ms = u32::from_le_bytes(bits[..4].try_into().unwrap());
+        if tag(ms) >> 32 != u64::from(bits[4]) { return }
+        ("pose", u32::from_le_bytes(b[1..5].try_into().unwrap()), ms)
     } else if let Some((id, ms, _)) = proto::decode_voice(b) {
         ("voice", id, ms)
     } else {
@@ -63,7 +70,7 @@ fn stamp(b: &[u8]) -> Option<u32> {
 
 // pose.rs::encode: 80 of 560 joints, six-byte smallest-three (w biggest),
 // translations, playback stamp and optional clip. Synthetic, not a game rig.
-fn pose(ms: u32, fight: bool, car: bool) -> Vec<u8> {
+pub(crate) fn pose(ms: u32, fight: bool, car: bool) -> Vec<u8> {
     let mut b = b"SXR2".to_vec();
     b.extend(42u64.to_le_bytes());
     b.extend(560u16.to_le_bytes());

@@ -922,6 +922,7 @@ async fn run(
     }
     let _ = events.send(Event::Connected { id, players: players.len() });
 
+    let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -1106,6 +1107,11 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
+                    }
+                }
+                Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {
+                    if let Some((from, seq, pose)) = crate::compact_pose::unpack(&bytes) {
+                        lock(&view).heard_pose(from, seq, &pose);
                     }
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
