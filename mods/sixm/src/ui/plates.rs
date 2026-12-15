@@ -289,14 +289,16 @@ fn layout(
 }
 
 /// The shapes of a plate with the look `look`, its card `size` with its
-/// corner at nothing, unfaded. `text` lays out a line in a size and colour.
+/// corner at nothing, unfaded. `text` lays out a line in a font and colour;
+/// an admin's tag is in `tag_font`.
 fn shapes(
     look: &Look,
     size: egui::Vec2,
     tag_width: f32,
     name_width: f32,
     badge_width: f32,
-    mut text: impl FnMut(String, f32, Color32) -> Arc<Galley>,
+    tag_font: FontId,
+    mut text: impl FnMut(String, FontId, Color32) -> Arc<Galley>,
 ) -> Vec<Shape> {
     let s = look.scale();
     let card = Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -329,34 +331,26 @@ fn shapes(
         vec2(3.0 * s, card.height() - 10.0 * s),
     );
     out.push(RectShape::filled(bar, 1.5 * s, PINK).into());
-    let mut line = |at: egui::Pos2, anchor: egui::Align2, words: String, size: f32, colour| {
-        let galley = text(words, size, colour);
+    let mut line = |at: egui::Pos2, anchor: egui::Align2, words: String, font: FontId, colour| {
+        let galley = text(words, font, colour);
         let rect = anchor.anchor_size(at, galley.size());
         Shape::galley(rect.min, galley, colour)
     };
     let mut text_left = card.left() + 4.0 * s + 8.0 * s;
     let middle = card.center().y;
-    // An admin's tag first, in its colour; bold is drawn twice, a point apart.
+    // An admin's tag first, in its colour, with the name's shadow.
     if let Some(tag) = &look.tag {
         let [r, g, b] = tag.color;
-        out.push(line(
-            egui::pos2(text_left + 1.0, middle + 1.0),
-            egui::Align2::LEFT_CENTER,
-            tag.text.clone(),
-            NAME * s,
-            Color32::from_black_alpha(200),
-        ));
-        for dx in if tag.bold {
-            &[0.0, 1.0][..]
-        } else {
-            &[0.0][..]
-        } {
+        for (dx, colour) in [
+            (1.0, Color32::from_black_alpha(200)),
+            (0.0, Color32::from_rgb(r, g, b)),
+        ] {
             out.push(line(
-                egui::pos2(text_left + dx, middle),
+                egui::pos2(text_left + dx, middle + dx),
                 egui::Align2::LEFT_CENTER,
                 tag.text.clone(),
-                NAME * s,
-                Color32::from_rgb(r, g, b),
+                tag_font.clone(),
+                colour,
             ));
         }
         text_left += tag_width;
@@ -365,14 +359,14 @@ fn shapes(
         egui::pos2(text_left + 1.0, middle + 1.0),
         egui::Align2::LEFT_CENTER,
         look.name.clone(),
-        NAME * s,
+        FontId::proportional(NAME * s),
         Color32::from_black_alpha(200),
     ));
     out.push(line(
         egui::pos2(text_left, middle),
         egui::Align2::LEFT_CENTER,
         look.name.clone(),
-        NAME * s,
+        FontId::proportional(NAME * s),
         Color32::from_gray(240),
     ));
     // The voice icon after the name, drawn on a 24-unit square.
@@ -436,7 +430,7 @@ fn shapes(
         badge.center(),
         egui::Align2::CENTER_CENTER,
         look.badge(),
-        BADGE * s,
+        FontId::proportional(BADGE * s),
         PINK,
     ));
     out
@@ -601,19 +595,55 @@ pub struct Pictures {
     textures: TexturesDelta,
     /// [`WHITE`] was handed to the painter.
     white: bool,
+    /// A bold face was found for bold tags ([`BOLD`]).
+    bold: bool,
 }
 
 impl Default for Pictures {
     fn default() -> Self {
+        let egui = egui::Context::default();
+        let bold = load_bold(&egui);
         Self {
-            egui: egui::Context::default(),
+            egui,
             kept: HashMap::new(),
             pixels_per_point: 0.0,
             next: FIRST_TEXTURE,
             textures: TexturesDelta::default(),
             white: false,
+            bold,
         }
     }
+}
+
+/// The font family of bold tags.
+const BOLD: &str = "plate-bold";
+
+/// Gives `context` a bold face from the system's fonts, Segoe UI's or else
+/// Arial's, as [`BOLD`], with egui's own after it for letters it lacks.
+/// Without one a bold tag is drawn plain: drawn twice a point apart, its
+/// letters smeared on a far, small plate.
+fn load_bold(context: &egui::Context) -> bool {
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let fonts = std::path::Path::new(&windows).join("Fonts");
+    let Some(bytes) = ["segoeuib.ttf", "arialbd.ttf"]
+        .iter()
+        .find_map(|file| std::fs::read(fonts.join(file)).ok())
+    else {
+        return false;
+    };
+    let mut defs = egui::FontDefinitions::default();
+    defs.font_data
+        .insert(BOLD.into(), Arc::new(egui::FontData::from_owned(bytes)));
+    let mut family = vec![BOLD.to_owned()];
+    family.extend(
+        defs.families[&egui::FontFamily::Proportional]
+            .iter()
+            .cloned(),
+    );
+    defs.families
+        .insert(egui::FontFamily::Name(BOLD.into()), family);
+    context.set_fonts(defs);
+    true
 }
 
 impl Pictures {
@@ -717,6 +747,7 @@ impl Pictures {
             return;
         }
         let pixels_per_point = self.pixels_per_point;
+        let bold = self.bold;
         self.egui.set_pixels_per_point(pixels_per_point);
         let mut laid = Vec::new();
         // Its letters are laid out in a frame of its own, then drawn here
@@ -725,20 +756,32 @@ impl Pictures {
             let ctx = ui.ctx();
             for look in &wanted {
                 let s = look.scale();
-                let layout = |words: String, size: f32, colour| {
-                    ctx.fonts_mut(|f| {
-                        f.layout(words, FontId::proportional(size), colour, f32::INFINITY)
-                    })
+                let layout = |words: String, font: FontId, colour| {
+                    ctx.fonts_mut(|f| f.layout(words, font, colour, f32::INFINITY))
                 };
                 let width = |galley: Arc<Galley>| galley.size().x;
+                // A bold tag in a bold face, where the system has one.
+                let tag_font = match &look.tag {
+                    Some(t) if t.bold && bold => {
+                        FontId::new(NAME * s, egui::FontFamily::Name(BOLD.into()))
+                    }
+                    _ => FontId::proportional(NAME * s),
+                };
                 let tag = look.tag.as_ref().map_or(0.0, |t| {
-                    let bold = if t.bold { 1.0 } else { 0.0 };
-                    width(layout(t.text.clone(), NAME * s, Color32::WHITE)) + bold + TAG_GAP * s
+                    width(layout(t.text.clone(), tag_font.clone(), Color32::WHITE)) + TAG_GAP * s
                 });
-                let name = width(layout(look.name.clone(), NAME * s, Color32::WHITE));
-                let number = width(layout(look.badge(), BADGE * s, Color32::WHITE));
+                let name = width(layout(
+                    look.name.clone(),
+                    FontId::proportional(NAME * s),
+                    Color32::WHITE,
+                ));
+                let number = width(layout(
+                    look.badge(),
+                    FontId::proportional(BADGE * s),
+                    Color32::WHITE,
+                ));
                 let (card, badge) = measure(s, tag + name, number, look.voice != Voice::Quiet);
-                let shapes = shapes(look, card, tag, name, badge, layout)
+                let shapes = shapes(look, card, tag, name, badge, tag_font, layout)
                     .into_iter()
                     .map(|shape| ClippedShape {
                         clip_rect: Rect::EVERYTHING,
@@ -1079,6 +1122,43 @@ mod tests {
             .filter(|c| c.r() > 150 && c.g() < 100 && c.b() < 100)
             .count();
         assert!(red > 3, "tag letters: {red}");
+    }
+
+    #[test]
+    fn a_bold_tag_is_drawn_once_in_a_bold_face_where_the_system_has_one() {
+        let mut pictures = Pictures::default();
+        let tagged = |x: f32, bold: bool| Plate {
+            x,
+            tag: Some(Tag {
+                text: "Admin".into(),
+                color: [40, 90, 230],
+                bold,
+            }),
+            ..plate(x, 0.5, "Ann", 7, 0.72)
+        };
+        let (plain, bold) = (tagged(0.3, false), tagged(0.7, true));
+        let (_, textures) = drawn(&mut pictures, &[plain.clone(), bold.clone()], 1.0);
+        let blue = |p: &Plate| {
+            let image = &textures.set[&pictures.kept[&Look::of(p)].texture];
+            let [w, h] = image.resolution();
+            (0..w)
+                .flat_map(|x| (0..h).map(move |y| (x, y)))
+                .filter(|&(x, y)| {
+                    let c = texel(image, x, y);
+                    c.b() > 150 && c.r() < 120
+                })
+                .count()
+        };
+        if pictures.bold {
+            assert!(
+                blue(&bold) > blue(&plain),
+                "{} {}",
+                blue(&bold),
+                blue(&plain)
+            );
+        } else {
+            assert!(blue(&bold) > 0, "drawn plain");
+        }
     }
 
     #[test]
