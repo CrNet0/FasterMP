@@ -497,5 +497,5 @@ fn with_outside<T>(outside: &[SocketAddr], introducer: Result<T, Error>) -> Resu
 fn code_only_keeps_local_socket_error_when_stun_is_down() {
     let result = with_outside::<()>(&[], Err(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
     assert!(matches!(result, Err(Error::SocketSetup(_))));
-    assert!(matches!(with_outside::<()>(&[], Err(Error::Io("timeout".into()))), Err(Error::Io(e)) if e.contains("outside")));
+    assert!(matches!(with_outside::<()>(&[], Err(Error::Io("timeout".into()))), Err(Error::Io(e)) if e == "our own internet address could not be learnt"));
 }

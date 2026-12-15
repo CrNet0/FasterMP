@@ -326,8 +326,19 @@ mod tests {
         assert_eq!(s.outside(&[stun_server(0)]).await, [me]);
     }
 
-    #[test]
-    fn discarded_packets_count_towards_a_receive_slice() {
+    #[tokio::test]
+    async fn discarded_packets_count_towards_a_receive_slice() {
+        let (transport, _) = Transport::open(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            true,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"next", transport.local_addr().unwrap())
+            .await
+            .unwrap();
         let mut meta = [RecvMeta {
             len: 100,
             ..RecvMeta::default()
@@ -340,6 +351,19 @@ mod tests {
             let mut budget = 8;
             while budget > 0 {
                 if reads == 32 {
+                    let mut data = [0; 8];
+                    let count = timeout(
+                        Duration::from_secs(2),
+                        std::future::poll_fn(|cx| {
+                            transport.poll_recv(cx, &mut [IoSliceMut::new(&mut data)], &mut meta)
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(count, 1);
+                    assert_eq!(&data[..meta[0].len], b"next");
+                    assert_eq!(meta[0].addr, sender.local_addr().unwrap());
                     delivered = true;
                     break;
                 }
@@ -352,7 +376,10 @@ mod tests {
                 budget -= charged;
                 reads += 1;
             }
-            yields += usize::from(budget == 0);
+            if budget == 0 {
+                tokio::task::yield_now().await;
+                yields += 1;
+            }
         }
         assert_eq!((reads, yields), (32, 4));
     }
