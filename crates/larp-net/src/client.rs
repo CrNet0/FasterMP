@@ -843,7 +843,7 @@ async fn run(
     } else {
         tokio::task::spawn_blocking(move || crate::nearby::ask(&what)).await.ok().and_then(|f| {
             // Anyone on the network may answer: only the one asked for will do.
-            f.into_iter().find(|n| named.as_deref().is_none_or(|w| crate::meet::means(w, &n.listing.fingerprint)))
+            f.into_iter().find(|n| crate::nearby::may_join(named.as_deref(), n))
         })
     };
     // Found by its code: the certificate it answers with is the one to have.
