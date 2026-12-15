@@ -20,10 +20,17 @@ use std::time::{Duration, Instant};
 use larp_mod_api::{Guid, Mod, Vector3, game};
 
 mod anim;
+mod entry_hook;
+mod game_home;
+mod game_phone;
+mod game_picture;
+mod game_text;
 mod browse;
 mod combat;
+mod protection;
 mod crash;
 mod crash_place;
+mod slow_time;
 mod crash_cam;
 mod crash_receipt;
 mod fatal;
@@ -46,6 +53,8 @@ mod drive;
 mod console;
 mod console_ui;
 mod controller;
+#[cfg(windows)]
+mod pad_keys;
 mod pad_source;
 mod focus_release;
 mod menu;
@@ -58,6 +67,8 @@ mod live_pause;
 mod nui;
 #[cfg(windows)]
 mod nui_browser;
+mod nui_frames;
+mod nui_input;
 mod objects;
 mod outfit;
 mod fivem;
@@ -84,10 +95,12 @@ mod voice {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct Preferences {
         pub enabled: bool,
+        pub hot_mic: bool,
         pub noise_suppression: bool,
         pub mic: u16,
         pub output: u16,
     }
+    pub fn badge() -> bool { false }
     pub const MIC_LEVELS: std::ops::RangeInclusive<u16> = 50..=400;
     pub const OUTPUT_LEVELS: std::ops::RangeInclusive<u16> = 0..=200;
     pub const LEVEL_STEP: u16 = 25;
@@ -107,6 +120,7 @@ mod voice {
     }
 }
 mod stats;
+mod low_fps;
 mod takeoff;
 mod things;
 mod held;
@@ -124,6 +138,7 @@ mod markers;
 #[path = "../../larp-freemode/src/roam.rs"]
 mod roam;
 mod resources;
+mod god;
 mod script_map;
 mod tp;
 mod ui;
@@ -136,9 +151,19 @@ mod spawn_trace;
 mod walk;
 mod world;
 mod nameplates;
+mod chat_ids;
 mod playerblips;
 mod race;
+mod race_organizers;
+mod list_menu;
+mod game_interaction;
+mod game_prompt;
 mod script_markers;
+mod sky_cam;
+mod killer_cam;
+mod fx_trace;
+mod switch_fx;
+mod game_notice;
 mod unload_release;
 mod leftovers;
 
@@ -210,10 +235,10 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
-const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | name [n] | rules | players | things [watch 1..60] | settings | voice [on|off|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
+const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -251,11 +276,13 @@ impl Drop for Freeze<'_> {
     }
 }
 
-pub(crate) fn timed<R>(m: &Mod, what: &str, f: impl FnOnce() -> R) -> R {
+pub(crate) fn timed<R>(m: &Mod, what: &'static str, f: impl FnOnce() -> R) -> R {
     static SAID: Mutex<Option<Instant>> = Mutex::new(None);
     let began = Instant::now();
+    let before = low_fps::mark();
     let r = f();
     let took = began.elapsed();
+    low_fps::charge(what, before, took);
     if took >= Duration::from_millis(25) {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         // A freeze (a second or more) is always said, inner parts and all.
@@ -288,10 +315,13 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(live_pause::stop);
     crash_cam::start(&m);
     m.on_unload(crash_cam::stop);
+    slow_time::start(&m);
+    m.on_unload(slow_time::stop);
     story::start(&m);
     free_save::start(&m);
     m.on_unload(free_save::stop);
     nameplates::load(&m);
+    chat_ids::load(&m);
     discord::start(&m);
     match game_input::install() {
         Ok(n) => m.log(&format!("input: the runner's input reads held back while sixm holds the input ({n} imports)")),
@@ -309,6 +339,7 @@ fn main(m: Mod, provider: *const ()) {
     let ticker = m.clone();
     let mut checked = false;
     m.on_tick(move || {
+        let frame = low_fps::begin();
         let _working = crash_place::Working::now();
         // Not while the mod loads: it asks for the title, which may not be
         // there yet, and the first answer is kept for everyone.
@@ -321,20 +352,29 @@ fn main(m: Mod, provider: *const ()) {
             ticker.log(&note);
         }
         story::tick(&ticker);
+        protect_story(&ticker);
         if modeswitch::tick(&ticker) {
+            protection::tick(&ticker);
+            #[cfg(windows)]
+            pad_keys::release();
             #[cfg(windows)]
             rig::drive::revoke();
+            low_fps::end(frame);
             return;
         }
-        puppets::collect_retired(&ticker);
-        carinput::tick(&ticker);
-        drive::tick(&ticker);
+        low_fps::part(frame, "retired", || puppets::collect_retired(&ticker));
+        low_fps::part(frame, "carinput", || carinput::tick(&ticker));
+        low_fps::part(frame, "drive", || drive::tick(&ticker));
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
+        sky_cam::tick(&ticker);
+        killer_cam::tick(&ticker);
+        fx_trace::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
+        protection::tick(&ticker);
         timed(&ticker, "ride", || ride::tick(&ticker));
         timed(&ticker, "browse", || browse::tick(&ticker));
         // Nothing to join, and no reload of ours, half way through a switch.
@@ -350,13 +390,23 @@ fn main(m: Mod, provider: *const ()) {
         // The server's resources (they take the network's events net's
         // tick queued, and the typed text), then the console (F9).
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
-        things::tick(&ticker);
+        low_fps::part(frame, "things", || things::tick(&ticker));
         timed(&ticker, "held", || held::tick(&ticker));
+        timed(&ticker, "anim", || anim::tick_own(&ticker));
+        timed(&ticker, "phone", || game_phone::tick(&ticker));
+        timed(&ticker, "home", || game_home::tick(&ticker));
+        timed(&ticker, "text", game_text::tick);
+        timed(&ticker, "picture", game_picture::tick);
         timed(&ticker, "console", || console::tick(&ticker));
-        net::with_client_or_none(|c| voice::tick(&ticker, c));
-        ui::end_tick(&ticker);
+        low_fps::part(frame, "voice", || net::with_client_or_none(|c| voice::tick(&ticker, c)));
+        // Once a frame of the game's, from what the network's tick picked.
+        timed(&ticker, "nameplates", || nameplates::draw(&ticker));
+        low_fps::part(frame, "ui", || ui::end_tick(&ticker));
         #[cfg(windows)]
-        rig::drive::tick(&ticker);
+        low_fps::part(frame, "padkeys", || pad_keys::tick(&ticker));
+        #[cfg(windows)]
+        low_fps::part(frame, "rig", || rig::drive::tick(&ticker));
+        low_fps::end(frame);
     });
     update::start(&m, provider);
     m.on_unload(update::stop);
@@ -367,6 +417,10 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(crash_place::stop);
     m.on_unload(pose::unhook);
     m.on_unload(anim::unhook);
+    m.on_unload(game_home::unhook);
+    m.on_unload(game_picture::unhook);
+    m.on_unload(game_phone::unhook);
+    m.on_unload(game_text::stop);
     let replier = m.clone();
     m.on_command("sixm", move |line| {
         let answer = command(&replier, line).unwrap_or_else(|e| format!("error: {e}"));
@@ -377,12 +431,20 @@ fn main(m: Mod, provider: *const ()) {
     });
     let unloader = m.clone();
     m.on_unload(move || {
+        #[cfg(windows)]
+        pad_keys::release();
         things::stop();
         held::stop(&unloader);
         tp::stop(&unloader);
+        sky_cam::stop(&unloader);
+        killer_cam::stop(&unloader);
+        fx_trace::stop(&unloader);
         // The mod going must not leave our own character hidden.
+        protection::drain(&unloader);
         skin::stop(&unloader);
-        resources::stop_all(&unloader);
+        resources::unload(&unloader);
+        // After the resources: a clip they leave is stopped now, with no tick to come.
+        anim::unload(&unloader);
         directory::hide();
         nui::shutdown();
         console::unload(&unloader);
@@ -397,6 +459,7 @@ fn main(m: Mod, provider: *const ()) {
         let all: Vec<Spawned> = state().spawned.drain(..).collect();
         let player = game::player_ped(&unloader);
         for s in all {
+            if s.kind == Kind::Vehicle && !story::free(&unloader) { continue; }
             // Fail closed before reading more fields on a missing or protected handle.
             if !player.is_some_and(|ped| ped != s.guid) || world::existence(&unloader, s.guid) != Some(true) {
                 continue;
@@ -417,10 +480,31 @@ fn main(m: Mod, provider: *const ()) {
 }
 
 /// Asks for the spawns whose models have loaded, and finds those made.
+fn protect_story(m: &Mod) {
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let mode = if story::free(m) { 1 } else if story::active(m) { 2 } else { 3 };
+    let changed = LAST.swap(mode,std::sync::atomic::Ordering::Relaxed) != mode;
+    if mode == 1 { return; }
+    {
+        let mut local = state();
+        local.spawned.retain(|s| s.kind != Kind::Vehicle);
+        local.pending.retain(|s| s.kind != Kind::Vehicle);
+        local.made.retain(|s| s.kind != Kind::Vehicle);
+    }
+    if changed {
+        scene::reset();
+        far_cars::forget_session();
+        ride::forget_session();
+        objects::forget_session();
+        puppets::forget_session();
+    }
+}
+
 fn tick(m: &Mod) {
     limp_guard::flush(m);
     live_pause::tick(m);
     crash_cam::tick(m);
+    slow_time::tick(m);
     // Nothing is asked of the title while the screen is faded out: at the
     // start of free roam the story's script still has to fade it in, and a
     // spawn made as that script then (see larp's `creating_id`) leaves it
@@ -461,6 +545,9 @@ fn tick(m: &Mod) {
 
 /// Asks the title for `p`'s spawn in front of the player.
 fn ask(m: &Mod, p: Pending) -> Result<(), String> {
+    if p.kind == Kind::Vehicle && !story::free(m) {
+        return Err("local vehicle creation has no ownership receipt in story".into());
+    }
     let player = game::player_ped(m).ok_or("no player")?;
     let (at, heading) = world::ahead_of(m, player, p.ahead).ok_or("no player position")?;
     let (heading, before) = match p.kind {
@@ -482,6 +569,7 @@ fn ask(m: &Mod, p: Pending) -> Result<(), String> {
 /// to its spot that is not the player, not one of ours and not what was
 /// there before.
 fn found(m: &Mod, d: &Made) -> Option<Guid> {
+    if d.kind == Kind::Vehicle && !story::free(m) { return None; }
     let g = match d.kind {
         Kind::Ped => world::closest_ped(m, d.at, FIND_RADIUS)?,
         Kind::Vehicle => world::closest_vehicle(m, d.at, FIND_RADIUS, d.model)?,
@@ -546,11 +634,15 @@ fn queue(m: &Mod, kind: Kind, model: u64, ahead: f32, walk_to: Option<Vector3>) 
 }
 
 pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
+    protect_story(m);
     let mut w = line.split_whitespace();
     let player_model = || game::player_ped(m).and_then(|p| world::model_of(m, p)).unwrap_or(world::PLAYER_MODEL_FALLBACK);
     match w.next().unwrap_or("help") {
         "help" => Ok(HELP.into()),
         "held" => held::command(m, &w.collect::<Vec<_>>()),
+        "anim" => anim::command(m, &w.collect::<Vec<_>>()),
+        "gamephone" => game_phone::command(m, &w.collect::<Vec<_>>()),
+        "gametext" => game_text::command(&w.collect::<Vec<_>>()),
         "things" => things::command(m, &w.collect::<Vec<_>>()),
         "peoplestate" => {
             let line = format!("peoplestate stalled={:?} ped_drained={:?} {} {}",
@@ -588,7 +680,20 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "players" => Ok(net::players()),
         "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
         "voice" => Err("This server isn't running the voice resource.".into()),
-        "tp" => tp::go(m, &w.collect::<Vec<_>>().join(" ")),
+        "tp" => {
+            let who = w.collect::<Vec<_>>().join(" ");
+            // The server's own /tp, with its rules, when it has one.
+            if resources::takes_tp() {
+                resources::execute_line(&format!("tp {who}"));
+                Ok("Sent to the server's /tp.".into())
+            } else {
+                tp::go(m, &who)
+            }
+        }
+        "skycam" => sky_cam::command(m, &w.collect::<Vec<_>>()),
+        "killcam" => killer_cam::command(m, &w.collect::<Vec<_>>()),
+        "fxtrace" => fx_trace::command(m, &w.collect::<Vec<_>>()),
+        "fight" => combat::option(w.next(), w.next()),
         "puppets" => match w.next() {
             Some("on") => {
                 puppets::set_on(m, true);
@@ -657,7 +762,9 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "menu" => Ok(menu::command(m, w.next())),
         "ui" => ui::command(m, w.next(), w.next()),
         "update" => Ok(update::command(m, w.next())),
+        "nameplates" => Ok(nameplates::command(w.next())),
         "objects" => Ok(objects::report(net::view().as_ref())),
+        "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
         "npcs" => Ok(npcs::report(net::view().as_ref())),
         "peds" => Ok(parked::peds_report(m)),
@@ -674,6 +781,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             _ => anim::report(),
         }),
         "poses" => Ok(match w.next() {
+            Some("flow") => pose::playback::flow(w.next() == Some("clear")),
             Some("off") => pose::set_on(false),
             Some("on") => pose::set_on(true),
             _ => pose::report(m, net::view().as_ref()),
@@ -699,6 +807,9 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "resources" => Ok(resources::report()),
         "blips" => Ok(resources::player_blips_report(m)),
         "marker" => script_markers::command(m, w),
+        "notice" => game_notice::command(w),
+        "blipstyle" => race::style_command(m, w),
+        "listmenu" => list_menu::command(m, w),
         "eval" => {
             let resource = w.next().ok_or("eval <resource> <code>")?;
             resources::eval(resource, &w.collect::<Vec<_>>().join(" "))
@@ -871,6 +982,10 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             let targets: Vec<Spawned> = if which == "all" { state().spawned.clone() } else { vec![find(which)?] };
             let mut said = Vec::new();
             for s in targets {
+                if s.kind == Kind::Vehicle && !story::free(m) {
+                    said.push(format!("#{} unverified vehicle, untouched",s.id));
+                    continue;
+                }
                 let gone = world::delete(m, s.guid, s.kind == Kind::Vehicle);
                 // A vehicle goes at the next frame (the title defers it):
                 // `list` drops it once it no longer exists.

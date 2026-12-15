@@ -62,6 +62,11 @@ fn the_chat_resource_routes_lines() {
     let sugg = sugg.expect("suggestions at join");
     let names: Vec<&str> = sugg.as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
     assert!(names.contains(&"me") && names.contains(&"w") && !names.contains(&"say"), "the restricted /say is not suggested: {names:?}");
+    // /help <command> has something to say for every one of them.
+    let bare: Vec<&str> = sugg.as_array().unwrap().iter()
+        .filter(|s| s["usage"].as_str().is_none_or(str::is_empty) || s["details"].as_array().is_none_or(Vec::is_empty))
+        .filter_map(|s| s["name"].as_str()).collect();
+    assert!(bare.is_empty(), "every command says how it is typed and what its values mean: {bare:?}");
 
     let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
     let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
@@ -127,7 +132,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.1: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.4: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -160,6 +165,79 @@ fn voice_resource_controls_range_and_live_start_stop() {
     a.send_voice(4, vec![0x61, 128]);
     let _ = wait(&b, 350);
     assert_eq!(b.take_voice().len(), 1);
+}
+
+/// Another resource puts players on a voice channel by event; a player's
+/// client cannot, and stopping voice clears the channels.
+#[test]
+fn another_resource_joins_players_to_voice_channels() {
+    let root = std::env::temp_dir().join(format!("sixm-voice-channels-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("voice")).unwrap();
+    std::fs::create_dir_all(root.join("radio")).unwrap();
+    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
+    for file in ["resource.toml", "server.luau", "client.luau", "ui/index.html", "ui/voicemap.css", "ui/voicemap.js", "ui/voicelist.css", "ui/voicelist.js"] {
+        std::fs::copy(shipped().join("voice").join(file), root.join("voice").join(file)).unwrap();
+    }
+    std::fs::write(root.join("radio/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    let script = "register_command(\"tune\", function(src, args) emit(\"voice:join\", src, tonumber(args[1])) end)\n\
+        register_command(\"untune\", function(src, args) emit(\"voice:leave\", src, tonumber(args[1])) end)\n";
+    std::fs::write(root.join("radio/server.luau"), script).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    assert!(host.console("resources").contains("radio") && host.console("resources").contains("voice"));
+    let join = |name: &str, x: f32| {
+        let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        c.send_state(PlayerState { seq: 1, pos: [x, 0.0, 0.0], ..PlayerState::default() });
+        c
+    };
+    let (talker, far, near) = (join("talker", 0.0), join("far", 100.0), join("near", 5.0));
+    let handle = server.handle();
+    let id = |c: &Client| c.view().id.unwrap();
+    until("positions", || [&talker, &far, &near].iter().all(|c| handle.player(id(c)).is_some_and(|p| p.1.is_some())));
+    // Waits for `near`, who is always in range, to hear the frame sent after `seq`.
+    let heard_by_near = |seq: u32| {
+        talker.send_voice(seq, vec![0x61, 128]);
+        until("near hears", || near.view().voice.iter().any(|v| v.1 == seq));
+        near.take_voice();
+    };
+
+    // A player's client cannot put itself on a channel: only scripts' `emit` reaches the handler.
+    far.emit("voice:join", vec![json!(id(&far)), json!(1)]);
+    until("the event is dropped", || log.lock().unwrap().iter().any(|l| l.contains("sent event `voice:join`")));
+    talker.command("tune 1");
+    heard_by_near(1);
+    assert!(far.take_voice().is_empty(), "the client's own join did nothing");
+
+    // A resource's join does.
+    far.command("tune 1");
+    until("far on the channel", || { talker.send_voice(2, vec![0x61, 128]); std::thread::sleep(Duration::from_millis(20)); !far.view().voice.is_empty() });
+    far.take_voice();
+    // Not a channel they did not join, nor after they leave.
+    far.command("untune 1");
+    let mut seq = 10;
+    until("far off the channel", || {
+        far.take_voice();
+        seq += 1;
+        heard_by_near(seq);
+        far.take_voice().is_empty()
+    });
+
+    // Stopping voice clears the channels: after a restart they are not on one.
+    far.command("tune 1");
+    until("far on again", || { talker.send_voice(4, vec![0x61, 128]); std::thread::sleep(Duration::from_millis(20)); !far.view().voice.is_empty() });
+    assert!(host.console("restart voice").contains("restarted"));
+    far.take_voice();
+    near.take_voice();
+    heard_by_near(5);
+    assert!(far.take_voice().is_empty(), "the restart cleared the channel");
+    drop((talker, far, near));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The client script with the game's functions stood in for: what it drew
@@ -733,6 +811,244 @@ fn admins_set_the_time_and_weather() {
     drop((a, b, resources, server));
 }
 
+/// Admins' tags in chat: on an admin's lines only, as `[admin_tag]` sets
+/// them; each admin changes their own with /tag, kept by their key through a
+/// restart; and a server with tags off has none to change.
+#[test]
+fn admins_lines_carry_their_tag_and_each_admin_sets_their_own() {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            if e.path().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()))
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let root = std::env::temp_dir().join(format!("sixm-admin-tags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    copy(
+        &shipped().join("chat"),
+        &root.join("resources").join("chat"),
+    );
+    let dir = root.join("resources");
+    let boss = Identity::generate().unwrap().pkcs8().to_vec();
+    let bo_key = Identity::generate().unwrap().pkcs8().to_vec();
+    let bo_hex = Identity::from_pkcs8(&bo_key).unwrap().public_hex();
+    let admins = Admins::default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // A server with its chat, an admin (boss) and a player in: (server, resources, boss, player).
+    let run = |tag: crate::config::AdminTag| {
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let id = Identity::from_pkcs8(&boss).unwrap();
+        admins.write().unwrap().insert(id.public_hex());
+        let db = crate::database::Engine::new(root.join("data"), Default::default());
+        let resources =
+            Resources::configured(db, &server, dir.clone(), admins.clone(), tag, |_| {});
+        let addr = server.addr.to_string();
+        let a = Client::connect(&addr, "Ann", id).unwrap();
+        let b = Client::connect(&addr, "Bo", Identity::from_pkcs8(&bo_key).unwrap()).unwrap();
+        until("both in", || server.players().len() == 2);
+        // The admin's /tag, with Tab's values for each of its words.
+        let joined = wait(&a, 300);
+        let listed = joined.iter().find_map(|e| match e {
+            Event::Script { name, args } if name == "chat:suggestions" => {
+                args[0].as_array().cloned()
+            }
+            _ => None,
+        });
+        let tag = listed
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c["name"] == "tag")
+            .expect("/tag listed");
+        assert!(
+            tag["after"]["colour"]
+                .as_array()
+                .is_some_and(|c| c.contains(&json!("red"))),
+            "{tag}"
+        );
+        assert_eq!(tag["after"]["bold"], json!(["on", "off"]));
+        assert_eq!(tag["after"]["text"], json!(null));
+        wait(&b, 300);
+        (server, resources, a, b)
+    };
+    // The first `chat:add` `c` gets after `send` that `ok` takes: (text, tag).
+    let next = |c: &Client, send: &dyn Fn(), ok: &dyn Fn(&serde_json::Value) -> bool| {
+        wait(c, 100);
+        send();
+        let mut got = None;
+        until("a chat line", || {
+            got = c.events().into_iter().find_map(|e| match e {
+                Event::Script { name, mut args } if name == "chat:add" && ok(&args[0]) => {
+                    Some(args.remove(0))
+                }
+                _ => None,
+            });
+            got.is_some()
+        });
+        let m = got.unwrap();
+        (
+            m["text"].as_str().unwrap_or("").to_owned(),
+            m["tag"].clone(),
+        )
+    };
+    let says = |from: &Client, to: &Client, text: &str| {
+        next(to, &|| from.emit("chat:message", vec![json!(text)]), &|m| {
+            m["text"] == text
+        })
+        .1
+    };
+    let tag = |from: &Client, line: &str| {
+        next(from, &|| from.command(line), &|m| m["kind"] == "system").0
+    };
+    let red = json!({"text": "[Admin]", "color": [230, 60, 60], "bold": false});
+
+    let (server, resources, a, b) = run(Default::default());
+    assert_eq!(says(&a, &b, "hi"), red, "the admin's line");
+    assert_eq!(says(&b, &a, "hey"), json!(null), "a player's line has none");
+    assert_eq!(
+        next(&b, &|| a.command("me waves"), &|m| m["kind"] == "me").1,
+        red
+    );
+    assert!(
+        tag(&a, "tag").starts_with("Your tag: [Admin], red."),
+        "{}",
+        tag(&a, "tag")
+    );
+    assert!(tag(&a, "tag text Dev Team").contains("[Dev Team]"));
+    assert!(tag(&a, "tag colour #3080FF").contains("#3080ff"));
+    assert!(tag(&a, "tag bold on").ends_with("bold."));
+    assert!(
+        tag(&a, "tag text ABCDEFGHIJKLMNOPQ").contains("1 to 16"),
+        "too long changes nothing"
+    );
+    assert!(tag(&a, "tag colour crimson").contains("#rrggbb"));
+    let dev = json!({"text": "[Dev Team]", "color": [0x30, 0x80, 0xff], "bold": true});
+    assert_eq!(says(&a, &b, "hi"), dev);
+    // A player has no tag to change: the server refuses before the chat sees it.
+    b.command("tag off");
+    until("bo refused", || {
+        b.events()
+            .iter()
+            .any(|e| matches!(e, Event::Notice(t) if t.contains("only an admin")))
+    });
+    assert_eq!(says(&a, &b, "hi"), dev);
+    drop((a, b, resources, server));
+
+    // Kept by the admin's key, past a restart.
+    let (server, resources, a, b) = run(Default::default());
+    assert_eq!(says(&a, &b, "back"), dev);
+    // Every game is told the admins' tags, for nameplates, when they change.
+    let tags = |c: &Client, ok: &dyn Fn(&serde_json::Value) -> bool| {
+        until("the tags", || {
+            c.events().iter().any(|e| matches!(e, Event::Script { name, args } if name == "chat:tags" && ok(&args[0])))
+        })
+    };
+    let none = |v: &serde_json::Value| {
+        v.as_array().is_some_and(|a| a.is_empty()) || v.as_object().is_some_and(|o| o.is_empty())
+    };
+    assert!(tag(&a, "tag off").contains("off"));
+    tags(&b, &none);
+    // Hidden, a change still says what it keeps.
+    assert_eq!(
+        tag(&a, "tag bold on"),
+        "Your tag is off: [Dev Team], #3080ff, bold (/tag on shows it)."
+    );
+    assert_eq!(says(&a, &b, "hidden"), json!(null));
+    assert!(tag(&a, "tag on").contains("[Dev Team]"));
+    let ann = server
+        .players()
+        .into_iter()
+        .find(|p| p.name == "Ann")
+        .unwrap()
+        .id;
+    let listed = json!([{"id": ann, "name": "Ann", "text": "[Dev Team]", "color": [0x30, 0x80, 0xff], "bold": true}]);
+    tags(&b, &|v| *v == listed);
+    assert!(tag(&a, "tag reset").starts_with("Your tag: [Admin], red."));
+    assert_eq!(says(&a, &b, "plain"), red);
+    assert!(tag(&a, "tag colour blue").contains("blue"));
+    // An admin changes another admin's tag by their #id; a player has none.
+    let bo = server
+        .players()
+        .into_iter()
+        .find(|p| p.name == "Bo")
+        .unwrap()
+        .id;
+    assert!(tag(&a, &format!("tag #{bo} text Bot")).contains("isn't an admin"));
+    assert!(tag(&a, "tag #99 off").contains("nobody is #99"));
+    admins.write().unwrap().insert(bo_hex.clone());
+    let told = next(&b, &|| a.command(&format!("tag #{bo} text Bot")), &|m| {
+        m["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("changed your tag"))
+    });
+    assert_eq!(told.0, "Ann changed your tag. Your tag: [Bot], red.");
+    assert_eq!(
+        says(&b, &a, "beep"),
+        json!({"text": "[Bot]", "color": [230, 60, 60], "bold": false})
+    );
+    assert!(tag(&a, &format!("tag #{bo} colour green")).starts_with("Bo's tag: [Bot], green."));
+    assert!(tag(&a, &format!("tag #{bo} brackets off")).contains("every admin's"));
+    assert!(
+        tag(&a, "tag").starts_with("Your tag: [Admin], blue."),
+        "Ann's own kept"
+    );
+    assert!(tag(&a, &format!("tag #{bo} reset")).starts_with("Bo's tag: [Admin], red."));
+    admins.write().unwrap().remove(&bo_hex);
+    drop((a, b, resources, server));
+
+    // server.toml's own look, and tags off.
+    let set = crate::config::AdminTag {
+        text: "Staff".into(),
+        brackets: false,
+        bold: true,
+        ..Default::default()
+    };
+    let (server, resources, a, b) = run(set);
+    assert_eq!(
+        says(&a, &b, "hi"),
+        json!({"text": "Staff", "color": [80, 150, 255], "bold": true}),
+        "the admin's colour over the server's look"
+    );
+    // Brackets are every admin's: kept in the store over server.toml's.
+    let blue = |text: &str| json!({"text": text, "color": [80, 150, 255], "bold": true});
+    assert!(tag(&a, "tag brackets on").contains("Brackets on every admin's tag: on."));
+    assert_eq!(says(&a, &b, "hi"), blue("[Staff]"));
+    assert!(tag(&a, "tag brackets maybe").contains("on|off|default"));
+    // A word said is kept, though it was server.toml's then.
+    assert!(tag(&a, "tag text Staff").contains("[Staff]"));
+    drop((a, b, resources, server));
+    let (server, resources, a, b) = run(crate::config::AdminTag {
+        bold: true,
+        ..Default::default()
+    });
+    assert_eq!(says(&a, &b, "kept"), blue("[Staff]"));
+    assert!(tag(&a, "tag text Admin").contains("[Admin]"));
+    assert!(tag(&a, "tag brackets off").contains(": off."));
+    assert_eq!(says(&a, &b, "hi"), blue("Admin"));
+    assert!(
+        tag(&a, "tag brackets default").contains(": on."),
+        "server.toml's again"
+    );
+    assert_eq!(says(&a, &b, "hi"), blue("[Admin]"));
+    drop((a, b, resources, server));
+    let (server, resources, a, b) = run(crate::config::AdminTag {
+        enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(says(&a, &b, "hi"), json!(null));
+    assert!(tag(&a, "tag text Dev").contains("off on this server"));
+    drop((a, b, resources, server));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Changing the world often must not hold its clock up.
 #[test]
 fn the_clock_runs_on_through_many_changes() {
@@ -749,4 +1065,298 @@ fn the_clock_runs_on_through_many_changes() {
     let ran = server.world().day_seconds() - first;
     let real = from.elapsed().as_millis() as u32 * 60 / 5000;
     assert!(ran.abs_diff(real) <= 2, "{ran} game seconds, {real} expected");
+}
+
+#[test]
+fn reconnect_and_chat_restart_keep_scenes_private_and_allow_exit() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(start(ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() }, |_| {})).unwrap();
+    let resources = Resources::start(&server, shipped(), Admins::default(), |_| {});
+    let addr = server.addr.to_string();
+    let key = Identity::generate().unwrap();
+    let join = || {
+        let c = Client::connect(&addr, "scene", Identity::from_pkcs8(key.pkcs8()).unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        c
+    };
+    let a = join();
+    let id = a.view().id.unwrap();
+    let zone = |n| until("expected zone", || server.zone(id) == Some(n));
+    let scene = |c: &Client| {
+        c.emit("sixm:mode", vec![json!(true)]);
+        zone(1);
+        c.emit("sixm:scene", vec![json!(true)]);
+        zone(1000 + id);
+    };
+    scene(&a);
+    let b = Client::connect(&addr, "second", Identity::generate().unwrap()).unwrap();
+    until("second joined", || b.view().id.is_some());
+    let other = b.view().id.unwrap();
+    assert_ne!(id, other);
+    assert_eq!(server.zone(other), Some(0));
+    b.emit("sixm:mode", vec![json!(true)]);
+    b.emit("sixm:scene", vec![json!(true)]);
+    until("two separate scenes", || server.zone(other) == Some(1000 + other));
+    a.close_for_now();
+    let mut a = join();
+    zone(1000 + id);
+    a.emit("sixm:mode", vec![json!(true)]);
+    a.command("players");
+    until("mode processed", || said(&a.events()).iter().any(|m| m.2.contains(" in: ")));
+    zone(1000 + id);
+    a.emit("sixm:scene", vec![json!(true)]);
+    zone(1000 + id);
+    a.emit("sixm:mode", vec![json!(false)]);
+    zone(0);
+    for story in [false, true] {
+        scene(&a);
+        a.close();
+        until("really left", || server.zone(id).is_none());
+        a = join();
+        assert_eq!(a.view().id, Some(id));
+        zone(0);
+        if story {
+            scene(&a);
+            assert!(resources.console("restart chat").contains("restarted"));
+            a.emit("sixm:scene", vec![json!(false)]);
+            zone(1);
+        } else {
+            a.emit("sixm:mode", vec![json!(false)]);
+            zone(0);
+        }
+    }
+    assert_eq!(server.zone(other), Some(1000 + other));
+}
+
+#[test]
+fn only_admins_move_players_and_respect_the_targets_mode() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(start(ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() }, |_| {})).unwrap();
+    let boss = Identity::generate().unwrap();
+    let admins = Admins::default();
+    admins.write().unwrap().insert(boss.public_hex());
+    let resources = Resources::start(&server, shipped(), admins, |_| {});
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "admin", boss).unwrap();
+    let b = Client::connect(&addr, "player", Identity::generate().unwrap()).unwrap();
+    until("suggestions without zone", || b.events().iter().any(|e| matches!(e,
+        Event::Script { name, args } if name == "chat:suggestions"
+            && args[0].as_array().unwrap().iter().all(|s| s["name"] != "zone"))));
+    // An admin's include the admins' own, with how to type them.
+    until("an admin's suggestions with zone and time", || a.events().iter().any(|e| matches!(e,
+        Event::Script { name, args } if name == "chat:suggestions"
+            && args[0].as_array().unwrap().iter().any(|s| s["name"] == "zone")
+            && args[0].as_array().unwrap().iter().any(|s| s["name"] == "time" && s["usage"].as_str().is_some_and(|u| u.starts_with("/time"))))));
+    let id = b.view().id.unwrap();
+    b.command("zone 5");
+    until("admin only", || b.events().iter().any(|e| matches!(e, Event::Notice(t) if t.contains("admin"))));
+    let command = |args: &str, reply: &str| {
+        a.command(&format!("zone {args}"));
+        until(reply, || said(&a.events()).iter().any(|m| m.2.contains(reply)));
+    };
+    command("7", "you are in zone 7");
+    command("#bad 0", "player number");
+    command("#99999 0", "no player");
+    command(&format!("#{id} 1000"), "0 to 999");
+    command(&format!("#{id} 1e2"), "0 to 999");
+    command(&format!("#{id} 1"), "is for story mode");
+    assert_eq!(server.zone(id), Some(0));
+    command(&format!("#{id} 8"), "is in zone 8");
+    command(&format!("#{id} 0"), "is in zone 0");
+    b.emit("sixm:mode", vec![json!(true)]);
+    b.emit("sixm:scene", vec![json!(true)]);
+    until("private scene", || server.zone(id) == Some(1000 + id));
+    assert!(resources.console("restart chat").contains("restarted"));
+    command(&format!("#{id} 0"), "story mode stays");
+    command(&format!("#{id} 1"), "is in zone 1");
+    assert_eq!(server.zone(id), Some(1));
+    assert_eq!(server.zone(a.view().id.unwrap()), Some(7));
+    let grid = 0x5243_0001;
+    assert!(server.handle().set_zone(id, grid));
+    b.emit("sixm:mode", vec![json!(true)]);
+    b.command("players");
+    until("still on the grid", || said(&b.events()).iter().any(|m| m.2.contains(" in: ")));
+    assert_eq!(server.zone(id), Some(grid));
+    assert!(resources.console("restart chat").contains("restarted"));
+    command(&format!("#{id} 0"), "mode unknown");
+    assert_eq!(server.zone(id), Some(grid));
+}
+
+/// Two story players lose their connection in a cutscene and come back while
+/// their places are held. One's cutscene still runs: they are never among the
+/// others, not for a moment. The other's ended meanwhile, which their game
+/// never says: they are back with the others by themselves. And the wait for
+/// that word undoes nothing that happens to other players during it.
+#[test]
+fn a_lost_connection_neither_exposes_a_running_scene_nor_keeps_an_ended_one() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = lines.clone();
+    let server = rt
+        .block_on(start(ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() }, move |l| {
+            log.lock().unwrap().push(l.to_string())
+        }))
+        .unwrap();
+    let resources = Resources::start(&server, shipped(), Admins::default(), |_| {});
+    let addr = server.addr.to_string();
+    let join = |key: &Identity| {
+        let c = Client::connect(&addr, "scene", Identity::from_pkcs8(key.pkcs8()).unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        c
+    };
+    let into_scene = |key: &Identity| {
+        let c = join(key);
+        let id = c.view().id.unwrap();
+        c.emit("sixm:mode", vec![json!(true)]);
+        c.emit("sixm:scene", vec![json!(true)]);
+        until("alone", || server.zone(id) == Some(1000 + id));
+        (c, id)
+    };
+    let (running, ended) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let (a, on) = into_scene(&running);
+    let (b, over) = into_scene(&ended);
+    // Five more who come back in the same way, each to something else.
+    let keys: Vec<Identity> = (0..5).map(|_| Identity::generate().unwrap()).collect();
+    let more: Vec<(Client, u32)> = keys.iter().map(into_scene).collect();
+    let ids: Vec<u32> = more.iter().map(|m| m.1).collect();
+    a.close_for_now();
+    b.close_for_now();
+    more.into_iter().for_each(|(c, _)| c.close_for_now());
+    let seen = lines.lock().unwrap().len();
+    let (a, b) = (join(&running), join(&ended));
+    let mut more: Vec<Client> = keys.iter().map(join).collect();
+    a.emit("sixm:mode", vec![json!(true)]);
+    b.emit("sixm:mode", vec![json!(true)]);
+    for c in &more {
+        c.emit("sixm:mode", vec![json!(true)]);
+        c.command("players");
+    }
+    for c in &more {
+        until("waiting", || said(&c.events()).iter().any(|m| m.2.contains(" in: ")));
+    }
+    let grid = 0x5243_0001;
+    // 0 goes to free roam, 1 is put on a race's grid, 2 is moved by an admin.
+    more[0].emit("sixm:mode", vec![json!(false)]);
+    until("free roam at once", || server.zone(ids[0]) == Some(0));
+    assert!(server.handle().set_zone(ids[1], grid));
+    resources.console(&format!("zone #{} 1", ids[2]));
+    until("moved by an admin", || server.zone(ids[2]) == Some(1));
+    // 3 leaves for good and is in a new cutscene; 4 is lost and back again.
+    more.remove(3).close();
+    until("left", || server.zone(ids[3]).is_none());
+    let (again, same) = into_scene(&keys[3]);
+    assert_eq!(same, ids[3]);
+    more.remove(3).close_for_now();
+    let back = join(&keys[4]);
+    back.emit("sixm:mode", vec![json!(true)]);
+    back.emit("sixm:scene", vec![json!(true)]);
+    // The game sees its cutscene a little later.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(server.zone(on), Some(1000 + on));
+    a.emit("sixm:scene", vec![json!(true)]);
+    let end = Instant::now() + Duration::from_secs(20);
+    while server.zone(over) != Some(1) {
+        assert!(Instant::now() < end, "still alone after a cutscene that is over");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Well past the wait: a cutscene that runs is never cut short.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(server.zone(on), Some(1000 + on));
+    let want = [0, grid, 1, 1000 + ids[3], 1000 + ids[4]];
+    assert_eq!(ids.iter().map(|&i| server.zone(i).unwrap()).collect::<Vec<_>>(), want);
+    for id in [on, ids[4]] {
+        let moved = format!("#{id} is in zone");
+        assert!(!lines.lock().unwrap()[seen..].iter().any(|l| l.contains(&moved)), "moved during a cutscene");
+    }
+    drop((again, back, more));
+    a.emit("sixm:scene", vec![json!(false)]);
+    until("the cutscene is over", || server.zone(on) == Some(1));
+}
+
+#[test]
+fn local_status_json_reports_roster_and_resource_state() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let admins = crate::Admins { keys: Admins::default(), file: "admins.txt".into() };
+    let host = Resources::start(&server, shipped(), admins.keys.clone(), |_| {});
+    let players = || {
+        let line = crate::admin(&server, &admins, "players --json").unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    assert_eq!(players(), serde_json::json!({"sixm_status": 1, "players": []}));
+    let client = Client::connect(&server.addr.to_string(), "river", Identity::generate().unwrap()).unwrap();
+    let _ = wait(&client, 350);
+    let status = players();
+    let row = &status["players"][0];
+    assert_eq!(row["name"], "river");
+    assert_eq!(row["key"].as_str().unwrap().len(), 8);
+    assert_eq!(row.as_object().unwrap().len(), 3);
+    let chat = || {
+        let line = host.console("resources --json");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["sixm_status"], 1);
+        value["resources"].as_array().unwrap().iter().find(|r| r["name"] == "chat").unwrap().clone()
+    };
+    assert_eq!(chat()["running"], true);
+    assert!(chat()["kib"].is_number());
+    host.console("stop chat");
+    assert_eq!(chat()["running"], false);
+    assert!(chat()["kib"].is_null());
+    assert!(host.console("resources").contains("chat: stopped"));
+}
+
+/// A resource hears `player_died` and `player_respawned` with the documented
+/// fields: the killer only when the game named another player who is in.
+#[test]
+fn resources_hear_deaths_and_respawns() {
+    let root = std::env::temp_dir().join(format!("sixm-deaths-{}", std::process::id()));
+    let dir = root.join("graves");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    let script = "on(\"player_died\", function(p, d)\n\
+        net.emit(-1, \"graves:died\", {id = p.id, name = p.name, killer = d.killer, weapon = d.weapon})\nend)\n\
+        on(\"player_respawned\", function(p)\n\
+        net.emit(-1, \"graves:back\", {id = p.id, name = p.name})\nend)\n";
+    std::fs::write(dir.join("server.luau"), script).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), |l| eprintln!("{l}"));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while (a.view().players.len() < 1 || b.view().id.is_none()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (ia, ib) = (a.view().id.unwrap(), b.view().id.unwrap());
+    // The next script event called `name` that `a` hears (or 10 s).
+    let next = |name: &str| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            let found = a.events().into_iter().find_map(|e| match e {
+                Event::Script { name: n, args } if n == name => Some(args[0].clone()),
+                _ => None,
+            });
+            if found.is_some() {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    };
+    b.died(Some(ia), 7);
+    assert_eq!(next("graves:died"), Some(json!({"id": ib, "name": "bob", "killer": ia, "weapon": 7})));
+    b.respawned();
+    assert_eq!(next("graves:back"), Some(json!({"id": ib, "name": "bob"})));
+    // Nobody named, themselves, or someone who isn't here: no killer.
+    for who in [None, Some(ib), Some(999)] {
+        b.died(who, 0);
+        assert_eq!(next("graves:died"), Some(json!({"id": ib, "name": "bob", "weapon": 0})), "killer {who:?}");
+        b.respawned();
+        assert_eq!(next("graves:back"), Some(json!({"id": ib, "name": "bob"})), "killer {who:?}");
+    }
+    drop((a, b, server));
+    let _ = std::fs::remove_dir_all(root);
 }

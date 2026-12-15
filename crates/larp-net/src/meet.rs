@@ -21,7 +21,7 @@
 //! stays the same when the host's address changes, and holds no address.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ const STUN: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 const KEEP_OPEN: Duration = Duration::from_secs(20);
 const ANSWER_IN: Duration = Duration::from_secs(5);
 const MOST_HOSTS: usize = 4096;
+/// The most that sign in from one address (an IPv6 network is one): one address alone can't fill the table.
+const HOSTS_PER_ADDRESS: usize = 8;
 /// Introductions to one host: so many at once, then so many a second.
 const MOST_VISITS: f32 = 40.0;
 const VISITS_A_SECOND: f32 = 8.0;
@@ -143,7 +145,11 @@ impl Ways {
             }
         };
         let at = tokio::task::spawn_blocking(move || crate::client::resolve(&at)).await.map_err(|e| Error::Io(e.to_string()))??;
-        let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(|e| Error::Io(e.to_string()))?;
+        let bind = if at.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let endpoint = std::net::UdpSocket::bind(bind)
+            .and_then(|s| Shared::new(s, false))
+            .and_then(|s| s.endpoint(None))
+            .map_err(crate::socket::refused)?;
         let connecting = endpoint.connect_with(tls::meet_config(fingerprint)?, at, "sixm").map_err(|e| Error::Io(e.to_string()))?;
         let conn = within(async { connecting.await.map_err(|e| Error::Io(format!("the introducer: {e}"))) }).await?;
         Ok((endpoint, conn))
@@ -158,6 +164,18 @@ fn is_public(at: SocketAddr) -> bool {
         && !(a == 100 && (64..128).contains(&b))
         && a != 0
         && a < 224
+}
+
+/// What a limit per address counts by: the address itself; for IPv6 one network, its first 64 bits
+/// (one machine has a whole range of its own); an IPv4 address written as IPv6 is that address.
+pub fn one_address(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
 }
 
 async fn within<T>(f: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
@@ -178,8 +196,7 @@ async fn knock(socket: &Shared, at: SocketAddr) {
 /// from `socket`. Gives where it is and its fingerprint.
 pub async fn reach(socket: &Arc<Shared>, ways: &Ways, what: &str) -> Result<(SocketAddr, String), Error> {
     let (outside, introducer) = tokio::join!(socket.outside(&ways.stun), ways.introducer());
-    let mine = *outside.first().ok_or_else(|| Error::Io("our own internet address could not be learnt".into()))?;
-    let (_endpoint, conn) = introducer?;
+    let (mine, (_endpoint, conn)) = with_outside(&outside, introducer)?;
     let (fingerprint, at) = within(async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
         write_msg(&mut send, &Say::Want { server: what.to_owned(), at: mine }).await?;
@@ -354,10 +371,26 @@ fn signed(cert: &[u8], nonce: &str, signature: &str) -> bool {
 
 struct Known {
     at: SocketAddr,
+    /// The network it signed in from ([`one_address`]).
+    address: IpAddr,
     tell: mpsc::Sender<Say>,
     /// Which sign-in this is: an older one ending leaves a newer alone.
     sign_in: u64,
     visits: (f32, Instant),
+}
+
+/// Whether the server `fingerprint` may sign in from `address`: one address brings at most
+/// [`HOSTS_PER_ADDRESS`] servers, and there are at most [`MOST_HOSTS`] in all. A server already in
+/// is not one more.
+fn room(known: &HashMap<String, Known>, fingerprint: &str, address: IpAddr) -> Result<(), Error> {
+    let again = known.contains_key(fingerprint);
+    if !again && known.values().filter(|h| h.address == address).count() >= HOSTS_PER_ADDRESS {
+        return Err(Error::Refused("too many hosts from one address".into()));
+    }
+    if known.len() >= MOST_HOSTS && !again {
+        return Err(Error::Refused("too many hosts".into()));
+    }
+    Ok(())
 }
 
 /// The servers signed in here.
@@ -411,22 +444,21 @@ impl Introducer {
                 if !signed(&cert, &nonce, &signature) || !self.fit(at) {
                     return Err(Error::Protocol("a host's certificate or address is no good".into()));
                 }
-                self.keep(tls::fingerprint(&cert), at, send, recv).await
+                self.keep(tls::fingerprint(&cert), at, conn.remote_address().ip(), send, recv).await
             }
             _ => Err(Error::Protocol("neither a host nor a game".into())),
         }
     }
 
-    async fn keep(&self, fingerprint: String, at: SocketAddr, mut send: quinn::SendStream, recv: quinn::RecvStream) -> Result<(), Error> {
+    async fn keep(&self, fingerprint: String, at: SocketAddr, from: IpAddr, mut send: quinn::SendStream, recv: quinn::RecvStream) -> Result<(), Error> {
         let (tell, mut visits) = mpsc::channel(64);
+        let from = one_address(from);
         let sign_in = {
             let mut k = self.known();
-            if k.0.len() >= MOST_HOSTS && !k.0.contains_key(&fingerprint) {
-                return Err(Error::Refused("too many hosts".into()));
-            }
+            room(&k.0, &fingerprint, from)?;
             k.1 += 1;
             let n = k.1;
-            k.0.insert(fingerprint.clone(), Known { at, tell, sign_in: n, visits: (MOST_VISITS, Instant::now()) });
+            k.0.insert(fingerprint.clone(), Known { at, tell, sign_in: n, visits: (MOST_VISITS, Instant::now()), address: from });
             n
         };
         let mut said = reader::<Say>(recv);
@@ -480,3 +512,19 @@ impl Introducer {
 #[cfg(test)]
 #[path = "meet_tests.rs"]
 mod tests;
+
+fn with_outside<T>(outside: &[SocketAddr], introducer: Result<T, Error>) -> Result<(SocketAddr, T), Error> {
+    let introducer = match introducer {
+        Err(e @ Error::SocketSetup(_)) => return Err(e),
+        result => result,
+    };
+    let mine = *outside.first().ok_or_else(|| Error::Io("our own internet address could not be learnt".into()))?;
+    Ok((mine, introducer?))
+}
+
+#[test]
+fn code_only_keeps_local_socket_error_when_stun_is_down() {
+    let result = with_outside::<()>(&[], Err(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
+    assert!(matches!(result, Err(Error::SocketSetup(_))));
+    assert!(matches!(with_outside::<()>(&[], Err(Error::Io("timeout".into()))), Err(Error::Io(e)) if e == "our own internet address could not be learnt"));
+}

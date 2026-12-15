@@ -25,10 +25,14 @@
 //!   "backspace", "up", "down", "left", "right", "pageup", "pagedown",
 //!   "home", "end", "slash", "f1".."f12");
 //! - `me()` (`{id, name}`), `players()`, `player(id)` (`{id, name, pos}`);
+//! - `commands()`: the running resources' own commands here (`{name, help,
+//!   usage, details, resource}`), for the chat's suggestions and help;
 //! - `skin.set(hex)`, `skin.reset()`, `skin.current()`, `teleport.to(x, y, z)`: play as another ped, and be yourself
-//!   again;
+//!   again; `teleport.player(who)`: go to a player, as `/tp who` does. A
+//!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
+//!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
@@ -39,7 +43,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use larp_mod_api::{Band, Mod, Panel, Surface, Tone, game, vk};
+use larp_mod_api::{Band, Mod, Panel, Surface, Tone, Vector3, game, vk};
 use larp_net::{Bundle, Client, Event, ResourceRef, View};
 use mlua::{Lua, Table, Value, Variadic};
 use sixm_script::{Json, Limits, Vm, to_json, to_lua};
@@ -168,6 +172,13 @@ fn menu_rows_are_scoped_and_expire() {
 }
 
 /// What a resource's functions share with the runtime (not the VMs).
+/// A `race.menu` call, applied on the game's thread.
+enum MenuAsk {
+    Open(Vec<String>, usize),
+    Highlight(usize),
+    Close,
+}
+
 #[derive(Default)]
 struct Shared {
     menu: MenuPages,
@@ -175,6 +186,9 @@ struct Shared {
     typed: String,
     capture: BTreeMap<String, Claim>,
     text: BTreeMap<String, Claim>,
+    /// `input.hide_pad`: the gamepad buttons (GameInput's bits) each
+    /// resource keeps from the game, until it gives them back or stops.
+    pad_hidden: BTreeMap<String, u32>,
     text_order: Vec<String>,
     text_switched: bool,
     start_epoch: u64,
@@ -202,16 +216,46 @@ struct Shared {
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
+    /// What each other resource asked the map to show (`map.marks`), by
+    /// resource name.
+    map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The organizers the race resource asked for (`race.organizers`).
+    race_organizers: Vec<crate::race_organizers::Want>,
+    /// The words of the game's interaction on each organizer
+    /// (`race.organizer_prompt`), and the organizer (from 1) whose
+    /// interaction was pressed since the script last looked.
+    race_organizer_words: Option<String>,
+    race_organizer_pressed: Option<usize>,
+    race_organizer_states: Vec<&'static str>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
+    /// `race.ghost_only` since the last frame: Some(None) clears it.
+    race_ghost_only: Option<Option<Vec<u32>>>,
     race_hold: Option<bool>,
+    /// `race.menu` calls since the last frame, and whether the last open failed.
+    race_menu: Vec<MenuAsk>,
+    race_menu_failed: bool,
+    /// The organizer focused on (from 1), the prompt asked for, and the
+    /// presses of it and of the menu's buttons since the script last looked.
+    race_focus: Option<usize>,
+    race_prompt: Option<Option<(String, u32)>>,
+    race_prompt_pressed: bool,
+    race_menu_pressed: Option<&'static str>,
     /// `race.respawn(point, now)`, to hand the race's car; and its resets so
     /// far (done, wrecked) for `race.resets()`.
     race_respawn: Option<(Option<([f32; 3], f32)>, bool)>,
     race_resets: (u32, u32),
+    /// `ui.game_notice` calls, to post on the game's thread: resource, kind,
+    /// title, line, seconds.
+    game_notices: Vec<(String, &'static crate::game_notice::Kind, String, String, Option<f32>)>,
     car_tool: Option<String>,
     repair: Option<crate::damage::tools::Pending>,
+    /// `god(on)` since the last frame.
+    god: Option<bool>,
+    /// The running resources' own commands, with the resource each is from,
+    /// for `commands()`.
+    commands: Vec<(sixm_script::CommandInfo, String)>,
 }
 
 impl Shared {
@@ -248,6 +292,12 @@ impl Shared {
 
     fn holding(&self, owner: &str) -> bool {
         self.capture.contains_key(owner) || self.text.contains_key(owner)
+    }
+
+    /// Whether a resource other than `owner` holds the keys or a text box
+    /// (a panel of its own open, say over the game's menu).
+    fn others_hold(&self, owner: &str) -> bool {
+        self.capture.keys().chain(self.text.keys()).any(|o| o != owner)
     }
 
     /// Whether `owner` holds the keys under a resource that took them since.
@@ -289,8 +339,18 @@ impl Shared {
         let before = self.typist().map(str::to_owned);
         self.capture.remove(owner);
         self.text.remove(owner);
+        self.pad_hidden.remove(owner);
         self.route_text(None);
         self.retyped(before);
+    }
+
+    /// What a resource whose start failed may still hold: a script can ask
+    /// for input, map marks or the respawn hold before a later load fails,
+    /// and with no running VM stop() never releases them.
+    fn release_failed_start(&mut self, owner: &str) {
+        self.release_input(owner);
+        self.map_marks.remove(owner);
+        crate::combat::release_hold(owner);
     }
 
     fn expire_pages(&mut self, generation: impl Fn(&str) -> Option<u64>) {
@@ -456,7 +516,151 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             Ok(())
         })?;
     }
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("input", "hide_pad", move |_, (name, on): (String, bool)| {
+        let bit = pad_button(&name).ok_or_else(|| mlua::Error::runtime(format!("no pad button `{name}`")))?;
+        let mut s = shared.borrow_mut();
+        let hidden = s.pad_hidden.entry(owner.clone()).or_insert(0);
+        if on { *hidden |= bit } else { *hidden &= !bit }
+        if *hidden == 0 {
+            s.pad_hidden.remove(&owner);
+        }
+        Ok(())
+    })?;
     Ok(())
+}
+
+/// `map.marks(list)`: this resource's marks on the map, a list of
+/// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
+/// also stand as the game's checkpoint beam). Nil or an empty list takes them
+/// off. All resources share the 20 the game is given. True when this build
+/// can draw them; false: show it another way.
+fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("map", "marks", move |_, list: Option<Table>| {
+        let marks = match list {
+            Some(l) => crate::race::parse(&l)?,
+            None => Vec::new(),
+        };
+        if !supported {
+            return Ok(false);
+        }
+        let mut sh = shared.borrow_mut();
+        if marks.is_empty() {
+            sh.map_marks.remove(&owner);
+        } else {
+            sh.map_marks.insert(owner.clone(), marks);
+        }
+        Ok(true)
+    })
+}
+
+/// The most `health.set` takes before the ped's own maximum caps it.
+const HEALTH_LIMIT: f64 = 100_000.0;
+/// The farthest from the origin on any axis `health.revive` takes a point.
+const REVIVE_RANGE: f64 = 100_000.0;
+
+/// `health.set`'s number as a whole health: finite, from 0 to the limit. A
+/// number above 0 is at least 1, so only 0 itself kills.
+fn health_amount(v: f64) -> Result<i32, String> {
+    if !v.is_finite() || !(0.0..=HEALTH_LIMIT).contains(&v) {
+        return Err(format!(
+            "health.set: health is a number from 0 to {HEALTH_LIMIT}"
+        ));
+    }
+    Ok(if v > 0.0 { (v.round() as i32).max(1) } else { 0 })
+}
+
+/// `health.revive`'s point: none, or all of x, y and z, finite and in range.
+fn revive_point(x: Option<f64>, y: Option<f64>, z: Option<f64>) -> Result<Option<Vector3>, String> {
+    let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+        return if x.is_none() && y.is_none() && z.is_none() {
+            Ok(None)
+        } else {
+            Err("health.revive: give x, y and z together, or none".into())
+        };
+    };
+    let in_range = |v: &f64| v.is_finite() && v.abs() <= REVIVE_RANGE;
+    if ![x, y, z].iter().all(in_range) {
+        return Err(format!(
+            "health.revive: x, y and z are numbers within {REVIVE_RANGE} of the origin"
+        ));
+    }
+    Ok(Some(Vector3::new(x as f32, y as f32, z as f32)))
+}
+
+/// `health.set(n)`, `health.revive(x?, y?, z?)` and `health.hold(on)`: the
+/// player's own health, from a script. `set` caps `n` at the ped's maximum
+/// and returns the health it reads back (0 kills); `revive` brings the
+/// player back from a death, where they lie or at a point, and returns
+/// whether it did; `hold(true)` keeps the player down after a death instead
+/// of the automatic respawn, for up to ten minutes. `set` and `revive`
+/// return false where the game would fight them (story mode, a race, or
+/// `revive` on a player who is alive); `hold` returns false with no player
+/// yet. A hold goes when the resource stops.
+fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
+    let mm = m.clone();
+    vm.function("health", "set", move |_, n: f64| {
+        let n = health_amount(n).map_err(mlua::Error::runtime)?;
+        Ok(match crate::combat::set_health(&mm, n) {
+            Some(hp) => Value::Integer(hp.into()),
+            None => Value::Boolean(false),
+        })
+    })?;
+    let mm = m.clone();
+    vm.function(
+        "health",
+        "revive",
+        move |_, at: (Option<f64>, Option<f64>, Option<f64>)| {
+            let at = revive_point(at.0, at.1, at.2).map_err(mlua::Error::runtime)?;
+            Ok(crate::combat::revive(&mm, at))
+        },
+    )?;
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("health", "hold", move |_, on: bool| {
+        Ok(crate::combat::hold(&mm, &owner, on))
+    })
+}
+
+/// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
+/// view are left out: the game's own pause menu stays reachable.
+fn pad_button(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "a" => 0x0004,
+        "b" => 0x0008,
+        "x" => 0x0010,
+        "y" => 0x0020,
+        "up" => 0x0040,
+        "down" => 0x0080,
+        "left" => 0x0100,
+        "right" => 0x0200,
+        "lb" => 0x0400,
+        "rb" => 0x0800,
+        "ls" => 0x1000,
+        "rs" => 0x2000,
+        _ => return None,
+    })
+}
+
+/// A resource's scripts end: `resource_stopping` runs first, then the clip
+/// they played on our ped goes, so nothing asked for while stopping is left.
+fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
+    let errors = vm.fire("resource_stopping", &[]);
+    crate::anim::release(name);
+    crate::game_phone::release(name);
+    crate::game_home::release(name);
+    crate::game_text::release(name);
+    errors
+}
+
+/// A resource that never ran: what its scripts asked for while loading goes.
+fn drop_claims(shared: &RefCell<Shared>, name: &str) {
+    // input claims and map marks
+    shared.borrow_mut().release_failed_start(name);
+    crate::anim::release(name);
+    crate::game_phone::release(name);
+    crate::game_home::release(name);
+    crate::game_text::release(name);
 }
 
 /// Only the failing handler's new claims are lost. Never undo a release.
@@ -495,10 +699,22 @@ struct Running {
     hash: String,
 }
 
+/// A player's slot in a group move, and the centre everybody's is around.
+type GroupSpot = (u8, [f32; 3]);
+
+/// Reads `5 1.5 -20 3.25` (`group_code` in larp-net).
+fn group_spot(code: &str) -> Option<GroupSpot> {
+    let mut words = code.split(' ');
+    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < crate::tp::GROUP_SLOTS)?;
+    let mut centre = [0f32; 3];
+    for n in &mut centre { *n = words.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?; }
+    words.next().is_none().then_some((slot, centre))
+}
+
 #[derive(Default)]
 struct Runtime {
     intent: Option<(u32, String, std::time::Instant, larp_mod_api::Guid)>,
-    visit: Option<(u32,u32,[Option<(u32,u32)>;3])>,
+    visit: Option<(u32,u32,[Option<(u32,u32)>;3],Option<GroupSpot>)>,
     running: BTreeMap<String, Running>,
     /// Resources asked for: name -> the hash expected.
     wanted: BTreeMap<String, String>,
@@ -512,9 +728,22 @@ struct Runtime {
     engine_gate: Option<bool>,
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
+    /// The game's blips and checkpoints for `map.marks`, all resources together.
+    map_marks: crate::race::RaceMarks,
+    race_organizers: crate::race_organizers::Organizers,
+    /// The game prompt shown for the race resource (handle, words), and how
+    /// the focused organizer was last seen.
+    race_prompt: Option<(i32, (String, u32))>,
+    race_focus_how: Option<&'static str>,
     race_car: crate::race::RaceCar,
+    god: crate::god::God,
+    /// The last game notice each resource posted of each kind: a new one
+    /// takes its place.
+    notice_ids: BTreeMap<(String, &'static str), u32>,
     /// Frames the keys have waited to go back to the game for a key to be up.
     releasing: crate::focus_release::Release,
+    /// The gamepad buttons kept from the game now (`input.hide_pad`).
+    pad_hidden: u32,
 }
 
 /// The runtime, behind a lock: larp calls a mod's ticks from whichever
@@ -569,6 +798,8 @@ pub fn queue(e: &Event) {
             | Event::Notice(_)
             | Event::Joined(_)
             | Event::Left(_)
+            | Event::Died { .. }
+            | Event::Respawned(_)
     ) {
         with_rt(|rt| rt.queue.push(e.clone()));
     }
@@ -661,18 +892,46 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             }
             rt.wanted.clear();
         }
-        if let Some((id,stamp,anchors)) = rt.visit.take() && let Some(c) = client {
+        if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
             let result = if v.id.is_some() && live_ped(m).is_some() && !crate::tp::pending()
                 && crate::net::sample_clock().wrapping_sub(stamp) < 2000
                 && v.history.get(&id).is_some_and(|h| h.iter().any(|(s,_)| anchors.contains(&Some((s.time,s.seq))))) {
-                crate::tp::visit(m,&v,id,String::new(),true).map(|_| "Admin visit starting.".to_string())
+                crate::tp::visit(m,&v,id,String::new(),true,slot).map(|_| "Admin travel starting.".to_string())
             } else { Err("Admin visit unavailable. Try again in Free Roam.".into()) };
+            // Say why to the server too, so the admin who asked is told. A
+            // move that starts says nothing: the server sees us arrive.
+            if let Err(why) = &result { c.emit("moderation:refused", vec![why.as_str().into()]); }
             crate::ui::notify(m,&result.unwrap_or_else(|e| e),4000);
         }
         // Never call a resource VM from the browser callback thread. Keep total
         // work bounded and let the browser expire unanswered requests.
         let start = std::time::Instant::now();
+        crate::nui::tick();
+        // A page loaded (again) or unloaded: tell its resource, so state a page
+        // only had in memory can be sent again (`nui_ready` with reloaded = true).
+        for _ in 0..16 {
+            let Some(note) = crate::nui::pop_note() else {
+                break;
+            };
+            match note {
+                crate::nui::Note::Ready { resource, reloaded } => {
+                    if let Some(r) = rt.running.get(&resource) {
+                        for e in r.vm.fire("nui_ready", &[Json::from(reloaded)]) {
+                            say(m, &format!("[{resource}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
+                crate::nui::Note::Unloaded { resource } => {
+                    if let Some(r) = rt.running.get(&resource) {
+                        for e in r.vm.fire("nui_unloaded", &[]) {
+                            say(m, &format!("[{resource}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
+                crate::nui::Note::Log(line) => m.log(&format!("resources: {line}")),
+            }
+        }
         for _ in 0..4 {
             let Some((owner, route, id, generation, data)) = crate::nui::pop_callback() else {
                 break;
@@ -726,23 +985,100 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             *car_tool = None;
             *repair = None;
         }
+        if let Some(on) = shared.god.take() {
+            rt.god.want(on);
+        }
         drop(shared);
+        rt.god.tick(m);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
-            rt.player_blips.tick(m, enabled, s.view.as_ref());
+            crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
+            let mine = crate::race::merged(&s.map_marks);
+            rt.map_marks.tick(m, !mine.is_empty(), &mine);
+            rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
             let mut s = rt.shared.borrow_mut();
-            if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
+            if let Some(car) = s.race_seat.take() {
+                // Out of the race (left, finished): a move to its grid not
+                // yet started never comes.
+                if car.is_none() { crate::tp::drop_asked(crate::race::RESOURCE); }
+                rt.race_car.seat(car);
+            }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
+            if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
+            let focus = rt.race_organizers.focused(m);
+            if focus.map(|f| f.1) != rt.race_focus_how {
+                if let Some((i, how)) = focus {
+                    m.log(&format!("race: focused on organizer {} ({how})", i + 1));
+                }
+                rt.race_focus_how = focus.map(|f| f.1);
+            }
+            s.race_focus = focus.map(|f| f.0 + 1);
+            if let Some(i) = rt.race_organizers.take_pressed() {
+                s.race_organizer_pressed = Some(i + 1);
+            }
+            s.race_organizer_states = rt.race_organizers.states(s.race_organizer_words.is_some());
+            if let Some(want) = s.race_prompt.take()
+                && want.as_ref() != rt.race_prompt.as_ref().map(|p| &p.1)
+            {
+                if let Some((h, _)) = rt.race_prompt.take() {
+                    crate::game_prompt::delete(m, h);
+                }
+                if let Some((words, action)) = want {
+                    match crate::game_prompt::create(m, &words, action) {
+                        Some(h) => rt.race_prompt = Some((h, (words, action))),
+                        None => m.log("race: the game's prompt could not be made"),
+                    }
+                }
+            }
+            if let Some((h, _)) = rt.race_prompt
+                && crate::game_prompt::pressed(m, h)
+            {
+                s.race_prompt_pressed = true;
+            }
+            // The menu's buttons are the game's: while chat or another of
+            // sixm's pages has the keyboard, what is typed there is not for it.
+            let elsewhere = s.text_switched
+                || s.others_hold(crate::race::RESOURCE)
+                || s.typist().is_some_and(|t| t != crate::race::RESOURCE)
+                || s.covered(crate::race::RESOURCE)
+                || crate::console::is_open()
+                || crate::menu::is_open()
+                || crate::nui::captures_game_input();
+            if let Some(b) = crate::list_menu::pressed(m)
+                && !elsewhere
+            {
+                s.race_menu_pressed = Some(b);
+            }
+            for ask in std::mem::take(&mut s.race_menu) {
+                match ask {
+                    MenuAsk::Open(rows, hl) => {
+                        if let Err(e) = crate::list_menu::open(m, &rows, hl, None) {
+                            m.log(&format!("race: the game's list menu did not open: {e}"));
+                            s.race_menu_failed = true;
+                        }
+                    }
+                    MenuAsk::Highlight(row) => crate::list_menu::highlight(m, row),
+                    MenuAsk::Close => crate::list_menu::close(m),
+                }
+            }
             if let Some((at, now)) = s.race_respawn.take() { rt.race_car.respawn(at, now); }
             rt.race_car.tick(m, s.view.as_ref());
             s.race_resets = rt.race_car.resets();
+            for (owner, kind, title, line, seconds) in std::mem::take(&mut s.game_notices) {
+                if let Some(old) = rt.notice_ids.remove(&(owner.clone(), kind.name)) {
+                    crate::game_notice::clear(m, kind, old);
+                }
+                if let Some(id) = crate::game_notice::post(kind, &title, &line, seconds) {
+                    rt.notice_ids.insert((owner, kind.name), id);
+                }
+            }
         }
         // Keep pre-sample callback/expiry switches through every tick handler.
         // A switch during a tick must not suppress next frame's fresh keys.
@@ -754,6 +1090,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             HOLDING.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
+}
+
+/// Whether a running resource has its own `/tp`, which the console's `tp`
+/// then goes through, so the server's rules for it hold there too.
+pub fn takes_tp() -> bool {
+    let mut takes = false;
+    with_rt(|rt| takes = rt.takes_tp());
+    takes
 }
 
 /// Runs a command line as a resource's `execute` would (`mod sixm execute`).
@@ -796,7 +1140,15 @@ pub fn stop_all(m: &Mod) {
         }
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
+        rt.map_marks.clear(m);
+        rt.race_organizers.clear(m);
         rt.race_car.clear(m);
+        rt.god.clear(m);
+        crate::list_menu::close(m);
+        if let Some((h, _)) = rt.race_prompt.take() {
+            crate::game_prompt::delete(m, h);
+        }
+        crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
         rt.wanted.clear();
         rt.queue.clear();
@@ -811,9 +1163,15 @@ pub fn stop_all(m: &Mod) {
     });
 }
 
+/// Sixm unloading: every resource stopped, and nothing left for a next tick.
+pub fn unload(m: &Mod) {
+    stop_all(m);
+    with_rt(|rt| rt.race_organizers.unload(m));
+}
+
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_organizers.report(), rt.race_car.report()))
 }
 
 pub fn report() -> String {
@@ -993,7 +1351,15 @@ impl Runtime {
             serde_json::from_value::<(String,String,u32,u32,[Option<(u32,u32)>;3])>(Json::Array(args)) else { return };
         if matches!(op.as_str(),"goto" | "bring") && self.intent.take().is_some_and(|(target,expected,_,_)|
             target == id && expected == code && (op == "goto") == code.is_empty()) {
-            self.visit = Some((id,stamp,anchors));
+            self.visit = Some((id,stamp,anchors,None));
+        }
+        // A request, not an arrival. The visit checks readiness and safety.
+        if op == "summon" && code.is_empty() {
+            self.visit = Some((id, stamp, anchors,None));
+        }
+        // Separate operation: old clients ignore it rather than stack at one point.
+        if op == "summon_group" && let Some(spot) = group_spot(&code) {
+            self.visit = Some((id, stamp, anchors,Some(spot)));
         }
     }
 
@@ -1080,8 +1446,32 @@ impl Runtime {
                 let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
                 self.fire_all(m, "player_left", &[serde_json::json!({"id": id, "name": name})]);
             }
+            Event::Died { id, killer, weapon } => {
+                let (p, death) = self.death_args(id, killer, weapon);
+                self.fire_all(m, "player_died", &[p, death]);
+            }
+            Event::Respawned(id) => {
+                let p = self.player_args(id);
+                self.fire_all(m, "player_respawned", &[p]);
+            }
             _ => {}
         }
+    }
+
+    /// `{id, name}` of a player in view (`name` is nil once they are gone).
+    fn player_args(&self, id: u32) -> Json {
+        let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
+        serde_json::json!({"id": id, "name": name})
+    }
+
+    /// What `player_died` gets: the player, and `{weapon, killer}` (no
+    /// `killer` when the game named none).
+    fn death_args(&self, id: u32, killer: Option<u32>, weapon: u64) -> (Json, Json) {
+        let mut death = serde_json::json!({"weapon": weapon});
+        if let Some(k) = killer {
+            death["killer"] = Json::from(k);
+        }
+        (self.player_args(id), death)
     }
 
     fn fire_all(&self, m: &Mod, event: &str, args: &[Json]) {
@@ -1111,32 +1501,68 @@ impl Runtime {
     fn stop(&mut self, m: &Mod, name: &str) {
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
+        self.refresh_commands();
         if name == larp_net::server::VOICE_RESOURCE {
             VOICE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             VOICE_WIDEBAND.store(false, std::sync::atomic::Ordering::Release);
         }
-        for e in r.vm.fire("resource_stopping", &[]) {
+        for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
+        // A move it asked for that has not started goes with it.
+        crate::tp::drop_asked(name);
         let mut s = self.shared.borrow_mut();
         if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
             crate::nui::unmount(name);
+        }
+        // The chat's admin tags go with it: none stays on a nameplate.
+        if name == crate::chat_ids::RESOURCE {
+            crate::nameplates::clear_tags();
         }
         if name == crate::playerblips::RESOURCE {
             s.player_blips = false;
             self.player_blips.retire(m);
         }
+        // Its map marks go with it; the next tick takes them off the map.
+        s.map_marks.remove(name);
+        // So does its hold on the respawn: the normal respawn comes.
+        crate::combat::release_hold(name);
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
+            s.race_organizers.clear();
+            s.race_organizer_words = None;
+            s.race_organizer_pressed = None;
+            s.race_organizer_states.clear();
+            s.race_menu_pressed = None;
             s.race_seat = None;
             s.race_ghost = None;
+            s.race_ghost_only = None;
             s.race_hold = None;
             s.race_respawn = None;
+            s.race_menu.clear();
+            crate::list_menu::close(m);
+            s.race_prompt = None;
+            s.race_focus = None;
+            if let Some((h, _)) = self.race_prompt.take() {
+                crate::game_prompt::delete(m, h);
+            }
+            crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
+            self.race_organizers.clear(m);
             self.race_car.clear(m);
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
+        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); }
+        // Its notices go with it: one asked for a long time (a tip held
+        // while a menu is open) would otherwise stay with nothing to end it.
+        s.game_notices.retain(|(owner, ..)| owner != name);
+        let posted: Vec<(String, &'static str)> = self.notice_ids.keys().filter(|(owner, _)| owner == name).cloned().collect();
+        for key in posted {
+            if let (Some(id), Some(kind)) = (self.notice_ids.remove(&key), crate::game_notice::kind(key.1)) {
+                crate::game_notice::clear(m, kind, id);
+            }
+        }
         s.release_input(name);
         let ks: Vec<u32> = s.panels.keys().copied().collect();
         for k in ks {
@@ -1163,13 +1589,42 @@ impl Runtime {
                 return Err("Reserved SixM system UI resource name".into());
             }
             if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
-                if let Err(e) = crate::nui::mount(&name, &page, assets) {
+                crate::nui::configure_from(&m.data_dir());
+                // Loaded into the shared browser view when first used.
+                if let Err(e) = crate::nui::register(&name, &page, assets) {
                     m.log(&format!("resources: [{name}] NUI unavailable: {e}"));
                 }
+                // Keep the page loaded (true; loads it now) or let it unload when idle (false).
+                let owner = name.clone();
+                vm.function("", "SetNuiPersistent", move |_, keep: bool| {
+                    Ok(crate::nui::set_persistent(&owner, keep).is_ok())
+                })?;
                 vm.enable_nui_callbacks()?;
                 let owner = name.clone();
                 vm.function("", "IsNuiReady", move |_, ()| {
                     Ok(crate::nui::page_ready(&owner))
+                })?;
+                // Hide a page without unloading it, so it doesn't cover the pages below it
+                // (each page is a full-window layer; only visible ones are drawn).
+                let owner = name.clone();
+                vm.function("", "SetNuiVisible", move |_, v: bool| {
+                    Ok(crate::nui::visibility(&owner, v).is_ok())
+                })?;
+                // Place the page in part of the window (fractions 0..1), on top of the others
+                // when pinned; SetNuiRect() with no numbers makes it full-window again.
+                let owner = name.clone();
+                type RectArgs = (
+                    Option<f64>,
+                    Option<f64>,
+                    Option<f64>,
+                    Option<f64>,
+                    Option<bool>,
+                );
+                vm.function("", "SetNuiRect", move |_, (l, t, w, h, pinned): RectArgs| {
+                    let Ok(rect) = crate::nui::rect_arg([l, t, w, h]) else {
+                        return Ok(false);
+                    };
+                    Ok(crate::nui::rect(&owner, rect, pinned.unwrap_or(false)).is_ok())
                 })?;
                 let owner = name.clone();
                 vm.function("", "IsNuiFocused", move |_, ()| {
@@ -1226,11 +1681,12 @@ impl Runtime {
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
+                self.refresh_commands();
             }
             Err(e) => {
-                // A script can ask for input before a later load fails.
-                // No running VM means stop() will never release its claims.
-                self.shared.borrow_mut().release_input(&name);
+                // A script can ask for input, map marks or animations before a
+                // later load fails. No running VM means stop() will never release them.
+                drop_claims(&self.shared, &name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -1251,6 +1707,9 @@ impl Runtime {
             // Where the runner's capture does not keep the input from the
             // game (the stock runner with sixm_host), this does.
             crate::game_input::set_blocked(keep);
+            if let Some(note) = crate::game_input::take_note() {
+                for line in note.lines() { m.log(line); }
+            }
             self.capturing = keep;
         }
         if keep {
@@ -1301,6 +1760,14 @@ impl Runtime {
             self.releasing.hold(std::time::Instant::now(), held_controls(m))
         };
         self.capture(m, keep);
+        let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
+        if hidden != self.pad_hidden {
+            self.pad_hidden = hidden;
+            match crate::rig::title_hook::hide(hidden) {
+                Ok(()) => m.log(&format!("input: gamepad buttons kept from the game: {hidden:#06x}")),
+                Err(e) => m.log(&format!("input: cannot keep gamepad buttons from the game: {e}")),
+            }
+        }
         HOLDING.store(self.capturing || text, std::sync::atomic::Ordering::Relaxed);
         TYPING.store(
             text && !console_open && !menu_text,
@@ -1312,7 +1779,15 @@ impl Runtime {
             m.want_text(text);
             self.texting = text;
         }
-        let typed: String = if text { m.typed().into_iter().collect() } else { String::new() };
+        // While sixm holds the input the message hook sees the typing; the
+        // host may not, with the key presses kept from everyone.
+        let ours = crate::game_input::take_typed();
+        let typed: String = if text {
+            let host: String = m.typed().into_iter().collect();
+            ours.unwrap_or(host)
+        } else {
+            String::new()
+        };
         let wheel = crate::ui::take_wheel_notches();
         if console_open {
             console::typed(m, &typed);
@@ -1363,6 +1838,25 @@ impl Runtime {
         }
     }
 
+    /// Keeps the running resources' commands for `commands()`.
+    fn refresh_commands(&self) {
+        let all = self
+            .running
+            .iter()
+            .flat_map(|(rname, r)| r.vm.commands().into_iter().map(|c| (c, rname.clone())))
+            .collect();
+        self.shared.borrow_mut().commands = all;
+    }
+
+    /// Whether a running resource has its own `/tp`: then it decides what
+    /// `/tp` does (the server's rules: to the waypoint, to a player, or an
+    /// admin moving others), and `teleport.player` does the rest.
+    fn takes_tp(&self) -> bool {
+        self.running
+            .values()
+            .any(|r| r.vm.command_info("tp").is_some())
+    }
+
     /// A command line: a client resource's command, else the server's.
     fn execute(&self, m: &Mod, line: &str) {
         let line = line.trim().trim_start_matches('/');
@@ -1374,7 +1868,7 @@ impl Runtime {
             crate::menu::open_rebinds(m,name.eq_ignore_ascii_case("rebinds"));
             return;
         }
-        if name.eq_ignore_ascii_case("tp") {
+        if name.eq_ignore_ascii_case("tp") && !self.takes_tp() {
             // Not now: the connection is locked while resources run.
             crate::tp::ask(&args.join(" "));
             return;
@@ -1451,6 +1945,14 @@ impl Runtime {
                 crate::menu::open_rebinds(&settings, false);
                 Ok(())
             })?;
+            // Who talked a moment ago, for the range map: player `id`, or
+            // this one with none. Only what the Players list already shows;
+            // someone this player muted is not lit, as there.
+            vm.function("voice", "talking", |_, id: Option<u32>| {
+                Ok(voice_running()
+                    && crate::voice::talking(id)
+                    && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
+            })?;
         }
         // The player list's microphone buttons. Who this player muted is theirs
         // to say: no other resource can read or change it.
@@ -1508,6 +2010,15 @@ impl Runtime {
                 Ok("waiting")
             })?;
         }
+        // Whether this player wants IDs by names in text chat (the settings).
+        if name == crate::chat_ids::RESOURCE {
+            vm.function("chat", "show_ids", |_, ()| Ok(crate::chat_ids::shown()))?;
+            // Admins' tags, for their nameplates.
+            vm.function("chat", "set_tags", |_, list: Table| {
+                crate::nameplates::set_tags(&list);
+                Ok(())
+            })?;
+        }
         if name == crate::playerblips::RESOURCE {
             let shared = self.shared.clone();
             let supported = crate::playerblips::supported(m);
@@ -1526,6 +2037,104 @@ impl Runtime {
                 shared.borrow_mut().race_marks = marks;
                 Ok(true)
             })?;
+            // `race.organizers(list)`: a person standing at each
+            // {x, y, z, heading, model} (a hex hash, else a raceway visitor).
+            let shared = self.shared.clone();
+            vm.function("race", "organizers", move |_, list: Table| {
+                let want = crate::race_organizers::parse(&list)?;
+                if !supported { return Ok(false); }
+                let mut sh = shared.borrow_mut();
+                // A press not yet read is the old list's number: dropped
+                // when the list changes.
+                if sh.race_organizers != want {
+                    sh.race_organizer_pressed = None;
+                    sh.race_organizer_states.clear();
+                    sh.race_menu_pressed = None;
+                }
+                sh.race_organizers = want;
+                Ok(true)
+            })?;
+            // `race.organizer_prompt(words)`: the game's own interaction on
+            // each organizer, with these words (nil takes them off). False
+            // where this build cannot make one.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_prompt", move |_, words: Option<String>| {
+                if !crate::game_interaction::supported() {
+                    return Ok(false);
+                }
+                shared.borrow_mut().race_organizer_words = words.filter(|w| !w.trim().is_empty());
+                Ok(true)
+            })?;
+            // `race.organizer_states()`: each organizer asked for, in order:
+            // "ready" (standing, with its interaction where one is asked
+            // for), "failed", or "waiting" (not made yet).
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_states", move |_, ()| Ok(shared.borrow().race_organizer_states.clone()))?;
+            // `race.organizer_pressed()`: the organizer (its place in
+            // `race.organizers`' list, from 1) whose interaction was pressed
+            // since the last call, or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_pressed", move |_, ()| Ok(shared.borrow_mut().race_organizer_pressed.take()))?;
+            // `race.menu({row, ...}, highlight)`: the game's own list menu
+            // with these rows (at most 12), the highlight from 1; nil closes
+            // it. False when this build cannot show it, or an open failed
+            // (then the caller draws its own).
+            let shared = self.shared.clone();
+            vm.function("race", "menu", move |_, (rows, hl): (Option<Vec<String>>, Option<usize>)| {
+                let mut s = shared.borrow_mut();
+                if !crate::list_menu::supported() || s.race_menu_failed {
+                    return Ok(false);
+                }
+                s.race_menu.push(match rows {
+                    Some(rows) if !rows.is_empty() && rows.len() <= crate::list_menu::MOST_ROWS => {
+                        MenuAsk::Open(rows, hl.unwrap_or(1).saturating_sub(1))
+                    }
+                    Some(_) => return Ok(false),
+                    None => MenuAsk::Close,
+                });
+                Ok(true)
+            })?;
+            // `race.focused()`: the organizer the player is focused on (its
+            // place in `race.organizers`' list, from 1), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "focused", move |_, ()| Ok(shared.borrow().race_focus))?;
+            // `race.prompt(words, button)`: the game's own prompt with these
+            // words, on its "use" button or (`"focus"`) the one that focuses
+            // on a person; nil takes it down. False where this build cannot
+            // show one.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt", move |_, (words, button): (Option<String>, Option<String>)| {
+                if !crate::game_prompt::supported() {
+                    return Ok(false);
+                }
+                let action = match button.as_deref() {
+                    None | Some("use") => crate::game_prompt::USE,
+                    Some("focus") => crate::game_prompt::FOCUS,
+                    Some(_) => return Err(mlua::Error::runtime("race.prompt: button is \"use\" or \"focus\"")),
+                };
+                shared.borrow_mut().race_prompt = Some(words.filter(|w| !w.trim().is_empty()).map(|w| (w, action)));
+                Ok(true)
+            })?;
+            // `race.prompt_pressed()`: whether the prompt's button went down
+            // since the last call.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt_pressed", move |_, ()| Ok(std::mem::take(&mut shared.borrow_mut().race_prompt_pressed)))?;
+            // `race.menu_pressed()`: the game's menu button pressed since the
+            // last call while the menu is open ("up", "down", "accept",
+            // "back"), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_pressed", move |_, ()| Ok(shared.borrow_mut().race_menu_pressed.take()))?;
+            // `race.menu_ok()`: false once an open of the game's menu failed.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_ok", move |_, ()| Ok(!shared.borrow().race_menu_failed))?;
+            // `race.menu_highlight(row)`: moves the open menu's highlight
+            // (from 1).
+            let shared = self.shared.clone();
+            vm.function("race", "menu_highlight", move |_, row: usize| {
+                let mut s = shared.borrow_mut();
+                s.race_menu.push(MenuAsk::Highlight(row.saturating_sub(1)));
+                Ok(!s.race_menu_failed)
+            })?;
             // `race.seat(object)`: put the player in that shared car (the
             // race's) once it is here; nil forgets it.
             let shared = self.shared.clone();
@@ -1538,6 +2147,16 @@ impl Runtime {
             let shared = self.shared.clone();
             vm.function("race", "ghost", move |_, on: bool| {
                 shared.borrow_mut().race_ghost = Some(on);
+                Ok(true)
+            })?;
+            // `race.ghost_only(ids)`: the race's cars (shared object ids),
+            // the only ones `race.ghost` makes ghosts; nil, any here.
+            let shared = self.shared.clone();
+            vm.function("race", "ghost_only", move |_, cars: Option<Vec<u32>>| {
+                shared.borrow_mut().race_ghost_only = Some(cars.map(|mut c| {
+                    c.truncate(64);
+                    c
+                }));
                 Ok(true)
             })?;
             // `race.hold(on)`: the race's car held still (until GO).
@@ -1568,6 +2187,59 @@ impl Runtime {
             // many of those found the car wrecked.
             let shared = self.shared.clone();
             vm.function("race", "resets", move |_, ()| Ok(shared.borrow().race_resets))?;
+            // `race.hud{progress, place, racers, ms, running?}` or nil: the
+            // race's numbers in the look of the game's race HUD. False where
+            // sixm draws no such thing: show them another way.
+            let mm = m.clone();
+            vm.function("race", "hud", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let progress: f32 = t.get::<Option<f32>>("progress")?.unwrap_or(0.0);
+                        let ms: f64 = t.get::<Option<f64>>("ms")?.unwrap_or(0.0);
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 },
+                            place: t.get::<Option<u32>>("place")?.unwrap_or(1).clamp(1, 999),
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: if ms.is_finite() { ms.clamp(0.0, 360_000_000.0) as u64 } else { 0 },
+                            running: t.get::<Option<bool>>("running")?.unwrap_or(false),
+                            at: std::time::Instant::now(),
+                            lobby: false,
+                            title: String::new(),
+                            total_ms: 0,
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
+            // `race.lobby{title, racers, ms?, total?}` or nil: before the
+            // start, a box at the top right: the race, how many racers are
+            // in, and a meter filling to the start `ms` away (of `total` the
+            // lobby is open), counting down by itself; none without `ms`.
+            let mm = m.clone();
+            vm.function("race", "lobby", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let ms: Option<f64> = t.get("ms")?;
+                        let ms = ms.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 3_600_000.0) as u64);
+                        let total: Option<f64> = t.get("total")?;
+                        let title: String = t.get::<Option<String>>("title")?.unwrap_or_default();
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: 0.0,
+                            place: 1,
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: ms.unwrap_or(0),
+                            running: ms.is_some(),
+                            at: std::time::Instant::now(),
+                            lobby: true,
+                            title: title.chars().filter(|c| !c.is_control()).take(32).collect(),
+                            total_ms: total.filter(|v| v.is_finite()).map_or(0, |v| v.clamp(0.0, 3_600_000.0) as u64),
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
             // `race.world{hour, minute, weather?, traffic?}` or nil: this
             // game's own time, weather and traffic while in a race.
             vm.function("race", "world", move |_, t: Option<Table>| {
@@ -1595,6 +2267,26 @@ impl Runtime {
             Ok(())
         })?;
 
+        map_marks(vm, &self.shared, crate::race::supported(m))?;
+        health_calls(vm, m)?;
+
+        // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
+        // notice (banner, big, tip, toast or card). True when this build has
+        // them (it is posted next frame, in place of this resource's last one
+        // of that kind); false: show it another way.
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("ui", "game_notice", move |_, (kind, title, line, seconds): (String, String, Option<String>, Option<f32>)| {
+            let k = crate::game_notice::kind(&kind).ok_or_else(|| mlua::Error::runtime("ui.game_notice: kind is banner, big, tip, toast or card"))?;
+            if !crate::game_notice::supported() {
+                return Ok(false);
+            }
+            let mut sh = shared.borrow_mut();
+            // A runaway script fills no queue.
+            if sh.game_notices.len() < 16 {
+                sh.game_notices.push((owner.clone(), k, title, line.unwrap_or_default(), seconds));
+            }
+            Ok(true)
+        })?;
         let (shared, mm, owner) = (self.shared.clone(), m.clone(), name.clone());
         vm.function("ui", "show", move |_, (surf, columns, rows): (String, u16, Table)| {
             let s = surface(&surf)?;
@@ -1743,6 +2435,13 @@ impl Runtime {
             None => Ok(Value::Nil),
         })?;
         let shared = self.shared.clone();
+        vm.function("", "commands", move |lua, ()| {
+            let list: Vec<Json> = shared.borrow().commands.iter().filter(|(c, _)| !c.restricted)
+                .map(|(c, resource)| serde_json::json!({"name": c.name, "help": c.help, "usage": c.usage, "details": c.details, "complete": c.complete, "resource": resource}))
+                .collect();
+            to_lua(lua, &Json::Array(list))
+        })?;
+        let shared = self.shared.clone();
         vm.function("", "players", move |lua, ()| {
             let s = shared.borrow();
             let mut list: Vec<Json> = Vec::new();
@@ -1760,8 +2459,11 @@ impl Runtime {
             let pos = |p: [f32; 3]| serde_json::json!({"x": p[0], "y": p[1], "z": p[2]});
             let j = match &s.me {
                 Some((me, name)) if *me == id => {
-                    let at = game::player_ped(&mm).and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
-                    Some(serde_json::json!({"id": id, "name": name, "pos": at}))
+                    let ped = game::player_ped(&mm);
+                    let at = ped.and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
+                    // Which way this player faces, for maps that turn with them.
+                    let heading = ped.and_then(|ped| crate::world::heading(&mm, ped));
+                    Some(serde_json::json!({"id": id, "name": name, "pos": at, "heading": heading}))
                 }
                 _ => s.view.as_ref().and_then(|v| {
                     v.players.get(&id).map(|p| serde_json::json!({"id": id, "name": p.name, "pos": v.states.get(&id).map(|(st, _)| pos(st.pos))}))
@@ -1783,6 +2485,9 @@ impl Runtime {
             Ok(())
         })?;
         vm.function("skin", "current", move |_, ()| Ok(crate::skin::current().map(|model| format!("{model:016x}"))))?;
+        anim_api(vm)?;
+        phone_api(vm)?;
+        text_api(vm)?;
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
@@ -1794,18 +2499,34 @@ impl Runtime {
             Value::Nil.into_lua_multi(lua)
         })?;
         // Going to a place (`crate::tp`, in stages when it is far).
+        let from = b.name.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground): (f32, f32, f32, Option<bool>)| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
             if ground == Some(true) {
-                crate::tp::ask_ground(x, y);
+                crate::tp::ask_ground(x, y, &from);
             } else {
-                crate::tp::ask_at(x, y, z);
+                crate::tp::ask_at(x, y, z, &from);
             }
             Ok(())
         })?;
         vm.function("teleport", "busy", move |_, ()| Ok(crate::tp::pending()))?;
+        // Whether this player may turn the sky camera off (`skycam off`): the
+        // waypoint resource says so for the server's admins.
+        vm.function("teleport", "sky_optional", move |_, may: bool| {
+            crate::sky_cam::allow_off(may);
+            Ok(())
+        })?;
+        // Going to a player, as `/tp <name or #id>` does: for a resource that
+        // has its own `/tp`.
+        vm.function("teleport", "player", move |_, who: String| {
+            if who.trim().is_empty() || who.len() > 200 {
+                return Err(mlua::Error::runtime("name a player"));
+            }
+            crate::tp::ask(&who);
+            Ok(())
+        })?;
         if b.name == "car-tools" {
             let shared = self.shared.clone();
             vm.function("", "car_tool", move |_, action: String| {
@@ -1815,6 +2536,19 @@ impl Runtime {
                 Ok(())
             })?;
         }
+        car_functions(vm, &self.shared, m)?;
+        // Only the server's god resource, which lets admins alone ask.
+        if b.name == crate::god::RESOURCE {
+            let shared = self.shared.clone();
+            vm.function("", "god", move |_, on: bool| {
+                shared.borrow_mut().god = Some(on);
+                crate::god::asked();
+                Ok(())
+            })?;
+            // Whether it is on as the game has done it: nil while a change
+            // is still pending (an off whose undo fails stays nil).
+            vm.function("", "god_state", move |_, ()| Ok(crate::god::state()))?;
+        }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
         vm.set("CLIENT", true)?;
@@ -1822,8 +2556,327 @@ impl Runtime {
     }
 }
 
+/// `car.repair()` and `car.flip()` for the car you drive, and `car.health()`
+/// for the car you are in. A call that cannot be done answers false and why.
+/// No request is kept, so nothing is given back when the resource stops or
+/// fails to start.
+fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
+    let act = |action: &'static str| {
+        let (shared, m) = (shared.clone(), m.clone());
+        move |_: &mlua::Lua, ()| {
+            let sh = shared.borrow();
+            Ok(
+                match crate::damage::tools::act(&m, sh.view.as_ref(), action) {
+                    Ok(()) => (true, None),
+                    Err(why) => (false, Some(why)),
+                },
+            )
+        }
+    };
+    vm.function("car", "repair", act("fix"))?;
+    vm.function("car", "flip", act("flip"))?;
+    let m = m.clone();
+    vm.function("car", "health", move |lua, ()| {
+        let Some((body, parts)) = crate::damage::tools::health(&m) else {
+            return Ok(None);
+        };
+        let t = lua.create_table()?;
+        t.set("body", body)?;
+        t.set("parts", parts)?;
+        Ok(Some(t))
+    })
+}
+
+/// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
+/// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
+/// its names. The others see it through the pose; which clips a server
+/// allows is the server's to say.
+fn anim_api(vm: &Vm) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function(
+        "anim",
+        "play",
+        move |_, (dict, clip, opts): (String, String, Option<Table>)| {
+            let how = match opts {
+                Some(t) => anim_how(&t)?,
+                None => crate::anim::How::default(),
+            };
+            crate::anim::request(&owner, &dict, &clip, how).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        },
+    )?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "stop", move |_, blend: Option<f32>| {
+        Ok(crate::anim::request_stop(&owner, blend.unwrap_or(1.)))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "playing", move |_, ()| {
+        Ok(crate::anim::playing_for(&owner))
+    })
+}
+
+/// `anim.play`'s options: `mode` "loop" (default) or "once", `duration` in
+/// whole ms, `cancel_on_move`.
+fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
+    let bad = |what: &str| mlua::Error::runtime(what.to_owned());
+    let once = match t.get::<Value>("mode")? {
+        Value::Nil => false,
+        Value::String(s) if s.to_str()? == "loop" => false,
+        Value::String(s) if s.to_str()? == "once" => true,
+        _ => return Err(bad("mode: \"loop\" or \"once\"")),
+    };
+    let duration = match t.get::<Value>("duration")? {
+        Value::Nil => None,
+        Value::Integer(ms) => Some(u32::try_from(ms).map_err(|_| bad("duration: 1 to 600000 ms"))?),
+        Value::Number(ms) if ms.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(&ms) => {
+            Some(ms as u32)
+        }
+        _ => return Err(bad("duration: whole ms, 1 to 600000")),
+    };
+    let cancel_on_move = match t.get::<Value>("cancel_on_move")? {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        _ => return Err(bad("cancel_on_move: true or false")),
+    };
+    let prop = match t.get::<Value>("prop")? {
+        Value::Nil => None,
+        Value::Table(p) => {
+            let model: String = p
+                .get("model")
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let model = u64::from_str_radix(model.trim_start_matches("0x"), 16)
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let bone: i64 = p.get("bone").map_err(|_| bad("prop.bone: a bone number"))?;
+            let bone = u16::try_from(bone).map_err(|_| bad("prop.bone: 0 to 4095"))?;
+            Some(larp_net::proto::Prop {
+                model,
+                bone,
+                offset: None,
+                rotation: None,
+            })
+        }
+        _ => return Err(bad("prop: {model = hex, bone = number}")),
+    };
+    Ok(crate::anim::How {
+        duration,
+        once,
+        cancel_on_move,
+        prop,
+    })
+}
+
+/// `phone.available()`, `phone.take(app, on)` and `phone.events()`: the
+/// game's own phone. A resource takes a stock app (its tile id as 8 hex
+/// digits): launching it opens nothing in the game and comes to the
+/// resource as a `taken` event, so it can show its own app in its place.
+/// Purely local; what an app does is still the server's to decide.
+fn phone_api(vm: &Vm) -> Result<(), String> {
+    vm.function("phone", "available", |_, ()| Ok(crate::game_phone::available()))?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "take", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app)
+            .ok_or_else(|| mlua::Error::runtime("app: the tile id as 8 hex digits"))?;
+        crate::game_phone::take(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    // An app of the resource's in the game phone's home grid: `name` its key,
+    // `words` the tile's name, `icon` a stock app whose icon it shows. Its
+    // launch comes as a `taken` event with the returned id. With `screen` (a
+    // stock app's id) the tile opens that app's screen instead: its rows come
+    // as `row`/`select` events of the returned id, and `phone.screen_texts`
+    // gives it its words while it is open.
+    let owner = vm.name().to_owned();
+    vm.function(
+        "phone",
+        "app_add",
+        move |_, (name, words, icon, screen): (String, String, Option<String>, Option<String>)| {
+            let stock = |v: Option<String>, what: &str| match v {
+                Some(i) => crate::game_phone::parse_app(&i)
+                    .filter(|a| crate::game_phone::known_stock(*a))
+                    .ok_or_else(|| mlua::Error::runtime(format!("{what}: a stock app's id as 8 hex digits"))),
+                None => Ok(0),
+            };
+            let screen = stock(screen, "screen")?;
+            let icon = match stock(icon, "icon")? {
+                0 => screen,
+                i => i,
+            };
+            crate::game_home::app_add(&owner, &name, &words, icon, false, screen)
+                .map(|id| format!("{id:08x}"))
+                .map_err(mlua::Error::runtime)
+        },
+    )?;
+    // A picture from a PNG the resource sent as base64 text (bundles carry
+    // text): its key, for `phone.app_icon`. Local to this game only.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "picture", move |_, (name, data): (String, String)| {
+        use base64::Engine as _;
+        if data.len() > 1_400_000 {
+            return Err(mlua::Error::runtime("picture: at most 1 MB of PNG"));
+        }
+        let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(clean.as_bytes())
+            .map_err(|e| mlua::Error::runtime(format!("picture: not base64: {e}")))?;
+        crate::game_picture::load(&owner, &name, &bytes)
+            .map(|key| format!("{key:016x}"))
+            .map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "app_icon", move |_, (name, key): (String, String)| {
+        let key = u64::from_str_radix(key.trim_start_matches("0x"), 16)
+            .ok()
+            .filter(|k| *k != 0)
+            .ok_or_else(|| mlua::Error::runtime("key: a picture's key from phone.picture"))?;
+        crate::game_home::app_icon(&owner, &name, key).map_err(mlua::Error::runtime)
+    })?;
+    // A picture of the borrowed screen (the title's key) shown as one of ours
+    // (a key from phone.picture) while the app is open; nil: the title's again.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_picture", move |_, (name, from, to): (String, String, Option<String>)| {
+        let key = |k: &str| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok().filter(|k| *k != 0);
+        let from = key(&from).ok_or_else(|| mlua::Error::runtime("from: the screen's picture key, 16 hex digits"))?;
+        let to = match to {
+            Some(t) => key(&t).ok_or_else(|| mlua::Error::runtime("to: a picture's key from phone.picture"))?,
+            None => 0,
+        };
+        crate::game_home::screen_picture(&owner, &name, from, to).map_err(mlua::Error::runtime)
+    })?;
+    // The albums an app borrowing the Gallery shows, and nothing else: a list
+    // of { title = words, cover = key?, photos = { key, ... } } (keys from
+    // phone.picture; no cover: the first photo).
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_gallery", move |_, (name, albums): (String, mlua::Table)| {
+        let key = |k: &str| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok().filter(|k| *k != 0);
+        let mut list = Vec::new();
+        for album in albums.sequence_values::<mlua::Table>() {
+            let album = album?;
+            let title: String = album.get("title")?;
+            let cover = match album.get::<Option<String>>("cover")? {
+                Some(c) => key(&c).ok_or_else(|| mlua::Error::runtime("cover: a picture's key from phone.picture"))?,
+                None => 0,
+            };
+            let mut photos = Vec::new();
+            if let Some(t) = album.get::<Option<mlua::Table>>("photos")? {
+                for p in t.sequence_values::<String>() {
+                    photos.push(key(&p?).ok_or_else(|| mlua::Error::runtime("photos: keys from phone.picture"))?);
+                }
+            }
+            list.push((title, cover, photos));
+        }
+        crate::game_home::screen_gallery(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    // Extra rows (0 to 2) the app's borrowed Settings screen shows.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_rows", move |_, (name, extra): (String, u8)| {
+        crate::game_home::screen_rows(&owner, &name, extra).map_err(mlua::Error::runtime)
+    })?;
+    // The rows of an app's list page (its row 1 opens it): up to 11 words,
+    // an empty table for no list.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_list", move |_, (name, rows): (String, mlua::Table)| {
+        let mut list = Vec::new();
+        for words in rows.sequence_values::<String>() {
+            let words = words?;
+            if words.len() > 256 {
+                return Err(mlua::Error::runtime("rows: at most 256 bytes each"));
+            }
+            list.push(words);
+        }
+        crate::game_home::screen_list(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    // The words an app's borrowed screen shows while it is open: a table of
+    // label (8 hex digits or a name) = words.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "screen_texts", move |_, (name, texts): (String, mlua::Table)| {
+        let mut list = Vec::new();
+        for pair in texts.pairs::<String, String>() {
+            let (label, words) = pair?;
+            let label = crate::game_text::parse_label(&label).ok_or_else(|| mlua::Error::runtime("label: 8 hex digits or a label name"))?;
+            if words.len() > 256 {
+                return Err(mlua::Error::runtime("words: at most 256 bytes"));
+            }
+            list.push((label, words));
+        }
+        crate::game_home::screen_texts(&owner, &name, list).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "app_remove", move |_, name: String| Ok(crate::game_home::app_remove(&owner, &name)))?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "hide", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app)
+            .filter(|a| crate::game_phone::known_stock(*a))
+            .ok_or_else(|| mlua::Error::runtime("app: a stock app's id as 8 hex digits"))?;
+        crate::game_home::hide(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    // The choices made in `app` (a stock app id or one of the resource's
+    // own tiles' ids) stop reaching the game and come as `select` events.
+    let owner = vm.name().to_owned();
+    vm.function("phone", "capture", move |_, (app, on): (String, Option<bool>)| {
+        let app = crate::game_phone::parse_app(&app).ok_or_else(|| mlua::Error::runtime("app: 8 hex digits"))?;
+        crate::game_phone::capture(&owner, app, on.unwrap_or(true)).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("phone", "events", move |lua, ()| {
+        let list = lua.create_table()?;
+        for (i, e) in crate::game_phone::events_for(&owner).into_iter().enumerate() {
+            let t = lua.create_table()?;
+            t.set("kind", e.kind.name())?;
+            t.set("app", format!("{:08x}", e.app))?;
+            t.set("index", e.raw[1])?;
+            t.set("id", format!("{:08x}", e.raw[2]))?;
+            t.set("list", e.list)?;
+            list.set(i + 1, t)?;
+        }
+        Ok(list)
+    })
+}
+
+/// `text.set(label, words)`, `text.clear(label)` and `text.get(label)`: the
+/// game's own texts with other words (an app's name in the game's phone, the
+/// rows of a screen it borrows). A label is 8 hex digits or its name. Each
+/// label is one resource's at a time; all go back when it stops. Local only.
+fn text_api(vm: &Vm) -> Result<(), String> {
+    let bad = || mlua::Error::runtime("label: 8 hex digits or a label name");
+    let owner = vm.name().to_owned();
+    vm.function("text", "set", move |_, (label, words): (String, String)| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        crate::game_text::set(&owner, label, &words).map_err(mlua::Error::runtime)
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("text", "clear", move |_, label: String| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        Ok(crate::game_text::clear(&owner, label))
+    })?;
+    vm.function("text", "get", move |_, label: String| {
+        let label = crate::game_text::parse_label(&label).ok_or_else(bad)?;
+        Ok(crate::game_text::get(label))
+    })?;
+    vm.function("text", "label", |_, words: String| {
+        crate::game_text::label(&words).map(|h| format!("{h:08x}")).map_err(mlua::Error::runtime)
+    })?;
+    vm.function("text", "hash", |_, name: String| {
+        Ok(crate::game_text::parse_label(&name).map(|h| format!("{h:08x}")))
+    })
+}
+
+#[cfg(test)]
+mod car_tests;
+
 #[cfg(test)]
 mod input_tests {
+    #[test]
+    fn the_games_menu_counts_no_key_another_resource_holds() {
+        let mut s = super::Shared::default();
+        assert!(!s.others_hold("race"));
+        s.capture.insert("race".into(), super::Claim::default());
+        assert!(!s.others_hold("race"), "its own hold is no one else's");
+        s.capture.insert("pedpicker".into(), super::Claim::default());
+        assert!(s.others_hold("race"), "a panel over the menu has the keys");
+        s.capture.clear();
+        s.text.insert("chat".into(), super::Claim::default());
+        assert!(s.others_hold("race"));
+    }
+
     #[test]
     fn movement_never_crosses_lives_or_connections() {
         let mut rt = super::Runtime::default();
@@ -1839,13 +2892,29 @@ mod input_tests {
         }
         rt.intent = arm(); rt.check_intent(Some(ped));
         rt.movement(event());
-        let (id,stamp,anchors) = rt.visit.take().unwrap();
+        let (id,stamp,anchors,slot) = rt.visit.take().unwrap();
+        assert_eq!(slot, None);
         assert_eq!((id,stamp),(7,1));
         assert!(anchors.contains(&Some((0,9))) && !anchors.contains(&Some((0,8))));
         rt.movement(event()); assert!(rt.visit.is_none());
         rt.intent = Some((7,String::new(),std::time::Instant::now(),ped));
         let mut go = event(); go[0] = "goto".into(); go[1] = "".into();
-        rt.movement(go); assert_eq!(rt.visit.take(),Some((7,1,anchors)));
+        rt.movement(go); assert_eq!(rt.visit.take(),Some((7,1,anchors,None)));
+        // An admin's move needs no intent here; a visit or invitation still does.
+        let mut summon = event();
+        summon[0] = "summon".into();
+        summon[1] = "".into();
+        rt.movement(summon.clone());
+        assert_eq!(rt.visit.take(), Some((7, 1, anchors, None)));
+        let mut go = event();
+        go[0] = "goto".into();
+        go[1] = "".into();
+        rt.movement(go);
+        rt.movement(event());
+        assert!(rt.visit.is_none());
+        summon[1] = "42".into();
+        rt.movement(summon);
+        assert!(rt.visit.is_none());
     }
 
     #[test]
@@ -1872,9 +2941,10 @@ mod input_tests {
     }
 
     use super::{
-        Change, Json, Limits, Rc, RefCell, Shared, Vm, from_page, input_claims, run_started,
+        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, Rc, RefCell, Shared, Vm, from_page,
+        health_amount, input_claims, map_marks, revive_point, run_started,
     };
-    use larp_mod_api::{Panel, Surface, Tone};
+    use larp_mod_api::{Panel, Surface, Tone, Vector3};
 
     #[test]
     fn newest_editor_owns_enter_even_when_read_last() {
@@ -1933,6 +3003,20 @@ mod input_tests {
     }
 
     #[test]
+    fn a_clip_asked_for_while_stopping_or_before_a_failed_start_goes() {
+        let _turn = crate::anim::OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (vm, shared) = editor();
+        super::anim_api(&vm).unwrap();
+        vm.load("handlers", r#"on("resource_stopping", function() anim.play("dict", "clip") end)"#).unwrap();
+        assert!(super::end_scripts(&vm, "editor").is_empty());
+        assert!(!crate::anim::playing_for("editor"), "asked while stopping, after the release");
+        vm.load("loading", r#"anim.play("dict", "clip")"#).unwrap();
+        assert!(crate::anim::playing_for("editor"));
+        super::drop_claims(&shared, "editor");
+        assert!(!crate::anim::playing_for("editor"), "a start that failed leaves no clip");
+    }
+
+    #[test]
     fn failed_start_rolls_back_before_the_next_sibling() {
         let (vm, shared) = editor();
         shared.borrow_mut().capture.insert("menu".into(), Default::default());
@@ -1948,6 +3032,198 @@ mod input_tests {
         assert!(s.capture.contains_key("menu"));
         assert!(!s.capture.contains_key("editor"));
         assert!(s.text.contains_key("editor"));
+    }
+
+    #[test]
+    fn a_failed_start_takes_its_map_marks_off() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, true).unwrap();
+        let other = crate::race::mark(5.0, 6.0, 7.0, "after", Some("Stop")).unwrap();
+        shared
+            .borrow_mut()
+            .map_marks
+            .insert("bus".into(), vec![other]);
+        // The first script puts a mark up; a later one fails to load.
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next", label="Pickup"}}))"#,
+        )
+        .unwrap();
+        assert!(vm.load("second", "error('bad')").is_err());
+        assert!(shared.borrow().map_marks.contains_key("taxi"));
+        shared.borrow_mut().release_failed_start("taxi");
+        let s = shared.borrow();
+        assert!(!s.map_marks.contains_key("taxi"));
+        // Another resource's marks stay.
+        let left = crate::race::merged(&s.map_marks);
+        assert_eq!(
+            left.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["Stop"]
+        );
+    }
+
+    #[test]
+    fn health_set_takes_whole_finite_numbers_in_range() {
+        assert_eq!(health_amount(0.0), Ok(0));
+        assert_eq!(health_amount(150.4), Ok(150));
+        // Only 0 kills: a small number above 0 is at least 1.
+        assert_eq!(health_amount(0.4), Ok(1));
+        assert_eq!(health_amount(f64::MIN_POSITIVE), Ok(1));
+        assert_eq!(health_amount(1.4), Ok(1));
+        assert_eq!(health_amount(HEALTH_LIMIT), Ok(100_000));
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.5];
+        for v in bad.into_iter().chain([HEALTH_LIMIT + 1.0, 1e300]) {
+            assert!(health_amount(v).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn health_revive_takes_a_whole_point_or_none() {
+        assert_eq!(revive_point(None, None, None), Ok(None));
+        assert_eq!(
+            revive_point(Some(1.0), Some(-2.5), Some(3.0)),
+            Ok(Some(Vector3::new(1.0, -2.5, 3.0)))
+        );
+        // Part of a point is a mistake, not a guess.
+        assert!(revive_point(Some(1.0), None, None).is_err());
+        assert!(revive_point(Some(1.0), Some(2.0), None).is_err());
+        assert!(revive_point(None, Some(2.0), Some(3.0)).is_err());
+        let bad = [f64::NAN, f64::INFINITY, REVIVE_RANGE + 1.0, -REVIVE_RANGE - 1.0];
+        for v in bad {
+            for at in [(v, 0.0, 0.0), (0.0, v, 0.0), (0.0, 0.0, v)] {
+                let point = revive_point(Some(at.0), Some(at.1), Some(at.2));
+                assert!(point.is_err(), "{at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 1 };
+        let mut shared = Shared::default();
+        crate::combat::hold_for_test("health-test-taxi", ped);
+        crate::combat::hold_for_test("health-test-bus", ped);
+        assert!(crate::combat::holding("health-test-taxi"));
+        shared.release_failed_start("health-test-taxi");
+        assert!(!crate::combat::holding("health-test-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-test-bus"));
+        crate::combat::release_hold("health-test-bus");
+        assert!(!crate::combat::holding("health-test-bus"));
+    }
+
+    /// A host that answers nothing: enough for `Runtime::stop`, which only
+    /// asks the game to take down what a resource showed.
+    mod bare_host {
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
+        use std::ffi::{c_char, c_void};
+
+        extern "C" fn invoke(_: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
+            false
+        }
+        extern "C" fn log(_: *const c_char, _: *const c_char) {}
+        extern "C" fn register(_: TickFn, _: *mut c_void) {}
+        extern "C" fn key(_: u32) -> bool {
+            false
+        }
+        extern "C" fn exists(_: u64) -> bool {
+            false
+        }
+        extern "C" fn ticks() -> u64 {
+            0
+        }
+        extern "C" fn command(_: *const c_char, _: CommandFn, _: *mut c_void) {}
+        extern "C" fn reply(_: *const c_char) {}
+        extern "C" fn panel(_: u32, _: u16, _: *const RawRow, _: u32) -> bool {
+            false
+        }
+        extern "C" fn hide(_: u32) {}
+        extern "C" fn notify(_: *const c_char, _: u32) {}
+        extern "C" fn toggle(_: bool) {}
+        extern "C" fn pad(_: *mut RawPad) -> bool {
+            false
+        }
+        extern "C" fn data() -> *const c_char {
+            c"".as_ptr()
+        }
+        extern "C" fn seconds() -> f64 {
+            0.0
+        }
+        extern "C" fn script(_: ScriptStartFn, _: *mut c_void) {}
+        extern "C" fn typed(_: *mut u32, _: u32) -> u32 {
+            0
+        }
+        pub static API: Api = Api {
+            size: std::mem::size_of::<Api>() as u32,
+            version: VERSION,
+            log,
+            on_tick: register,
+            invoke,
+            key_pressed: key,
+            key_down: key,
+            native_exists: exists,
+            tick_count: ticks,
+            on_command: command,
+            reply,
+            show_panel: panel,
+            hide_panel: hide,
+            notify,
+            capture_input: toggle,
+            pad,
+            pad_pressed: key,
+            data_dir: data,
+            on_unload: register,
+            seconds,
+            on_script_start: script,
+            bare_content: toggle,
+            want_text: toggle,
+            typed,
+        };
+    }
+
+    #[test]
+    fn stopping_a_resource_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 2 };
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-hold-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        for name in ["health-stop-taxi", "health-stop-bus"] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(
+                name.into(),
+                Running {
+                    vm,
+                    hash: "same".into(),
+                },
+            );
+            crate::combat::hold_for_test(name, ped);
+        }
+        assert!(crate::combat::holding("health-stop-taxi"));
+        rt.stop(&m, "health-stop-taxi");
+        assert!(!rt.running.contains_key("health-stop-taxi"));
+        assert!(!crate::combat::holding("health-stop-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-stop-bus"));
+        rt.stop(&m, "health-stop-bus");
+        assert!(!crate::combat::holding("health-stop-bus"));
+    }
+
+    #[test]
+    fn map_marks_without_the_natives_keep_nothing() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, false).unwrap();
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next"}}) == false)"#,
+        )
+        .unwrap();
+        assert!(shared.borrow().map_marks.is_empty());
     }
 
     #[test]
@@ -2080,6 +3356,20 @@ mod input_tests {
         assert!(s.holds_input(), "the other menu still holds the keys");
         s.release_input("menu");
         assert!(!s.holds_input());
+    }
+
+    /// `input.hide_pad` keeps buttons per resource until given back or the
+    /// resource stops; an unknown name raises.
+    #[test]
+    fn hidden_pad_buttons_are_the_resources_until_it_stops() {
+        let (vm, shared) = editor();
+        vm.load("hide", "input.hide_pad('up', true); input.hide_pad('A', true)").unwrap();
+        assert_eq!(shared.borrow().pad_hidden.get("editor"), Some(&(0x0040 | 0x0004)));
+        vm.load("give", "input.hide_pad('a', false)").unwrap();
+        assert_eq!(shared.borrow().pad_hidden.get("editor"), Some(&0x0040));
+        assert!(vm.load("bad", "input.hide_pad('menu', true)").is_err());
+        shared.borrow_mut().release_input("editor");
+        assert!(shared.borrow().pad_hidden.is_empty());
     }
 
     /// A panel of `text`, as the chat (its lines or box) or the spawn menu
@@ -2246,4 +3536,23 @@ fn only_the_oldest_bundles_go_when_they_take_too_much() {
     assert!(written.exists() && !new.exists());
     assert!(others.iter().all(|p| p.exists()), "nothing else is touched");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_group_spot_is_a_slot_and_a_centre() {
+    assert_eq!(group_spot("5 1.5 -20 3.25"), Some((5, [1.5, -20.0, 3.25])));
+    assert_eq!(group_spot("249 0 0 0"), Some((249, [0.; 3])));
+    for bad in ["", "5", "250 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
+        assert_eq!(group_spot(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_death_tells_the_player_and_the_killer_only_when_named() {
+    let rt = Runtime::default();
+    let (p, death) = rt.death_args(4, Some(9), 7);
+    assert_eq!((p, death), (serde_json::json!({"id": 4, "name": null}), serde_json::json!({"weapon": 7, "killer": 9})));
+    let (_, death) = rt.death_args(4, None, 0);
+    assert_eq!(death, serde_json::json!({"weapon": 0}));
+    assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
 }

@@ -246,6 +246,21 @@ The console itself can always run everything.
 | `restart`, `restart now`, `restart cancel` | restart the whole server after telling everyone (30 s, or `restart 5m`), on the latest release if it is newer ([how](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md#restart-from-the-console)) |
 | anything else | a resource's command, as the console: `say hello` (the chat's) |
 
+### Optional local dashboard
+
+If you prefer a browser, [SixAdmin](https://github.com/rpScripts/SixAdmin#run)
+is a separate community tool. It starts the stock server,
+reads its console output and sends commands to manage players and resources.
+Stop any running copy first. Don't run it alongside another process manager
+for the same server.
+
+Keep the panel on the host computer. Treat operator access like access to
+the server console. Even with a limited command set, an operator can stop
+the server or ban players. Use a [viewer or moderator login](https://github.com/rpScripts/SixAdmin#team-access)
+for narrower access. Panel roles are separate from in-game admin rights.
+The panel's restart button runs the same executable again, without
+the update check that the server's own `restart` command performs.
+
 ## 7. Your own resources
 
 A resource is a folder in `resources/`: a small `resource.toml` and Luau
@@ -283,17 +298,31 @@ another version is refused with the reason: "your sixm is older ... update
 sixm", or "this server runs an older sixm ... it needs updating". The list
 shows a server of another version as such.
 
-Within that protocol, `min_build` defaults to the build shipped with the
-server. Leave it out to follow updates, set it lower to welcome older games,
-or set `min_build = 0` to turn this check off. Higher settings are capped at
-the server's build.
+Within that protocol, everyone plays on the server's own build
+(`same_build`, on by default). A game on another build, newer or older, is
+turned away with "This server runs SixM build …, yours is …". It then gets
+the server's build by itself, tells the player what it is doing, and joins
+again. That takes about a minute. The game stays on that build while it plays
+on your server, and goes back to the latest release when it joins a server
+that takes any build. A player who turned updates off is told why they can't
+join. Startup prints the rule in force as a `builds:` line.
 
-By default `old_builds = "warn"` lets older games in with one private update
-message (F9, also in chat if running). Set `old_builds = "refuse"` to show
-the same advice and turn them away before loading anything. Set these before
-`[list]`, or use `--min-build` and `--old-builds`. Missing builds count as
-old, including tools; `sixm-server bot` reports its own release. Builds are
-self-reported, not proof of who is joining.
+So after you update the server, players follow at their next join. And if a
+new release is out before you have updated, players come down to your build
+instead of being locked out. A game never goes back further than build 193,
+the first one that can do this.
+
+To let other builds in, set `same_build = false`, or choose the oldest build
+you welcome with `min_build` (that turns `same_build` off unless you set it
+too). `min_build` defaults to the build shipped with the server; set it lower
+to welcome older games, or to 0 to turn the build check off. Higher settings
+are capped at the server's build. `old_builds = "warn"` then lets older games
+in with one private update message (F9, also in chat if running), and
+`old_builds = "refuse"` shows the same advice and turns them away before
+loading anything. Set these before `[list]`, or use `--same-build`,
+`--min-build` and `--old-builds`. Missing builds count as another build, or
+as old, including tools; `sixm-server bot` reports its own release. Builds
+are self-reported, not proof of who is joining.
 
 Building a release? Raise `larp_net::BUILD` with the mod's `update::BUILD`.
 The mod tests fail if the numbers differ.
@@ -349,6 +378,49 @@ server with "Permission denied": `sudo chown -R 10001:10001 apps/sixm-server/doc
 `restart` downloads newer builds into `data/server-update/`. The entrypoint
 runs one only when it is newer than the image's own build and starts.
 Delete that folder to go back to the image's build.
+
+## 10. On Linux, without Docker (systemd)
+
+`apps/sixm-server/systemd/sixm-server@.service` runs one server per folder
+under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
+`/srv/sixm/one`. Releases hold the Windows program only, so build the server
+from this repository first (as part 9 does in Docker). On the machine:
+
+```
+sudo apt-get update && sudo apt-get install -y build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. ~/.cargo/env
+git clone https://github.com/traidy2222/sixm && cd sixm
+cargo build --locked --release -p sixm-server
+```
+
+Then, still in `sixm`:
+
+```
+sudo useradd --system --user-group --home-dir /srv/sixm --shell /usr/sbin/nologin sixm
+sudo install -d -o sixm -g sixm /srv/sixm/one
+sudo install -o sixm -g sixm -m 755 target/release/sixm-server /srv/sixm/one/
+sudo cp apps/sixm-server/systemd/sixm-server@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sixm-server@one
+```
+
+The first start writes `server.toml`, `admins.txt` and the resources. Change
+`who` and the `[list]` part in `/srv/sixm/one/server.toml` as in part 9, then
+`sudo systemctl restart sixm-server@one`. For a second server, a second
+folder (`/srv/sixm/two`: the two `install` lines and `enable --now
+sixm-server@two`) with its own UDP port in `bind`. Each start runs
+`sixm-server init`, which only writes missing files.
+
+| | |
+|---|---|
+| `journalctl -u sixm-server@one -f` | what it says |
+| `sudo systemctl restart sixm-server@one` | restart it; `systemctl stop` and `restart` stop it cleanly, off the list first |
+| `sudo systemctl disable --now sixm-server@one` | stop it, also after a reboot |
+| in `sixm`: `git pull`, the `cargo build` line, `sudo systemctl stop sixm-server@one`, the `install ... target/release/sixm-server` line, `sudo systemctl start sixm-server@one` | update it |
+
+A service has no console: add admins in `admins.txt` (part 5) and restart.
+Run the program in a terminal instead when you need the console.
 
 ## Troubleshooting
 

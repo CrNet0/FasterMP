@@ -166,6 +166,32 @@ impl WeatherSegment {
     pub fn dominant(self) -> u32 { if self.fraction() < 0.5 { self.from } else { self.to } }
 }
 
+/// A finite fraction, including both endpoints. Private so Eq excludes NaN.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Density(f64);
+
+impl Eq for Density {}
+
+impl TryFrom<f64> for Density {
+    type Error = &'static str;
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if (0.0..=1.0).contains(&value) { Ok(Self(value)) }
+        else { Err("expected a number from 0 to 1") }
+    }
+}
+
+impl std::str::FromStr for Density {
+    type Err = &'static str;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::try_from(text.parse::<f64>().map_err(|_| "expected a number from 0 to 1")?)
+    }
+}
+
+impl Density {
+    pub fn value(self) -> f64 { self.0 }
+}
+
 /// The world every player shares, set by the server: the time of day (its
 /// clock runs on, `ms_per_minute` real milliseconds a game minute), the
 /// weather and whether the game's own people and traffic are about.
@@ -181,11 +207,15 @@ pub struct World {
     pub ambient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_segment: Option<WeatherSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<Density>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people: Option<Density>,
 }
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, weather_segment: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, weather_segment: None, traffic: None, people: None }
     }
 }
 
@@ -291,6 +321,9 @@ impl Impact {
 /// leaves or goes far from it, or to a player close to it who asks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetObject {
+    /// Relative request, not a real pose until the first owner publishes one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_place: bool,
     pub id: u32,
     pub owner: u32,
     pub kind: ObjectKind,
@@ -505,6 +538,7 @@ impl NetObject {
 
     pub(crate) fn assign_owner(&mut self, next: u32) {
         if self.owner != next {
+            self.auto_place = false;
             self.owner = next;
             self.owner_epoch = self.owner_epoch.wrapping_add(1);
             self.paint_epoch = self.paint_epoch.map(|v| v.wrapping_add(1).max(1));
@@ -687,7 +721,9 @@ pub enum ClientMsg {
     Died { killer: Option<u32>, weapon: u64 },
     Respawned,
     /// Make a shared object here, ours.
-    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32 },
+    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_place: bool },
     /// Share an entity our game has already (an NPC of ours): it becomes a
     /// shared object, ours, whose [`NetObject::tag`] is `tag` (ours to
     /// pick, to know it when it comes back).
@@ -741,6 +777,10 @@ pub enum ServerMsg {
         // Never accept the earlier Hat/Bottle "things" flag as this schema.
         #[serde(rename="held_v2", default, skip_serializing_if="Option::is_none")]
         things: Option<bool>,
+        /// The server's build, when it lets in only games on that build
+        /// ([`crate::same_build`]). A game stays on it while it plays here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same_build: Option<u32>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -878,6 +918,9 @@ pub struct PlayerState {
     /// sender carries the `"VL01"` extension (including all-off), `None` on foot or
     /// from an older build that omits it.
     pub lights: Option<VehicleLights>,
+    /// The armour the game says the player wears (its own number, 0 when none),
+    /// in the `"AR01"` extension, last; `None` from an older build.
+    pub armour: Option<f32>,
 }
 
 /// Maximum emergency siren level (`0..=5`).
@@ -958,6 +1001,7 @@ impl Default for PlayerState {
             doors: 0,
             driver_inputs: None,
             lights: None,
+            armour: None,
         }
     }
 }
@@ -1224,6 +1268,7 @@ impl Datagram {
                 STATE_LEN + 8 * usize::from(parent)
                     + 8 * usize::from(s.driver_inputs.is_some() && s.vehicle != 0)
                     + 6 * usize::from(s.lights.is_some())
+                    + 8 * usize::from(s.armour.is_some())
             }
         };
         let mut b = Vec::with_capacity(capacity);
@@ -1271,6 +1316,12 @@ impl Datagram {
                     b.push(lights.flags);
                     b.push(lights.siren);
                 }
+                // Last: a reader that stops at a tag it does not know has
+                // read every older extension by then.
+                if let Some(armour) = s.armour {
+                    b.extend_from_slice(b"AR01");
+                    b.extend_from_slice(&armour.to_le_bytes());
+                }
             }
             Datagram::Echo { nonce, sent_micros } => {
                 b.push(ECHO);
@@ -1295,6 +1346,7 @@ impl Datagram {
                 let mut seat_parent = 0;
                 let mut driver_inputs = None;
                 let mut lights = None;
+                let mut armour = None;
                 let mut tail = &b[STATE_LEN..];
                 while tail.len() >= 4 {
                     match &tail[..4] {
@@ -1321,6 +1373,18 @@ impl Datagram {
                             lights = Some(VehicleLights { flags: tail[4], siren: tail[5] }.sanitized());
                             tail = &tail[6..];
                         }
+                        b"AR01" => {
+                            if tail.len() < 8 {
+                                return None;
+                            }
+                            let value = f32::from_le_bytes(tail[4..8].try_into().ok()?);
+                            armour = Some(if value.is_finite() {
+                                value.max(0.0)
+                            } else {
+                                0.0
+                            });
+                            tail = &tail[8..];
+                        }
                         _ => break,
                     }
                 }
@@ -1344,6 +1408,7 @@ impl Datagram {
                     seat_parent,
                     driver_inputs,
                     lights,
+                    armour,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -1592,6 +1657,7 @@ mod tests {
                 seat_parent: 0,
                 driver_inputs: None,
                 lights: None,
+                armour: None,
             },
         };
         assert_eq!(Datagram::decode(&s.encode()), Some(s));
@@ -1650,6 +1716,7 @@ mod tests {
                     } else { 0 },
                     driver_inputs: None,
                     lights: None,
+                    armour: None,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -1799,6 +1866,99 @@ mod tests {
     }
 
     #[test]
+    fn armour_round_trips_last_and_old_readers_ignore_it() {
+        let lights = VehicleLights {
+            flags: light_flags::HEADLIGHTS,
+            siren: 0,
+        };
+        let s = PlayerState {
+            vehicle: 17,
+            seat_parent: 84,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            health: 150,
+            driver_inputs: Some(DriverInputs {
+                steer: 1.0,
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: false,
+            }),
+            lights: Some(lights),
+            armour: Some(42.5),
+            ..Default::default()
+        };
+        let msg = Datagram::State { from: 3, state: s };
+        let bytes = msg.encode();
+        assert_eq!(bytes.len(), STATE_LEN + 8 + 8 + 6 + 8);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"AR01");
+        assert_eq!(Datagram::decode(&bytes), Some(msg));
+        // A reader from before AR01 stops at it, with every older extension read.
+        assert_eq!(
+            decode_e464495(&bytes[..bytes.len() - 8]),
+            decode_e464495(&bytes),
+        );
+        let Some(Datagram::State { state: old, .. }) = Datagram::decode(&bytes[..bytes.len() - 8])
+        else {
+            panic!("without AR01")
+        };
+        assert_eq!(old, PlayerState { armour: None, ..s });
+        // On foot: AR01 alone after the fixed part.
+        let foot = PlayerState {
+            armour: Some(0.0),
+            health: 200,
+            ..Default::default()
+        };
+        let foot_bytes = Datagram::State {
+            from: 4,
+            state: foot,
+        }
+        .encode();
+        assert_eq!(&foot_bytes[STATE_LEN..], b"AR01\x00\x00\x00\x00");
+        assert_eq!(
+            Datagram::decode(&foot_bytes),
+            Some(Datagram::State {
+                from: 4,
+                state: foot
+            })
+        );
+        assert_eq!(
+            decode_e464495(&foot_bytes),
+            Some(Datagram::State {
+                from: 4,
+                state: PlayerState {
+                    armour: None,
+                    ..foot
+                }
+            }),
+        );
+        // An older sender: no armour known.
+        let none = Datagram::State {
+            from: 4,
+            state: PlayerState {
+                armour: None,
+                ..foot
+            },
+        }
+        .encode();
+        assert_eq!(none.len(), STATE_LEN);
+        // A cut short AR01 is refused; a bad number is no armour.
+        assert_eq!(Datagram::decode(&foot_bytes[..STATE_LEN + 7]), None);
+        let mut bad = foot_bytes.clone();
+        bad[STATE_LEN + 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let Some(Datagram::State { state: bad, .. }) = Datagram::decode(&bad) else {
+            panic!("NaN")
+        };
+        assert_eq!(bad.armour, Some(0.0));
+        // The server's relay keeps it.
+        let relayed = Datagram::decode(&bytes).unwrap().from_player(9).encode();
+        let Some(Datagram::State { state: got, .. }) = Datagram::decode(&relayed) else {
+            panic!("relayed")
+        };
+        assert_eq!(got.armour, Some(42.5));
+    }
+
+    #[test]
     fn driver_inputs_round_trip_and_stay_compatible_with_old_builds() {
         let inputs = DriverInputs { steer: -1.0, throttle: 1.0, brake: 0.0, handbrake: true };
         assert_eq!(DriverInputs::from_bytes(inputs.to_bytes()), inputs);
@@ -1888,6 +2048,7 @@ mod tests {
             roll: 0.0,
             driver_inputs: None,
             lights: None,
+            armour: None,
             seat: NO_SEAT,
             aim: [0.0; 3],
             doors: 0,
@@ -1973,6 +2134,11 @@ mod vehicle_paint_tests {
         let mut object: NetObject = serde_json::from_str(old).unwrap();
         assert_eq!(object.paint_epoch, None);
         assert_eq!(object.paint, None);
+        let legacy = serde_json::to_string(&object).unwrap();
+        assert!(!legacy.contains("auto_place"));
+        assert!(!serde_json::from_str::<NetObject>(&legacy).unwrap().auto_place);
+        object.auto_place = true;
+        assert!(serde_json::from_str::<NetObject>(&serde_json::to_string(&object).unwrap()).unwrap().auto_place);
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!object.cache_paint(2, 0, 77, paint));
         object.paint_epoch = Some(1);
@@ -1982,6 +2148,16 @@ mod vehicle_paint_tests {
         struct LegacyObject { id: u32, owner: u32 }
         let legacy: LegacyObject = serde_json::from_value(data).unwrap();
         assert_eq!((legacy.id, legacy.owner), (8, 2));
+    }
+
+    #[test]
+    fn spawn_defaults_to_exact_coordinates_on_legacy_messages() {
+        let request = ClientMsg::Spawn { model: 42, pos: [0.; 3], heading: 0.,
+            kind: ObjectKind::Vehicle, auto_place: false };
+        let old = serde_json::to_string(&request).unwrap();
+        assert!(!old.contains("auto_place"));
+        assert!(matches!(serde_json::from_str::<ClientMsg>(&old).unwrap(),
+            ClientMsg::Spawn { auto_place: false, .. }));
     }
 
     #[test]
@@ -1999,7 +2175,7 @@ mod vehicle_paint_tests {
 
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
-        let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
+        let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
             pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
@@ -2008,6 +2184,7 @@ mod vehicle_paint_tests {
         assert!(o.cache_paint(2, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 77, paint));
         o.assign_owner(3);
+        assert!(!o.auto_place);
         o.assign_owner(2);
         o.assign_owner(2);
         assert_eq!(o.paint, Some(paint));
@@ -2084,7 +2261,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -2094,6 +2271,42 @@ mod vehicle_paint_tests {
         let legacy_msg: LegacyServerMsg =
             serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
         assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    /// A server's own-build rule is one more optional field of the welcome:
+    /// an older game reads the welcome without it, a newer game reads an older
+    /// server's welcome as "any build", and a server that has no such rule
+    /// sends the welcome byte for byte as before.
+    #[test]
+    fn the_servers_own_build_in_the_welcome_is_optional_both_ways() {
+        let welcome = |same_build| ServerMsg::Welcome {
+            id: 1,
+            players: Vec::new(),
+            world: World::default(),
+            objects: Vec::new(),
+            resources: Vec::new(),
+            street_session: None,
+            vehicle_looks: None,
+            mod_v1: None,
+            things: None,
+            same_build,
+        };
+        let plain = serde_json::to_string(&welcome(None)).unwrap();
+        assert!(!plain.contains("same_build"), "{plain}");
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&plain).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        // A server from before the rule.
+        let old = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[]}"#;
+        assert!(matches!(serde_json::from_str::<ServerMsg>(old).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        let strict = serde_json::to_string(&welcome(Some(193))).unwrap();
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&strict).unwrap(), ServerMsg::Welcome { same_build: Some(193), .. }));
+        // A game from before the rule: it knows none of the newer fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Welcome { id: u32 },
+        }
+        let Before::Welcome { id } = serde_json::from_str(&strict).unwrap();
+        assert_eq!(id, 1);
     }
 
     #[test]
@@ -2114,7 +2327,7 @@ mod vehicle_paint_tests {
         assert_eq!(ordered[1], (VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));
 
         // Parked vehicle: accepts looks, never populates legacy manual-only paint.
-        let mut parked = NetObject {
+        let mut parked = NetObject { auto_place: false,
             id: 12,
             owner: 2,
             kind: ObjectKind::Vehicle,
@@ -2167,7 +2380,7 @@ mod vehicle_paint_tests {
         assert_eq!(parked.cache_looks(3, VehicleLooks { version: 3, preset: 0x22, ..v2 }), LooksCacheResult::Updated);
 
         // Moving traffic driver Ped carries its vehicle's model in `looks.model`.
-        let mut npc = NetObject {
+        let mut npc = NetObject { auto_place: false,
             id: 20,
             owner: 4,
             kind: ObjectKind::Ped,
@@ -2206,10 +2419,15 @@ mod weather_compat {
         let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
         let mut w: World = serde_json::from_str(old).unwrap();
         assert!(w.weather_segment.is_none());
+        assert_eq!((w.traffic, w.people), (None, None));
+        w.traffic = Some(Density::try_from(0.6).unwrap());
+        w.people = Some(Density::try_from(1.0).unwrap());
         w.weather_segment = Some(WeatherSegment { epoch:3, revision:1, from:1, to:2,
             start_ms:500, duration_ms:1000, sample_ms:250 });
         let v = serde_json::to_value(w).unwrap();
         assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        assert_eq!(v["traffic"], 0.6);
+        assert_eq!(v["people"], 1.0);
         let l: Legacy = serde_json::from_value(v).unwrap();
         assert_eq!((l.weather,l.hour,l.minute,l.second,l.ms_per_minute,l.ambient),(2,9,1,2,0,false));
         assert_eq!(w.weather_segment.unwrap().fraction(),0.0);

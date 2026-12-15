@@ -13,6 +13,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread::{self, JoinHandle},
 };
+pub(crate) use wire::STAGE_VIEW;
 
 #[derive(Debug)]
 pub enum Event {
@@ -20,6 +21,9 @@ pub enum Event {
     Ready {
         resource: String,
         generation: u64,
+        /// The helper captures the page and hands it input (see `nui_input`);
+        /// `None` where the page is not the helper's.
+        capture: Option<bool>,
     },
     Callback {
         resource: String,
@@ -36,6 +40,12 @@ pub enum Event {
     Exited {
         message: String,
     },
+    /// The helper can take pages: in its shared view (`ok`), or else in a view each.
+    Stage {
+        ok: bool,
+        message: String,
+        capture: bool,
+    },
 }
 
 pub struct Browser {
@@ -49,13 +59,19 @@ pub struct Browser {
     comp_fallback: Option<Value>,
 }
 impl Browser {
-    pub fn start(exe: &Path) -> Result<Self, String> {
+    /// `shared`: resource pages in one shared view; else a view each, as before.
+    pub fn start(exe: &Path, shared: bool) -> Result<Self, String> {
         if !exe.is_absolute() || !exe.is_file() {
             return Err("verified NUI helper missing".into());
         }
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("--game-pid")
-            .arg(std::process::id().to_string())
+            .arg(std::process::id().to_string());
+        if !shared {
+            command.arg("--no-stage");
+        }
+        let mut child = command
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -74,7 +90,7 @@ impl Browser {
             }
         });
         let reader = thread::spawn(move || {
-            while let Ok(v) = wire::read_frame(&mut out, wire::MAX_EVENT) {
+            while let Ok(v) = wire::read_event(&mut out) {
                 let Some(kind) = v["op"].as_str() else {
                     continue;
                 };
@@ -88,9 +104,34 @@ impl Browser {
                             .to_owned(),
                     },
                     "release_focus" => Event::ReleaseFocus,
+                    "stage" => {
+                        crate::nui_frames::stage(v["ok"] == true, generation);
+                        Event::Stage {
+                            ok: v["ok"] == true,
+                            message: v["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .chars()
+                                .take(200)
+                                .collect(),
+                            capture: v["capture"] == true,
+                        }
+                    }
+                    "frame" => {
+                        if v["hidden"] == true {
+                            crate::nui_frames::hidden(&resource, generation);
+                        } else if let Some(png) = v["png"].as_str()
+                            && let Ok(bytes) = STANDARD.decode(png)
+                        {
+                            let at = |i: usize| v["at"][i].as_i64().unwrap_or(0) as i32;
+                            crate::nui_frames::put(&resource, generation, (at(0), at(1)), &bytes);
+                        }
+                        continue;
+                    }
                     "ready" => Event::Ready {
                         resource,
                         generation,
+                        capture: capture_of(&v),
                     },
                     "call" => {
                         let (Some(id), Some(route)) = (v["id"].as_u64(), v["route"].as_str())
@@ -152,12 +193,18 @@ impl Browser {
                 _ => "browser closed".into(),
             })
     }
+    /// Loads a page: system panes in a view of their own, resource pages in the
+    /// helper's shared view, shown or hidden and placed as last asked.
+    #[allow(clippy::too_many_arguments)]
     pub fn mount(
         &mut self,
         name: &str,
         generation: u64,
         entry: &str,
-        files: BTreeMap<String, Vec<u8>>,
+        files: &BTreeMap<String, Vec<u8>>,
+        visible: bool,
+        rect: Option<[f64; 4]>,
+        pinned: bool,
     ) -> Result<(), String> {
         if !wire::name_ok(name)
             || !wire::path_ok(entry)
@@ -168,17 +215,20 @@ impl Browser {
         {
             return Err("invalid or oversized NUI asset bundle".into());
         }
+        crate::nui_frames::mounted(name, generation);
         if name == crate::directory::OWNER && self.try_comp {
             self.try_comp = false;
-            if let Ok(pane) = composition::Pane::start(generation, &files) {
+            if let Ok(pane) = composition::Pane::start(generation, files) {
                 self.comp = Some(pane);
             }
         }
         let files = files
-            .into_iter()
-            .map(|(k, v)| (k, STANDARD.encode(v)))
+            .iter()
+            .map(|(k, v)| (k.clone(), STANDARD.encode(v)))
             .collect::<BTreeMap<_, _>>();
-        let mount = json!({"op":"mount","name":name,"hidden":matches!(name, crate::directory::OWNER | "sixm-system-console"),"gen":generation,"entry":entry,"files":files});
+        let hidden = !visible || matches!(name, crate::directory::OWNER | "sixm-system-console");
+        let mount = json!({"op":"mount","name":name,"hidden":hidden,"gen":generation,"entry":entry,
+            "files":files,"rect":rect,"pinned":pinned});
         if name == crate::directory::OWNER && self.comp.is_some() {
             self.comp_fallback = Some(mount);
             Ok(())
@@ -191,6 +241,7 @@ impl Browser {
             self.comp_fallback = None;
             return Ok(());
         }
+        crate::nui_frames::forget(name);
         self.send(json!({"op":"remove","name":name}))
     }
     pub fn message(&self, name: &str, data: &Value) -> Result<(), String> {
@@ -199,11 +250,24 @@ impl Browser {
         }
         self.send(json!({"op":"msg","name":name,"data":data}))
     }
+    /// Input for a captured view (`name` is a page's or the stage's).
+    pub fn input(
+        &self,
+        name: &str,
+        generation: u64,
+        events: &[crate::nui_input::InputEvent],
+    ) -> Result<(), String> {
+        let events: Vec<Value> = events.iter().map(|e| e.to_value()).collect();
+        self.send(json!({"op":"input","name":name,"gen":generation,"events":events}))
+    }
     pub fn focus(&self, name: &str, keyboard: bool, cursor: bool) -> Result<(), String> {
         self.send(json!({"op":"focus","name":name,"key":keyboard,"cursor":cursor}))
     }
     pub fn visibility(&self, name: &str, visible: bool) -> Result<(), String> {
         self.send(json!({"op":"visibility","name":name,"value":visible}))
+    }
+    pub fn rect(&self, name: &str, value: Option<[f64; 4]>, pinned: bool) -> Result<(), String> {
+        self.send(json!({"op":"rect","name":name,"value":value,"pinned":pinned}))
     }
     pub fn suspend(&self, value: bool) -> Result<(), String> {
         self.send(json!({"op":"suspend","value":value}))
@@ -241,6 +305,7 @@ impl Browser {
                         return Some(Event::Ready {
                             resource,
                             generation,
+                            capture: None,
                         });
                     }
                     Some("call") => {
@@ -281,6 +346,7 @@ impl Browser {
 }
 impl Drop for Browser {
     fn drop(&mut self) {
+        crate::nui_frames::clear();
         drop(self.comp.take());
         let _ = self.tx.take();
         let (_, discard) = mpsc::sync_channel(1);
@@ -290,5 +356,23 @@ impl Drop for Browser {
         for th in self.threads.drain(..) {
             let _ = th.join();
         }
+    }
+}
+
+/// Whether the helper captures, where an event says so: a page in the shared
+/// view says nothing of it, the shared view itself does.
+fn capture_of(v: &Value) -> Option<bool> {
+    v["capture"].as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ready_page_says_nothing_of_capture_unless_it_does() {
+        assert_eq!(capture_of(&json!({"op":"ready","name":"chat","gen":1})), None);
+        assert_eq!(capture_of(&json!({"op":"ready","capture":true})), Some(true));
+        assert_eq!(capture_of(&json!({"op":"ready","capture":false})), Some(false));
     }
 }

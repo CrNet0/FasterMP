@@ -5,14 +5,22 @@
 ## Find each other
 
 Press **T** to chat. Enter sends; Esc cancels. **/** starts a command.
-Up and Down recall sent lines; Page Up and Page Down scroll. Plain chat
+Up and Down recall sent lines; Page Up and Page Down scroll; Tab completes
+a command or inserts a player's `#id`, and `/help <command>` explains one. Plain chat
 goes to everyone. Use `/near hello` for people within 40 m in the same
 zone or `/w #12 hello` for player 12. Whispers still pass through the server.
+To see each player's ID by their name in chat (`Ann #5: hello`), tick
+**Settings > Players > Show player IDs in chat** while on a server. It's
+off at first, saved, and shows at once, on lines already there too.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. If `/players` shows them but the roster doesn't, compare
-`/zone` and game mode. When you're both visible, try `/tp #12`. This puts
-you **near** them, not in their car. Wait for a fresh position and for
+the zones in `/players` and game mode. When you're both visible, try `/tp #12`. This puts
+you **near** them, not in their car. A long move (150 m or more), and a
+switch from one server to another, goes through the sky: the view rises
+above you, crosses over and drops back onto you, with the game's own
+switch sounds; under 1 km it only goes partway up. A server's admin can turn that off with `skycam off` in
+F9: the view then holds still and cuts to them at the other end. Wait for a fresh position and for
 them to be alive and on the ground. Use the number if names are ambiguous.
 A name prefix must match just one visible peer. A recent old number can
 follow the same player to a new number only while they are visible in
@@ -20,9 +28,16 @@ this connection. If alone in Story Mode, check the roster hint. To switch,
 select a Free Roam server and confirm the mode change.
 `/blips status` checks nearby player markers.
 
+A name with spaces or `/tp player #12` still means a visit. An admin
+move needs two explicit IDs or selectors, such as `/tp #12 @s` or
+`/tp @a @s` (`@a` only first, `@s` only second). Use Tab to choose by name.
+
 On a server in free roam, the pause menu and the map don't stop the game:
 traffic, people and other players keep moving behind them, and you can
 still be hit. Offline and in Story Mode they pause as before.
+
+Free Roam hosts can limit new traffic and pedestrians. Cars already there
+leave naturally. Story Mode uses the game's normal amounts.
 
 These controls assume the server runs the corresponding supplied resources.
 A host can choose a different chat, for example, or no spawn menu at all.
@@ -66,13 +81,43 @@ a preference to stop voice altogether; `voice on` restores it.
   behind your car, so a race goes on. Your own cinematic view (the
   cinematic camera button) still works. Offline and in Story Mode the crash
   camera shows as before.
+- On a server, the game doesn't slow time: not while you hold down on the
+  D-pad (the quick menu for the cinematic view, markers and the camera) or
+  right on the D-pad, not when a game script asks for slow motion, not for
+  focus (L3 and R3), which still works otherwise, and not when you die
+  (Wasted). The world, and every other player, keep moving at full speed.
+  Offline and in Story Mode time slows as before.
+- When another player kills you, the kill feed says who (`Ann killed you`,
+  or `You died` with no killer), and the one who killed you sees
+  `You killed <name>`. The view then turns to your killer, head and
+  shoulders with their name above, and follows them for about 4 s, back to
+  your own view before you respawn. It doesn't show in Story Mode, during a
+  sky camera move, or when your killer left or is too far away to be here.
+  On a busy server, whoever is shooting at you, and your killer, have their
+  character made before other players near you, so you see them sooner.
+  `killcam off` in F9 turns it off (saved); `killcam test` shows the nearest
+  player.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
   garments. SixM reads the clothing you wear and sends changes to other
   compatible clients. F9 `outfit` inspects yours; `outfit 12` inspects
   player 12's data. Neither changes your clothes.
 
+### Barber shops and salons
+
+In Free Roam, follow the game's prompts to sit down and choose a cut.
+SixM sends hair and facial hair changes with your outfit.
+
 ## Controls
+
+On Windows you can use the keyboard and controller at the same time.
+After using a controller, keep steering with it and press C for the
+right trigger, for example. WASD and IJKL move the left and right sticks,
+Z/C press the triggers and the arrows press the D-pad. Enter/Backspace
+and X/Y are A/B and X/Y, Q/E the shoulders, F/H the stick clicks and
+Esc/Tab Menu/View. A held direction takes over just that axis; release it
+or press both directions to return to the stick. With several pads the
+keys go to one only. SixM shortcuts still use the real controller.
 
 [Default SixM bindings](../../mods/sixm/src/keys.rs), not the game's
 driving controls. On a controller, hold the indicated shoulder button
@@ -98,6 +143,8 @@ and press the D-pad direction. A dash means no default.
 | `tertiary` | Third action, e.g. confirm a mode switch in classic view | M | Y |
 | `page_up` | Previous page or tab | Page Up | LB |
 | `page_down` | Next page or tab | Page Down | RB |
+| `hotmic` | Hot mic on or off | — | — |
+| `voicemap` | Voice range map: who is around you and inside your voice range | F11 | — |
 
 On a fresh Neo launcher profile, use **Home** for the browser and **F8**
 for the console. In the console, type a command such as `players` and

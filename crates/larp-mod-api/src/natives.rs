@@ -675,7 +675,10 @@ pub mod entity {
     pub const IS_ENTITY_OCCLUDED: u64 = 0x7b9ba9dbebfe7717;
     /// `bool IS_ENTITY_ON_SCREEN(Entity p0)`
     pub const IS_ENTITY_ON_SCREEN: u64 = 0x272487e09ec3ea2a;
-    /// `bool IS_ENTITY_PLAYING_ANIM(Entity p0, int p1, int p2, int p3)`
+    /// `bool IS_ENTITY_PLAYING_ANIM(Entity entity, int dict, int clip, int p3)`
+    ///
+    /// Live 2026-12-14: dict and clip as joaat of their names, p3 1; true while a clip started with
+    /// PLAY_ENTITY_SCRIPTED_ANIM plays, false once it ended or was stopped.
     pub const IS_ENTITY_PLAYING_ANIM: u64 = 0x593b6eb7211b62a3;
     /// `bool IS_ENTITY_STATIC(Entity p0)`
     pub const IS_ENTITY_STATIC: u64 = 0x5f09479e79b97520;
@@ -2621,7 +2624,9 @@ pub mod ped {
     pub const _GET_PED_BLACKBOARD_FLOAT: u64 = 0xee704ba1a91a72b2;
     /// `Any _GET_PED_BLACKBOARD_HASH(Ped p0, int p1)`
     pub const _GET_PED_BLACKBOARD_HASH: u64 = 0x4406f5c340a186e4;
-    /// `int _GET_PED_BRAWLING_STYLE(Ped p0)`
+    /// `int _GET_PED_BRAWLING_STYLE(Ped ped)`
+    ///
+    /// Live 189: own character 0x1f1bec15; created humans differed by model.
     pub const _GET_PED_BRAWLING_STYLE: u64 = 0xbba013ae1394a641;
     /// `bool _GET_PED_COMBAT_ATTRIBUTE(Ped p0, int p1)`
     pub const _GET_PED_COMBAT_ATTRIBUTE: u64 = 0x91d61b1c33d4dfa6;
@@ -2761,7 +2766,9 @@ pub mod ped {
     pub const _SET_PED_BLACKBOARD_HASH: u64 = 0x30e9a1f2589d3629;
     /// `void _SET_PED_BLACKBOARD_INT(Ped p0, int p1, int p2, int p3)`
     pub const _SET_PED_BLACKBOARD_INT: u64 = 0xb3c09450a0acfef3;
-    /// `void _SET_PED_BRAWLING_STYLE(Ped p0, int p1)`
+    /// `void _SET_PED_BRAWLING_STYLE(Ped ped, int style)`
+    ///
+    /// Live 189: restoring the original style restored melee action twice (0/12 to 8/12 each time).
     pub const _SET_PED_BRAWLING_STYLE: u64 = 0xd7732a927457c33b;
     /// `void _SET_PED_CAN_BE_LASSOED(Ped p0, int p1)`
     pub const _SET_PED_CAN_BE_LASSOED: u64 = 0x20881bb60296bc49;
@@ -3178,7 +3185,10 @@ pub mod streaming {
     pub const CLEAR_HD_AREA: u64 = 0xb1ad8d7227c4ddbc;
     /// `bool DOES_ANIM_DICT_EXIST(int p0)`
     pub const DOES_ANIM_DICT_EXIST: u64 = 0xf280eaf2ac80bb34;
-    /// `bool HAS_ANIM_DICT_LOADED(int p0)`
+    /// `bool HAS_ANIM_DICT_LOADED(int dict)`
+    ///
+    /// Live 2026-12-14: dict as joaat of its name; true a frame or two after REQUEST_ANIM_DICT for the
+    /// dictionaries tried.
     pub const HAS_ANIM_DICT_LOADED: u64 = 0xff64bf35d8009017;
     /// `bool HAS_CLIP_SET_LOADED(int p0)`
     pub const HAS_CLIP_SET_LOADED: u64 = 0x25e33c4de0dc2949;
@@ -3218,7 +3228,10 @@ pub mod streaming {
     pub const REMOVE_NAMED_PTFX_ASSET: u64 = 0x61e37e5d0df7997d;
     /// `void REQUEST_ADDITIONAL_COLLISION_AT_COORD(Vector3 p0)`
     pub const REQUEST_ADDITIONAL_COLLISION_AT_COORD: u64 = 0xaf2e76b07c5728e9;
-    /// `void REQUEST_ANIM_DICT(int p0)`
+    /// `void REQUEST_ANIM_DICT(int dict)`
+    ///
+    /// Live 2026-12-14: dict is joaat of the lowercase dictionary name
+    /// (ambient@iteminteraction@cellphone@lh@portrait@hud = 0x44450408), not a string.
     pub const REQUEST_ANIM_DICT: u64 = 0xcde06b4b579d5d52;
     /// `void REQUEST_CLIP_SET(int p0)`
     pub const REQUEST_CLIP_SET: u64 = 0x857dfed91089ee4a;
@@ -3346,7 +3359,13 @@ pub mod task {
     pub const OPEN_SEQUENCE_TASK: u64 = 0xd9461ed4177ab5bc;
     /// `bool PED_HAS_USE_SCENARIO_TASK(Entity p0)`
     pub const PED_HAS_USE_SCENARIO_TASK: u64 = 0x37863328d6a1c331;
-    /// `void PLAY_ENTITY_SCRIPTED_ANIM(Entity p0, Any p1)`
+    /// `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)`
+    ///
+    /// Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary
+    /// joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28
+    /// (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays;
+    /// 0x400 keeps it from playing). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried
+    /// lets the ped walk meanwhile. Keep the block alive while it plays.
     pub const PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xb818030e885e113a;
     /// `void REMOVE_COVER_POINT(int p0)`
     pub const REMOVE_COVER_POINT: u64 = 0xc276e8ea51d7836d;
@@ -3372,7 +3391,10 @@ pub mod task {
     pub const SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE: u64 = 0x5341b1229c649bd0;
     /// `void STOP_ANIM_PLAYBACK(Entity p0, Any p1, bool p2)`
     pub const STOP_ANIM_PLAYBACK: u64 = 0x2dc73a2e11f7366d;
-    /// `void STOP_ANIM_TASK(Entity p0, int p1, int p2, float p3)`
+    /// `void STOP_ANIM_TASK(Entity entity, int dict, int clip, float blend)`
+    ///
+    /// Live 2026-12-14: dict and clip as joaat of their names; ends a clip started with
+    /// PLAY_ENTITY_SCRIPTED_ANIM on the own ped (blend 1.0 and 4.0 seen).
     pub const STOP_ANIM_TASK: u64 = 0x2bf15ff56800c95e;
     /// `void TASK_ACHIEVE_HEADING(Entity p0, float p1, int p2)`
     pub const TASK_ACHIEVE_HEADING: u64 = 0x6780e0c26c46c5c8;

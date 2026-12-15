@@ -1,6 +1,7 @@
 //! The settings, in categories listed down the left: General (your name,
 //! the interface, joining, the game mode and updates), Players (on a
-//! server: who is on it and talking, their ping, muting them), Voice chat,
+//! server: who is on it and talking, their ping, muting them, their IDs in
+//! chat), Voice chat,
 //! and Keybinds (what each key and pad button does). A key is chosen by clicking its binding and pressing the key; a
 //! pad button from a list. Changes are saved at once (`keys`, `voice`).
 
@@ -39,6 +40,8 @@ pub struct View<'a> {
     pub general: General<'a>,
     /// Everyone on the server joined, this player first; none off a server.
     pub players: Option<&'a [Player]>,
+    /// Text chat shows each player's ID by their name.
+    pub chat_ids: bool,
 }
 
 /// General's settings as they are now.
@@ -119,7 +122,7 @@ impl Category {
         match self {
             Category::General => "Your name, how SixM looks, joining, game mode and updates.",
             Category::Players => {
-                "Everyone on this server: who is talking, their ping, and muting them."
+                "Everyone on this server: who is talking, their ping, muting them, and their IDs in chat."
             }
             Category::Voice => "Talking to players near you on servers that run voice chat.",
             Category::Wheel => "Preview controllers and calibrate separate pedals.",
@@ -167,6 +170,8 @@ pub enum Action {
     Nameplates(bool),
     /// How far away other players' names show, in metres.
     NameplateRange(u32),
+    /// Players' IDs shown by their names in text chat, or not.
+    ChatIds(bool),
     /// Switch to story mode (`true`) or online: the last save loads.
     Mode { story: bool },
     /// Stop hearing player `id` (`mute`), or hear them again.
@@ -490,6 +495,7 @@ impl State {
         actions: &mut Vec<Action>,
     ) {
         let mut p = self.voice.unwrap_or(voice.now);
+        p.hot_mic = voice.now.hot_mic; // Never restore an old toggle from a slider drag.
         let (mut moved, mut done) = (false, false);
         ui.horizontal(|ui| {
             done |= ui.checkbox(&mut p.enabled, "Voice chat on").changed();
@@ -505,6 +511,8 @@ impl State {
                 done = true;
             }
         });
+        done |= ui.add_enabled(p.enabled,
+            egui::Checkbox::new(&mut p.hot_mic, "Hot mic (talk without a key)")).changed();
         microphones(ui, voice, p.enabled, actions);
         for (label, value, levels) in [
             ("Microphone", &mut p.mic, MIC_LEVELS),
@@ -514,6 +522,8 @@ impl State {
             (moved, done) = (moved || m, done || d);
         }
         let said = match (voice.running, talk) {
+            _ if p.enabled && p.hot_mic =>
+                "Hot mic is on: players near you hear you when you speak.".to_owned(),
             (false, _) => {
                 "This server has no voice chat. These settings are kept for servers that do."
                     .to_owned()
@@ -686,6 +696,7 @@ impl State {
                                     ui,
                                     view.players.unwrap_or_default(),
                                     view.voice.running,
+                                    view.chat_ids,
                                     actions,
                                 ),
                                 Category::Voice => {
@@ -869,8 +880,14 @@ fn shown_id(id: u32) -> Option<String> {
 
 /// Everyone on the server: their ID by their name (as `/tp` and `voice
 /// mute` take it), a dot lit while they talk, their ping, and a button to
-/// mute them (or hear them again).
-fn players(ui: &mut egui::Ui, list: &[Player], voice: bool, actions: &mut Vec<Action>) {
+/// mute them (or hear them again). Then whether chat shows those IDs.
+fn players(
+    ui: &mut egui::Ui,
+    list: &[Player],
+    voice: bool,
+    chat_ids: bool,
+    actions: &mut Vec<Action>,
+) {
     let count = match list.len() {
         1 => "Only you are on this server.".to_owned(),
         n => format!("{n} players on this server."),
@@ -949,6 +966,16 @@ fn players(ui: &mut egui::Ui, list: &[Player], voice: bool, actions: &mut Vec<Ac
                 ui.end_row();
             }
         });
+
+    group(ui, "Text chat", false);
+    let mut ids = chat_ids;
+    if ui.checkbox(&mut ids, "Show player IDs in chat").changed() {
+        actions.push(Action::ChatIds(ids));
+    }
+    hint(
+        ui,
+        "Each name in chat gets the player's ID, as in Ann #5: hello. It is the ID /tp and /w take.",
+    );
 }
 
 #[cfg(test)]
@@ -983,6 +1010,8 @@ mod tests {
         accept_held: bool,
         /// The server's players, on one.
         players: Option<Vec<Player>>,
+        /// Chat shows players' IDs, as `menu` hands it back.
+        chat_ids: bool,
     }
 
     impl Page {
@@ -1004,6 +1033,7 @@ mod tests {
                 accept: false,
                 accept_held: false,
                 players: None,
+                chat_ids: false,
             }
         }
 
@@ -1028,13 +1058,13 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>, pressed: Option<u32>, step: f64) -> (Vec<Action>, egui::FullOutput) {
             self.time += step;
-            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down"]
-                .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = i > 7; r }).collect();
+            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic", "voicemap"]
+                .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, noise_suppression: true, mic: 250, output: 150 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 250, output: 150 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
-            let view = View { rows: &rows, pads: &pads, note: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref() };
+            let view = View { rows: &rows, pads: &pads, note: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
@@ -1094,7 +1124,7 @@ mod tests {
         }
         let on = Preferences {
             enabled: true,
-            noise_suppression: true,
+            hot_mic: false, noise_suppression: true,
             mic: 250,
             output: 150,
         };
@@ -1103,8 +1133,11 @@ mod tests {
             ..on
         };
         page.click("Voice chat");
+        let label = "Hot mic (talk without a key)";
+        assert_eq!(page.click(label), [Action::Voice(Preferences { hot_mic:true, ..on })]);
         assert_eq!(page.click("Voice chat on"), [Action::Voice(off)]);
         page.voice = Some(off);
+        assert!(page.click(label).is_empty());
         // Off is not the default: the page offers it back.
         assert_eq!(page.click("Defaults"), [Action::Voice(on)]);
     }
@@ -1430,6 +1463,31 @@ mod tests {
         page.players = None;
         page.frame(vec![], None, 0.02);
         assert_eq!(page.state.category(), Category::General);
+    }
+
+    #[test]
+    fn players_ids_in_chat_are_off_at_first_and_turned_on_from_players() {
+        let mut page = Page::new();
+        page.frame(vec![], None, 0.02);
+        let listed = |page: &mut Page| {
+            let (_, out) = page.frame(vec![], None, 0.02);
+            out.shapes
+                .iter()
+                .any(|s| find_text(&s.shape, "Show player IDs in chat").is_some())
+        };
+        assert!(!listed(&mut page), "off a server: chat is not there either");
+        page.players = Some(on_a_server());
+        page.click("Players");
+        assert!(listed(&mut page));
+        assert_eq!(
+            page.click("Show player IDs in chat"),
+            [Action::ChatIds(true)]
+        );
+        page.chat_ids = true;
+        assert_eq!(
+            page.click("Show player IDs in chat"),
+            [Action::ChatIds(false)]
+        );
     }
 
     #[test]

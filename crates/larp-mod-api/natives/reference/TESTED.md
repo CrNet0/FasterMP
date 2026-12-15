@@ -43,6 +43,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `Vector3 GET_ENTITY_ROTATION(Entity entity, int rotationOrder)` | RADIANS in this build (x pitch, y roll, z yaw; order 2): a heading of 1.0 set read back 1.0. |
 | `Vector3 GET_ENTITY_VELOCITY(Entity entity, int p1)` | Called (entity, 0): metres a second, world axes. |
 | `bool HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(Entity victim, Entity by, bool p2, bool p3)` | Two guids then two bools; cleared by CLEAR_ENTITY_LAST_DAMAGE_ENTITY. |
+| `bool IS_ENTITY_PLAYING_ANIM(Entity entity, int dict, int clip, int p3)` | Live 2026-12-14: dict and clip as joaat of their names, p3 1; true while a clip started with PLAY_ENTITY_SCRIPTED_ANIM plays, false once it ended or was stopped. |
 | `void _SET_ENTITY_ANGULAR_VELOCITY(Entity entity, Vector3 angularVelocity)` | World axes, rad/s; z is yaw, + turns the heading up (counter-clockwise). Live 2026-12-11 on a parked car: +1 -> +0.02 rad, -3 -> -0.13 rad before tyre friction stopped it, so set it every tick. |
 | `void SET_ENTITY_HEADING(Entity entity, float radians)` | Radians in this build; a value past 2*pi is not taken. |
 | `void SET_ENTITY_MAX_HEALTH(Entity entity, int health)` | A ped's health is capped regardless: max 10000 then SET_ENTITY_HEALTH 10000 read back 200 on a puppet. |
@@ -73,11 +74,13 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9)` | Whether a ped is within radius of pos; its guid (two slots) written to out_ped. sixm calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
 | `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)` | A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | `int GET_PED_BONE_INDEX(Ped ped, int boneTag)` | -1 for an unknown tag (31086 is unknown). |
+| `int _GET_PED_BRAWLING_STYLE(Ped ped)` | Live 189: own character 0x1f1bec15; created humans differed by model. |
 | `void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type)` | Live: sixm's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
 | `Vehicle GET_VEHICLE_PED_IS_USING(Ped ped, int p1)` | Called (ped, 0): the vehicle's guid while the ped is in one (the database's GET_VEHICLE_PED_IS_IN has no hash in this build). |
 | `bool IS_PED_SHOOTING(Ped p0)` | Live 2026-12-08: true only on the frame of the shot: latch it every tick. |
 | `bool _IS_PED_WEARING_CLOTHING_ITEM(Ped ped, Hash item)` | Checked live 2026-12-08 with the item hashes of the ped's inventory. title+0x3E8BF70. Made-up name. |
 | `void _REMOVE_CLOTHING_ITEM_FROM_PED(Ped ped, Hash item)` | Checked live 2026-12-08: takes the item off and redraws the ped. title+0x3E8F1D0. Made-up name. |
+| `void _SET_PED_BRAWLING_STYLE(Ped ped, int style)` | Live 189: restoring the original style restored melee action twice (0/12 to 8/12 each time). |
 
 ## PLAYER
 
@@ -86,11 +89,20 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `bool IS_PLAYER_FREE_AIMING(bool p0)` | Live 2026-12-08: works: true while the aim trigger is held. |
 | `void _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER(float cap)` | Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until set again). Checked live 2026-12-12 (0.5 then 1.0). |
 
+## STREAMING
+
+| native | what we saw |
+|---|---|
+| `bool HAS_ANIM_DICT_LOADED(int dict)` | Live 2026-12-14: dict as joaat of its name; true a frame or two after REQUEST_ANIM_DICT for the dictionaries tried. |
+| `void REQUEST_ANIM_DICT(int dict)` | Live 2026-12-14: dict is joaat of the lowercase dictionary name (ambient@iteminteraction@cellphone@lh@portrait@hud = 0x44450408), not a string. |
+
 ## TASK
 
 | native | what we saw |
 |---|---|
 | `bool GET_IS_TASK_ACTIVE(Entity p0, int p1)` | Live 2026-12-08: works: a standing player has tasks 14, 16, 19, 267. |
+| `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)` | Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28 (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays; 0x400 keeps it from playing). |
+| `void STOP_ANIM_TASK(Entity entity, int dict, int clip, float blend)` | Live 2026-12-14: dict and clip as joaat of their names; ends a clip started with PLAY_ENTITY_SCRIPTED_ANIM on the own ped (blend 1.0 and 4.0 seen). |
 | `void TASK_DUCK(Entity p0, int p1)` | Live 2026-12-08: works: an NPC kneels for the given ms. |
 | `void TASK_FOLLOW_NAV_MESH_TO_COORD(Ped ped, Any* settings)` | Walks around obstacles on the navigation mesh. |
 | `void TASK_GO_STRAIGHT_TO_COORD(Ped ped, struct task)` | After the ped, one struct over the slots: +0 the target (Vector3), +10h speed (1 walk, 2 run, 3 sprint), +14h time-out ms (-1 none), +1Ch the distance to slide into place, +20h the heading to end on (radians; 40000 any). |

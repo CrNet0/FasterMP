@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 mod bundled;
 mod config;
+mod fight_rig;
 mod host_check;
 mod links;
 mod reach;
@@ -70,6 +71,7 @@ mod resources;
 mod scaffold;
 mod restart;
 mod store;
+mod database;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -96,6 +98,10 @@ struct Args {
     bind: String,
     #[arg(long, default_value_t = 64)]
     max_players: usize,
+    /// Let in only games on this server's own SixM build; a game on another
+    /// build changes to it by itself. On unless --min-build is given.
+    #[arg(long)]
+    same_build: Option<bool>,
     /// Oldest SixM build welcome without a warning (0 disables the build check).
     #[arg(long, default_value_t = larp_net::BUILD)]
     min_build: u32,
@@ -114,6 +120,12 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// Free roam traffic cap, from 0 to 1.
+    #[arg(long, default_value = "0.6")]
+    traffic: larp_net::proto::Density,
+    /// Free roam pedestrian cap, from 0 to 1.
+    #[arg(long, default_value = "1")]
+    people: larp_net::proto::Density,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -195,6 +207,8 @@ enum Command {
     PickBinary { dir: Option<String> },
     /// A headless client, for testing.
     Bot {
+        #[command(flatten)]
+        rig: fight_rig::Options,
         /// The server: ip, host, or ip:port.
         server: String,
         #[arg(long, default_value = "bot")]
@@ -220,7 +234,8 @@ enum Command {
         /// Cycle one worn item every ten seconds (hex; requires --stand and --model).
         #[arg(long, requires_all = ["stand", "model"], conflicts_with_all = ["walk", "path"])]
         hat: Option<String>,
-        /// Hold a hex object model[:decimal bone] for alternating ten-second periods.
+        /// Hold a hex object model[:decimal bone] for ten seconds, throw it and
+        /// leave it there for ten, then have nothing for ten.
         #[arg(long, value_parser=parse_hold)]
         hold: Option<larp_net::proto::Prop>,
         /// The circle's centre.
@@ -262,6 +277,20 @@ enum Command {
         chat: Option<String>,
         #[arg(long, default_value_t = 15.0)]
         chat_every: f32,
+        /// Send this client event to the server's resources (what an
+        /// `net.on("<name>", ...)` hears) as soon as the bot has an id, then every
+        /// `--event-every` seconds. Chat lines and events share the player's
+        /// allowance (60 at once, then 20 a second). The server acts on
+        /// `sixm:mode` itself (resources still hear it) and keeps an
+        /// argument-free `sixm:voice:wideband` from them.
+        #[arg(long)]
+        event: Option<String>,
+        /// The event's arguments, a JSON array (default `[]`).
+        #[arg(long = "args")]
+        event_args: Option<String>,
+        /// Seconds between events: 0 (the default) sends once, else at least 0.1.
+        #[arg(long)]
+        event_every: Option<f32>,
         /// Hit this player (id) every `--hit-every` seconds.
         #[arg(long)]
         hit: Option<u32>,
@@ -308,6 +337,7 @@ fn main() {
     };
     let config_path = std::path::PathBuf::from(&args.config);
     let mut rules = HostRules::default();
+    let mut admin_tag = config::AdminTag::default();
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
         if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -322,6 +352,10 @@ fn main() {
                 println!("{} settings from {}", stamp(), config_path.display());
                 rules = match c.rules(&config_path) {
                     Ok(r) => r,
+                    Err(e) => return stop(e),
+                };
+                admin_tag = match c.admin_tag() {
+                    Ok(t) => t,
                     Err(e) => return stop(e),
                 };
                 config::apply(&mut args, &given, c);
@@ -367,7 +401,8 @@ fn main() {
             }
         },
         None => {
-            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, ..World::default() };
+            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient,
+                traffic: Some(args.traffic), people: Some(args.people), ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -410,12 +445,16 @@ fn main() {
             }
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
-            let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
+            let builds = BuildPolicy {
+                min_build: args.min_build,
+                refuse: args.old_builds == config::OldBuilds::Refuse,
+                same: config::same_build(&args, &given),
+            };
             let fluxer = match fluxer_options(&args) {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), args.own_peds, args.held, character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -427,8 +466,9 @@ fn main() {
         Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
+            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
         }) => {
+            if rig.requested() { return rig.run(&server); }
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
             let hat = match hat {
                 Some(h) => match u32::from_str_radix(h.trim_start_matches("0x"), 16) {
@@ -439,7 +479,11 @@ fn main() {
             };
             let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
-            let talk = Talk { line: chat, every: chat_every };
+            let event = match event_plan(event, event_args, event_every) {
+                Ok(e) => e,
+                Err(e) => return eprintln!("{e}"),
+            };
+            let talk = Talk { line: chat, every: chat_every, event };
             bot(&server, &name, key, ping, walk, stand || (hold.is_some() && !walk), path.as_deref(), model, hat, hold, &at, seconds, moves, fight, talk, (people, people_churn, cars))
         }
     }
@@ -461,6 +505,61 @@ fn stop(why: String) {
 struct Talk {
     line: Option<String>,
     every: f32,
+    event: Option<ClientEvent>,
+}
+
+/// A client event a bot sends: its name, arguments and seconds between sends
+/// (0: once).
+struct ClientEvent {
+    name: String,
+    args: Vec<serde_json::Value>,
+    every: f32,
+}
+
+/// The bot's `--event`, `--args` and `--event-every`, or why they can't be used.
+fn event_plan(
+    name: Option<String>,
+    args: Option<String>,
+    every: Option<f32>,
+) -> Result<Option<ClientEvent>, String> {
+    let Some(name) = name else {
+        return match (args, every) {
+            (None, None) => Ok(None),
+            _ => Err("--args and --event-every need --event".into()),
+        };
+    };
+    if name.trim().is_empty() {
+        return Err("--event needs an event name".into());
+    }
+    let args = match serde_json::from_str(args.as_deref().unwrap_or("[]")) {
+        Ok(serde_json::Value::Array(a)) => a,
+        _ => return Err("--args must be a JSON array, like '[1, \"two\"]'".into()),
+    };
+    let every = every.unwrap_or(0.0);
+    if every != 0.0 && !(every >= 0.1 && every.is_finite()) {
+        return Err("--event-every must be 0 (send once) or at least 0.1 seconds".into());
+    }
+    Ok(Some(ClientEvent { name, args, every }))
+}
+
+/// Whether an event goes now: the first one at once, then, when it repeats,
+/// once `every` seconds have passed since the last.
+/// Where a group move's code `slot x y z` puts this player: the slot's place
+/// around the centre, laid out as a game lays it out.
+fn group_landing(code: &str) -> Option<(u8, [f32; 3])> {
+    let mut words = code.split(' ');
+    let slot: u8 = words.next()?.parse().ok()?;
+    let n: Vec<f32> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, z] = n[..] else { return None };
+    let [dx, dy] = larp_net::group_slots::group_offset(slot)?;
+    Some((slot, [x + dx, y + dy, z]))
+}
+
+fn event_due(since_last: Option<Duration>, every: f32) -> bool {
+    match since_last {
+        None => true,
+        Some(t) => every > 0.0 && t.as_secs_f32() >= every,
+    }
 }
 
 /// The game's hash of a name (Jenkins one-at-a-time, lower case).
@@ -504,7 +603,9 @@ fn set_time(world: &mut World, t: &str) -> Result<(), String> {
 fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}", w.hour, w.minute, if w.ambient { "on" } else { "off" })
+    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}",
+        w.hour, w.minute, if w.ambient { "on" } else { "off" },
+        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()))
 }
 
 /// The admins, and the file they are kept in.
@@ -631,10 +732,22 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             }
             Err(e) => e,
         },
+        "traffic" | "people" => match rest.parse::<larp_net::proto::Density>() {
+            Ok(value) => show(&server.set_world(|w| {
+                if cmd == "traffic" { w.traffic = Some(value); } else { w.people = Some(value); }
+            })),
+            Err(e) => format!("{cmd}: {e}"),
+        },
         "ambient" => match rest {
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
         },
+        "players" if rest == "--json" => {
+            let players: Vec<_> = server.players().iter().map(|p| {
+                serde_json::json!({"id": p.id, "name": p.name, "key": p.short_key()})
+            }).collect();
+            serde_json::json!({"sixm_status": 1, "players": players}).to_string()
+        }
         "players" => {
             let p = server.players();
             let names: Vec<String> = p.iter().map(|p| format!("#{} {} ({})", p.id, p.name, p.short_key())).collect();
@@ -653,7 +766,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -769,7 +882,7 @@ fn serve(
     (site, mut to): (String, ToList),
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
-    (resource_dir, admins): (std::path::PathBuf, Admins),
+    (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
     own_peds: bool,
     held: bool,
     character_names: Option<std::path::PathBuf>,
@@ -811,11 +924,33 @@ fn serve(
         server.set_own_peds(own_peds);
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
-        println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
+        if builds.same {
+            println!("{} builds: same_build=true: only SixM build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
+        } else {
+            println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
+        }
         println!("{} world: {}", stamp(), show(&server.world()));
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
-        let resources = resources::Resources::start(&server, resource_dir.clone(), admins.keys.clone(), |line| println!("{} {line}", stamp()));
+        let settings = config::read(&config_path, config_explicit)
+            .map(|config| config.unwrap_or_default().database)
+            .unwrap_or_else(|_| {
+                eprintln!("database disabled: cannot read server.toml");
+                let mut settings = database::Settings::default();
+                settings.enabled = false;
+                settings
+            });
+        let engine = database::Engine::new(config_path.with_file_name("data"), settings);
+        let db_owner = engine.owner_console();
+        let outstanding = engine.pending_writes.clone();
+        let resources = resources::Resources::configured(
+            engine,
+            &server,
+            resource_dir.clone(),
+            admins.keys.clone(),
+            admin_tag.clone(),
+            |line| println!("{} {line}", stamp()),
+        );
         let port = server.addr.port();
         if to.listing.port == 0 {
             to.listing.port = port;
@@ -962,6 +1097,9 @@ fn serve(
                     }
                 }
                 line = lines.recv(), if console => match line {
+                    Some(line) if matches!(line.split_whitespace().next(), Some("db")) => {
+                        println!("{}",db_owner(&line));
+                    }
                     Some(line) if line.trim() == "check" => {
                         host_check::running(&reach, server.addr, bind.port());
                         if checking.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -1059,7 +1197,18 @@ fn serve(
         let router = tokio::task::spawn_blocking(move || reach.close());
         let left = server.goodbye().await;
         // Those who did leave in time are handled in any case.
-        if !(resources.settle(std::time::Duration::from_secs(1)) && left) {
+        let drained = resources.settle(std::time::Duration::from_secs(10));
+        if !drained {
+            if let Some(restart::Prepared::Update(update)) = restart_next.take() {
+                update.discard();
+            }
+            println!(
+                "{} database drain unconfirmed: {} unconfirmed write-capable requests, automatic restart cancelled",
+                stamp(),
+                outstanding.load(std::sync::atomic::Ordering::Acquire)
+            );
+        }
+        if !(drained && left) {
             println!("{} the resources didn't hear of every player leaving in time", stamp());
         }
         if !store::flush(std::time::Duration::from_secs(2)) {
@@ -1357,6 +1506,10 @@ fn bot(
     let mut reported=std::collections::BTreeMap::new();
     let mut cycle=None;
     let mut next_hold=Instant::now();
+    let mut next_throw=Instant::now();
+    let mut loose=std::collections::BTreeMap::new();
+    let mut thrown:Option<(u64,Instant,u32)>=None;
+    let mut stood=[0f32;3];
     let mut hat_tick = None;
     let mut bare = std::collections::HashMap::<u32, u32>::new();
     let mut mirror_from = None;
@@ -1380,7 +1533,9 @@ fn bot(
         Err(e) => return eprintln!("{key}: {e}"),
     };
     let centre: Vec<f32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    let centre = [centre.first().copied().unwrap_or(0.0), centre.get(1).copied().unwrap_or(0.0), centre.get(2).copied().unwrap_or(0.0)];
+    let mut centre = [centre.first().copied().unwrap_or(0.0), centre.get(1).copied().unwrap_or(0.0), centre.get(2).copied().unwrap_or(0.0)];
+    // Said once it is in: Free Roam, as a game says, so an admin may move it.
+    let mut said_mode = false;
     println!("{} bot {name} ({}) connecting to {server}", stamp(), &identity.public_hex()[..8]);
     let client = match Client::connect_bot(server, name, identity) {
         Ok(c) => c,
@@ -1400,6 +1555,7 @@ fn bot(
     let mut car: Option<(u32, PlayerState)> = None;
     let mut car_asked = false;
     let mut last_said = Instant::now();
+    let mut last_event: Option<Instant> = None;
     let mut player_pose_seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut player_pose_updates = 0u32;
     loop {
@@ -1429,14 +1585,41 @@ fn bot(
                 if !seen.contains_key(&(holder,id)) {println!("no longer holding holder={holder} item={id}");}
             }
             reported=seen;
+            for item in v.things.values() {
+                if let Place::Loose{pos,moving,..}=item.place && loose.insert(item.id,moving)!=Some(moving) {
+                    println!("{} item={} at {:.1} {:.1} {:.1}",if moving {"flying"} else {"lies"},item.id,pos[0],pos[1],pos[2]);
+                }
+            }
+            loose.retain(|id,_| {
+                let still=v.things.get(id).is_some_and(|t|matches!(t.place,Place::Loose{..}));
+                if !still {println!("no longer lying item={id}");}
+                still
+            });
             if let Some(prop)=hold && v.things_enabled && now>=next_hold {
-                let on=now.duration_since(start).as_secs()%20<10;
-                match (on,mine) {
-                    (true,None)=>client.thing(ThingAction::Make{prop,slot:Slot::Right}),
-                    (false,Some(item))=>client.thing(ThingAction::Stow{id:item.id,rev:item.rev}),
+                next_hold=now+Duration::from_millis(500);
+                let phase=now.duration_since(start).as_secs()%30/10;
+                let mine=mine.copied();
+                let lying=thrown.and_then(|(id,_,_)|v.things.get(&id)).filter(|t|matches!(t.place,Place::Loose{..}));
+                match (phase,mine,lying) {
+                    (0,None,None)=>client.thing(ThingAction::Make{prop,slot:Slot::Right}),
+                    (1,Some(item),_)=>{
+                        thrown=Some((item.id,now,0u32));
+                        client.thing(ThingAction::Drop{id:item.id,rev:item.rev,pos:[stood[0],stood[1],stood[2]+1.]});
+                    }
+                    (2,Some(item),_)=>client.thing(ThingAction::Stow{id:item.id,rev:item.rev}),
+                    (0|2,None,Some(item))=>client.thing(ThingAction::Stow{id:item.id,rev:item.rev}),
                     _=>{}
                 }
-                next_hold=now+Duration::from_millis(500);
+            }
+            // A short throw: four metres in a second, and down.
+            if let Some((id,at,seq))=thrown.as_mut() && now>=next_throw
+                && let Some(item)=v.things.get(&*id) && matches!(item.place,Place::Loose{moving:true,..}) {
+                next_throw=now+Duration::from_millis(100);
+                let t=now.duration_since(*at).as_secs_f32().min(1.);
+                let pos=[stood[0]+4.*t,stood[1],stood[2]+1.-2.*t*t];
+                *seq+=1;
+                if t<1. {client.thing_at(larp_net::proto::ThingMotion{id:*id,rev:item.rev,seq:*seq,pos});}
+                else {client.thing(ThingAction::Rest{id:*id,rev:item.rev,pos});}
             }
         }
         bare.retain(|id, item| {
@@ -1480,9 +1663,42 @@ fn bot(
                 None => client.emit("chat:message", vec![line.clone().into()]),
             }
         }
+        if let Some(event) = &talk.event
+            && v.id.is_some()
+            && event_due(last_event.map(|t| t.elapsed()), event.every)
+        {
+            last_event = Some(Instant::now());
+            client.emit(&event.name, event.args.clone());
+        }
+        if v.id.is_some() && !said_mode {
+            said_mode = true;
+            client.emit("sixm:mode", vec![false.into()]);
+        }
         for e in client.events() {
             println!("{} {e}", stamp());
             match e {
+                // An admin's /tp: stand or walk beside the player it names.
+                Event::Script { name, args }
+                    if name == "moderation:move"
+                        && args.first().and_then(|a| a.as_str()) == Some("summon") =>
+                {
+                    let to = args.get(3).and_then(|a| a.as_u64()).map(|t| t as u32);
+                    if let Some((s, _)) = to.and_then(|t| v.states.get(&t)) {
+                        centre = [s.pos[0] + 2.0, s.pos[1], s.pos[2]];
+                        println!("{} moved by an admin to #{}", stamp(), to.unwrap_or(0));
+                    }
+                }
+                // An admin's group move: go to the slot's place, as a game does.
+                Event::Script { name, args }
+                    if name == "moderation:move"
+                        && args.first().and_then(|a| a.as_str()) == Some("summon_group") =>
+                {
+                    let code = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                    if let Some((slot, at)) = group_landing(code) {
+                        centre = at;
+                        println!("{} moved by an admin's group to slot {slot}", stamp());
+                    }
+                }
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -1714,6 +1930,7 @@ fn bot(
             if dead_at.is_some() {
                 state = dead(state, &mut held);
             }
+            stood=state.pos;
             client.send_state(state);
         } else if stand && v.id.is_some() {
             seq += 1;
@@ -1736,6 +1953,7 @@ fn bot(
             if dead_at.is_some() {
                 state = dead(state, &mut held);
             }
+            stood=state.pos;
             client.send_state(state);
         } else if walk && v.id.is_some() {
             seq += 1;
@@ -1749,6 +1967,7 @@ fn bot(
             if dead_at.is_some() {
                 state = dead(state, &mut held);
             }
+            stood=state.pos;
             client.send_state(state);
         }
         if seconds > 0.0 && start.elapsed().as_secs_f32() >= seconds {
@@ -1757,6 +1976,84 @@ fn bot(
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    fn plan(
+        name: &str,
+        args: Option<&str>,
+        every: Option<f32>,
+    ) -> Result<Option<ClientEvent>, String> {
+        event_plan(Some(name.into()), args.map(Into::into), every)
+    }
+
+    #[test]
+    fn the_arguments_are_a_json_array_and_default_to_none() {
+        let e = plan("shop:buy", Some(r#"["bread", 2, {"a": null}]"#), None).unwrap().unwrap();
+        assert_eq!(e.name, "shop:buy");
+        assert_eq!(e.args, vec![serde_json::json!("bread"), serde_json::json!(2), serde_json::json!({"a": null})]);
+        assert_eq!(e.every, 0.0);
+        assert!(plan("shop:buy", None, None).unwrap().unwrap().args.is_empty());
+        assert!(plan("shop:buy", Some("[]"), None).unwrap().unwrap().args.is_empty());
+    }
+
+    #[test]
+    fn what_is_not_an_event_is_refused_with_a_reason() {
+        for args in [r#"{"a": 1}"#, "7", r#""text""#, "null", "[1,", ""] {
+            let why = plan("e", Some(args), None).err().unwrap_or_default();
+            assert!(why.contains("JSON array"), "{args:?}: {why:?}");
+        }
+        for name in ["", "  "] {
+            assert!(plan(name, None, None).err().unwrap_or_default().contains("event name"));
+        }
+        for every in [-1.0, 0.05, f32::NAN, f32::INFINITY] {
+            assert!(plan("e", None, Some(every)).err().unwrap_or_default().contains("--event-every"), "{every}");
+        }
+        assert!(plan("e", None, Some(0.1)).is_ok());
+    }
+
+    #[test]
+    fn arguments_without_an_event_are_refused() {
+        assert!(event_plan(None, None, None).unwrap().is_none());
+        assert!(event_plan(None, Some("[]".into()), None).is_err());
+        assert!(event_plan(None, None, Some(1.0)).is_err());
+    }
+
+    /// The bot lands where a game would: on the uneven old rings, then 5 m
+    /// rings out to 70 m, never past where the server still counts it arrived.
+    #[test]
+    fn a_group_slot_lands_where_a_game_puts_it() {
+        let far = |slot: u8| {
+            let (s, [x, y, z]) = group_landing(&format!("{slot} 100 -200 3")).unwrap();
+            assert_eq!((s, z), (slot, 3.0));
+            (x - 100.0).hypot(y + 200.0)
+        };
+        for (slot, radius) in [(0, 16.0), (6, 29.0), (30, 42.0), (63, 55.0), (249, 70.0)] {
+            assert!(
+                (far(slot) - radius).abs() < 1e-2,
+                "slot {slot}: {}",
+                far(slot)
+            );
+        }
+        for code in ["250 0 0 0", "1 2 3", "x 0 0 0", "1 0 0 0 0", ""] {
+            assert!(group_landing(code).is_none(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn an_event_goes_at_once_then_once_or_every_so_often() {
+        let secs = |s: f32| Some(Duration::from_secs_f32(s));
+        // Never sent: now, repeating or not.
+        assert!(event_due(None, 0.0) && event_due(None, 2.0));
+        // Send once: never again.
+        assert!(!event_due(secs(0.0), 0.0) && !event_due(secs(3600.0), 0.0));
+        // Every 2 s: not before.
+        assert!(!event_due(secs(1.9), 2.0));
+        assert!(event_due(secs(2.0), 2.0) && event_due(secs(5.0), 2.0));
     }
 }
 

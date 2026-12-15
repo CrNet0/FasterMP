@@ -109,12 +109,98 @@ fn commands_run_with_their_arguments() {
          register_command('me', function(src, args, raw) print('me', raw) end)",
     )
     .unwrap();
-    assert_eq!(vm.command_info("kick"), Some(CommandInfo { name: "kick".into(), help: "kicks".into(), restricted: true }));
+    assert_eq!(
+        vm.command_info("kick"),
+        Some(CommandInfo {
+            name: "kick".into(),
+            help: "kicks".into(),
+            restricted: true,
+            usage: String::new(),
+            details: vec![],
+            complete: vec![]
+        })
+    );
     assert_eq!(vm.commands().len(), 2);
     assert_eq!(vm.command("kick", 3, &["4".into(), "bye".into()], "kick 4 bye"), Some(Ok(())));
     assert_eq!(vm.command("nope", 0, &[], "nope"), None);
     assert_eq!(*printed.borrow(), vec!["[test] 3 2 4 kick 4 bye"]);
     assert!(vm.load("t", "register_command('two words', function() end)").is_err());
+}
+
+#[test]
+fn a_command_says_how_it_is_typed_and_what_its_values_mean() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "register_command('tp', function() end, {help = 'go', usage = '/tp [name]', details = {'name: a player', 'none: your waypoint'}})
+         register_command('odd', function() end, {usage = 5, details = 'not a list'})
+         register_command('mixed', function() end, {details = {'one', 2, 'three'}})",
+    )
+    .unwrap();
+    let tp = vm.command_info("tp").unwrap();
+    assert_eq!(
+        (tp.usage.as_str(), tp.details),
+        (
+            "/tp [name]",
+            vec![
+                "name: a player".to_owned(),
+                "none: your waypoint".to_owned()
+            ]
+        )
+    );
+    // A number is taken as text; any other wrong type is left out, not an error.
+    let odd = vm.command_info("odd").unwrap();
+    assert_eq!((odd.usage.as_str(), odd.details.len()), ("5", 0));
+    assert_eq!(
+        vm.command_info("mixed").unwrap().details,
+        ["one", "2", "three"]
+    );
+    // Kept short.
+    vm.load("long", "register_command('long', function() end, {usage = string.rep('x', 500), details = table.create(40, string.rep('y', 500))})").unwrap();
+    let long = vm.command_info("long").unwrap();
+    assert_eq!(
+        (
+            long.usage.chars().count(),
+            long.details.len(),
+            long.details[0].chars().count()
+        ),
+        (120, 12, 160)
+    );
+}
+
+#[test]
+fn a_command_lists_the_words_tab_offers_for_its_values() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "register_command('weather', function() end, {complete = {{'rain', 'sunny'}, {'now'}}})
+         register_command('blips', function() end, {complete = {'on', 'off'}})
+         register_command('odd', function() end, {complete = {{'two words', '', 5, 'ok'}, 'not a list', {'fine'}}})
+         register_command('bad', function() end, {complete = 'rain'})",
+    )
+    .unwrap();
+    let words = |name: &str| vm.command_info(name).unwrap().complete;
+    assert_eq!(words("weather"), [vec!["rain", "sunny"], vec!["now"]]);
+    assert_eq!(
+        words("blips"),
+        [vec!["on", "off"]],
+        "one list: the first value's"
+    );
+    // Only single words; a list that isn't one stands for no words there.
+    assert_eq!(
+        words("odd"),
+        [vec!["ok".to_owned()], vec![], vec!["fine".to_owned()]]
+    );
+    assert!(words("bad").is_empty());
+    vm.load(
+        "long",
+        "register_command('long', function() end, {complete = {table.create(200, 'w'), {string.rep('x', 40), 'y'}}})",
+    )
+    .unwrap();
+    assert_eq!(
+        words("long").iter().map(Vec::len).collect::<Vec<_>>(),
+        [128, 1]
+    );
 }
 
 #[test]
@@ -161,6 +247,32 @@ fn hosts_add_functions() {
     assert_eq!(*got.borrow(), vec![("chat:message".to_owned(), vec![json!("hi"), json!(null), json!([1, 2])])]);
     // net.on is still there beside the host's emit.
     assert_eq!(vm.eval("return type(net.on)").unwrap(), json!("function"));
+}
+
+/// What crosses into the host as JSON is walked first: the conversion itself recurses with no limit.
+#[test]
+fn a_value_too_deep_or_too_shared_is_not_turned_into_json() {
+    let (vm, _) = vm();
+    let nest = |levels: usize| format!("(function() local t = 1 for i = 1, {levels} do t = {{t}} end return t end)()");
+    let written = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+    // As deep as a page's messages may be.
+    let deep = nest(32);
+    let expected = written(32);
+    assert_eq!(vm.eval(&format!("return json.encode({deep})")).unwrap(), json!(expected));
+    // Deeper, or a table that holds itself: said, where before the process ended.
+    let deeper = nest(64);
+    let e = vm.eval(&format!("return json.encode({deeper})")).unwrap_err();
+    assert!(e.contains("nested too deeply"), "{e}");
+    assert!(vm.eval(&format!("return {deeper}")).unwrap_err().contains("nested too deeply"));
+    vm.load("t", "ring = {} ring.self = ring").unwrap();
+    assert!(vm.eval("return json.encode(ring)").unwrap_err().contains("nested too deeply"));
+    // One table shared so often that writing it out in full has no end: twenty levels of two make
+    // three million values, and none of it is deeper than the limit.
+    vm.load("t", "shared = {1} for i = 1, 20 do shared = {shared, shared} end").unwrap();
+    let e = vm.eval("return json.encode(shared)").unwrap_err();
+    assert!(e.contains("too much"), "{e}");
+    // Shared a few times is fine, as ever.
+    assert_eq!(vm.eval("local p = {x = 1} return json.encode({p, p, p})").unwrap(), json!(r#"[{"x":1},{"x":1},{"x":1}]"#));
 }
 
 #[test]
@@ -212,4 +324,43 @@ fn every_script_we_ship_loads() {
             panic!("{}: {e}", path.display());
         }
     }
+}
+
+#[test]
+fn too_many_timers_at_once_are_refused_until_some_are_gone() {
+    let (vm, _) = vm();
+    // As many as a busy page may want.
+    vm.load(
+        "t",
+        "for i = 1, 1024 do set_timeout(60000, function() end) end",
+    )
+    .unwrap();
+    // One more is refused, and says why.
+    let e = vm
+        .eval("return set_timeout(60000, function() end)")
+        .unwrap_err();
+    assert!(e.contains("too many timers at once (1024)"), "{e}");
+    // One cleared opens room for one more.
+    vm.eval("clear_timer(1)").unwrap();
+    assert_eq!(
+        vm.eval("return set_timeout(0, function() end)").unwrap(),
+        json!(1025)
+    );
+    // Clearing one that is not there opens nothing.
+    vm.eval("clear_timer(1)").unwrap();
+    assert!(vm.eval("return set_interval(10, function() end)").is_err());
+    // One that ran frees its place too.
+    assert!(vm.tick().is_empty());
+    assert_eq!(
+        vm.eval("return set_interval(10, function() end)").unwrap(),
+        json!(1026)
+    );
+    // An interval keeps its place until it is cleared.
+    assert!(vm.tick().is_empty());
+    assert!(vm.eval("return set_timeout(0, function() end)").is_err());
+    vm.eval("clear_timer(1026)").unwrap();
+    assert_eq!(
+        vm.eval("return set_timeout(0, function() end)").unwrap(),
+        json!(1027)
+    );
 }

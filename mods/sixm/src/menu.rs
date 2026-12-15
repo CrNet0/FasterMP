@@ -62,6 +62,35 @@ fn join_asked(m: &Mod, server: &Listed, signed_in: bool) {
     }
 }
 
+/// The server the game is in, or is joining ([`net::destination`]), as the
+/// browsers mark it.
+fn connected(at: &Option<(String, Option<String>)>) -> Option<crate::ui::list::Connected<'_>> {
+    at.as_ref()
+        .map(|(address, pin)| crate::ui::list::Connected {
+            address,
+            pin: pin.as_deref(),
+        })
+}
+
+fn is_current(at: &Option<(String, Option<String>)>, server: &Listed) -> bool {
+    connected(at).is_some_and(|c| c.is(&server.listing.fingerprint, &server.join))
+}
+
+/// Leaves the server from the browser, as the console's `disconnect` does.
+fn leave(m: &Mod) {
+    // A join under way ends here, not later as one that got no answer.
+    let cancelled = with(|s| s.joining.is_some());
+    with(State::forget_join);
+    if net::disconnect_and_clear(m) {
+        let note = if cancelled {
+            "Join cancelled. Pick a server to join."
+        } else {
+            "Disconnected. Pick a server to join."
+        };
+        with(|s| s.note = Some((note.into(), Tone::Good)));
+    }
+}
+
 pub(crate) fn unset_name(name: &str) -> bool {
     let name = name.trim();
     name.is_empty()
@@ -447,7 +476,7 @@ fn sorted(mut servers: Vec<Listed>, story: bool) -> Vec<Listed> {
         old(a)
             .cmp(&old(b))
             .then(other(a).cmp(&other(b)))
-            .then(b.listing.players.len().cmp(&a.listing.players.len()))
+            .then(b.listing.occupancy().cmp(&a.listing.occupancy()))
             .then(a.listing.name.cmp(&b.listing.name))
     });
     servers
@@ -491,6 +520,7 @@ fn directory_text(s: &str, limit: usize) -> String {
 }
 fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> serde_json::Value {
     use serde_json::json;
+    let at = net::destination();
     let found: Vec<_> = servers.iter().take(DIRECTORY_LIMIT).map(|s| {
         let (mode, name) = mode(&s.listing.name);
         json!({
@@ -499,8 +529,9 @@ fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> s
             "description": directory_text(&s.listing.description, 150),
             "tags": s.listing.tags.iter().take(4).map(|v| directory_text(v, 19)).collect::<Vec<_>>(),
             "mode": match mode { Some(true) => "story", Some(false) => "free", _ => "other" },
-            "players": s.listing.players.len(), "capacity": s.listing.max_players,
+            "players": s.listing.occupancy(), "capacity": s.listing.max_players,
             "compatible": s.listing.version == larp_net::proto::VERSION,
+            "connected": is_current(&at, s),
         })
     }).collect();
     let (setup, note, joining, confirmed) = with(|s| {
@@ -645,6 +676,10 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                     Err("That server is no longer listed. Try refreshing.")
                 }
             }
+            "disconnect" if !wants_text() => {
+                leave(m);
+                Ok(())
+            }
             "switch" if !wants_text() => {
                 if let Some(s) = server().filter(|s| with(|st| st.confirm.as_ref() == Some(&s.key)))
                 {
@@ -704,11 +739,76 @@ fn opening_directory(m: &Mod) {
     }
 }
 
+/// Follows a join under way, the browser open or not: it closes as the
+/// join starts ([`begin_listed`]), and opens again with why if the join
+/// doesn't get through. True once joined.
+fn follow_join(m: &Mod) -> bool {
+    let refused = with(State::take_refusal);
+    if let Some((server, reason)) = refused {
+        let shared = net::sharing_fluxer();
+        net::disconnect_and_clear(m);
+        reopen(m);
+        if let Some(hint) = name_refusal(&reason) {
+            set_setup(m, Some(&server), Some(hint));
+        } else if reason.starts_with("Fluxer sign-in required") && !shared && crate::fluxer::view().account.is_some() {
+            // Signed in, but joined some way that does not send the account
+            // (an address typed in, the console).
+            with(|s| s.note = Some(("This server requires Fluxer: join it from the F8 server list.".into(), Tone::Warn)));
+        } else if reason.starts_with("Fluxer sign-in required") {
+            with(|s| s.note = Some(("This server needs a Fluxer sign-in: sign in with Fluxer, then join again.".into(), Tone::Warn)));
+        } else if reason.starts_with("Your Fluxer name") {
+            // Says what to change on Fluxer: shown whole.
+            with(|s| s.note = Some((reason.clone(), Tone::Warn)));
+        } else {
+            with(|s| s.note = Some((cut(&reason, 50), Tone::RED)));
+        }
+    }
+    if let Some((server, why)) = with(State::take_join_error) {
+        net::disconnect_and_clear(m);
+        reopen(m);
+        join_failed(m, &server, &why);
+    }
+    let connected = net::joined();
+    if let Some((join, accepted)) = with(|s| s.join_result(connected, Instant::now())) {
+        let (_, name) = mode(&join.server.listing.name);
+        if accepted {
+            crate::ui::notify(&m, 
+                &format!(
+                    "sixm: you are in {name}  ({}: servers)",
+                    keys::name(m, keys::Action::Menu)
+                ),
+                5000,
+            );
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let l = &join.server.listing;
+            crate::ui::joined(m, crate::ui::store::Visit { key: join.server.key.clone(), name: l.name.clone(), join: join.server.join.clone(), fingerprint: l.fingerprint.clone(), at });
+            if is_open() {
+                set_open(m, false);
+            }
+            return true;
+        }
+        let _ = name;
+        net::disconnect_and_clear(m);
+        reopen(m);
+        join_failed(m, &join.server, NO_ANSWER);
+    }
+    false
+}
+
+/// The browser back on screen for a join that didn't get through, before
+/// what went wrong is put on it.
+fn reopen(m: &Mod) {
+    if !is_open() {
+        set_open(m, true);
+    }
+}
+
 pub fn tick(m: &Mod) {
     // Start the hidden helper while the game is loading, not on F8. It has
     // no focus or visible pane until a directory snapshot is ready to show.
     if m.seconds() >= 0.8 && !with(|s| std::mem::replace(&mut s.prewarm_checked, true)) {
         let dir = m.data_dir();
+        crate::nui::configure_from(&dir);
         if !crate::ui::usable(m) && !dir.join("no-nui-browser.txt").exists() && !dir.join("no-nui-preload.txt").exists() {
             match crate::directory::prewarm() {
                 Ok(()) => m.log("menu: starting hidden NUI preload"),
@@ -743,55 +843,16 @@ pub fn tick(m: &Mod) {
             set_open_for_name(m, !is_open());
         }
     }
+    // A join may have started in the browser, which closed then, or in the
+    // console.
+    if follow_join(m) {
+        return;
+    }
     if !is_open() {
         if crate::directory::idle() && !with(|s| std::mem::replace(&mut s.prewarmed, true)) {
             m.log("menu: NUI preloaded while hidden");
         }
         return;
-    }
-    // Process a join while the console is open too; it may have started there.
-    let refused = with(State::take_refusal);
-    if let Some((server, reason)) = refused {
-        let shared = net::sharing_fluxer();
-        net::disconnect_and_clear(m);
-        if let Some(hint) = name_refusal(&reason) {
-            set_setup(m, Some(&server), Some(hint));
-        } else if reason.starts_with("Fluxer sign-in required") && !shared && crate::fluxer::view().account.is_some() {
-            // Signed in, but joined some way that does not send the account
-            // (an address typed in, the console).
-            with(|s| s.note = Some(("This server requires Fluxer: join it from the F8 server list.".into(), Tone::Warn)));
-        } else if reason.starts_with("Fluxer sign-in required") {
-            with(|s| s.note = Some(("This server needs a Fluxer sign-in: sign in with Fluxer, then join again.".into(), Tone::Warn)));
-        } else if reason.starts_with("Your Fluxer name") {
-            // Says what to change on Fluxer: shown whole.
-            with(|s| s.note = Some((reason.clone(), Tone::Warn)));
-        } else {
-            with(|s| s.note = Some((cut(&reason, 50), Tone::RED)));
-        }
-    }
-    if let Some((server, why)) = with(State::take_join_error) {
-        net::disconnect_and_clear(m);
-        join_failed(m, &server, &why);
-    }
-    let connected = net::joined();
-    if let Some((join, accepted)) = with(|s| s.join_result(connected, Instant::now())) {
-        let (_, name) = mode(&join.server.listing.name);
-        if accepted {
-            crate::ui::notify(&m, 
-                &format!(
-                    "sixm: you are in {name}  ({}: servers)",
-                    keys::name(m, keys::Action::Menu)
-                ),
-                5000,
-            );
-            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let l = &join.server.listing;
-            crate::ui::joined(m, crate::ui::store::Visit { key: join.server.key.clone(), name: l.name.clone(), join: join.server.join.clone(), fingerprint: l.fingerprint.clone(), at });
-            return set_open(m, false);
-        }
-        let _ = name;
-        net::disconnect_and_clear(m);
-        join_failed(m, &join.server, NO_ANSWER);
     }
     if console::is_open() {
         // The console draws over a browser kept open (a join or the name
@@ -915,7 +976,11 @@ pub fn tick(m: &Mod) {
     if (keys::pressed(m,keys::Action::Accept))
         && let Some(server) = servers.get(with(|s| s.at))
     {
-        choose(m, server);
+        if is_current(&net::destination(), server) {
+            leave(m);
+        } else {
+            choose(m, server);
+        }
     }
     // Switching mode has a key of its own: pressing join twice (A is also
     // sprint, and the list opens by itself) changed it unasked.
@@ -1071,6 +1136,7 @@ fn settings_tick(m: &Mod) {
             switching: crate::modeswitch::busy(),
         },
         players: players.as_deref(),
+        chat_ids: crate::chat_ids::shown(),
     };
     for action in crate::ui::settings(m, &view) {
         let said = match action {
@@ -1095,6 +1161,7 @@ fn settings_tick(m: &Mod) {
             Action::CheckUpdates => Ok(crate::update::check_now(m)),
             Action::Nameplates(on) => crate::nameplates::set_shown(m, on),
             Action::NameplateRange(metres) => crate::nameplates::set_range(m, metres),
+            Action::ChatIds(on) => crate::chat_ids::set_shown(m, on),
             // The mode chosen here is the one the game starts in, too.
             Action::Mode { story: wants } => {
                 if let Err(e) = story::prefer(m, wants) {
@@ -1186,6 +1253,7 @@ pub(crate) fn rgb(tone: Tone) -> [u8; 3] {
 fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     use crate::ui::browser::{Action, Naming, Pad, View};
     let name = net::name(m);
+    let destination = net::destination();
     // No browsing under the default name: it is asked for first.
     if unset_name(&name) && with(|s| s.setup.is_none() && s.joining.is_none()) {
         set_setup(m, None, None);
@@ -1237,17 +1305,24 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
             failed: fluxer.failed.as_deref(),
             name_fits: fluxer.username.as_deref().is_some_and(|u| valid_name(u) && u != name),
         },
+        connected: connected(&destination),
     };
     let listed = |key: &str| servers.iter().find(|s| s.key == key);
-    // Back from Fluxer, with a server waiting to be joined.
-    if let Some((key, fingerprint)) = crate::fluxer::take_join()
-        && let Some(server) = listed(&key)
-        && server.listing.fingerprint == fingerprint
-    {
-        with(|s| s.chosen = Some(key.clone()));
+    // Back from Fluxer, with a server waiting to be joined. A join that
+    // starts closes the browser: not drawn again, or the notice that the
+    // join is under way would go (review of #239).
+    if let Some(server) = waiting_join(crate::fluxer::take_join(), servers) {
+        with(|s| s.chosen = Some(server.key.clone()));
         choose_listed(m, server, true);
+        if !is_open() {
+            return;
+        }
     }
     for action in crate::ui::browse(m, &view) {
+        // An earlier action started a join, which closed the browser.
+        if !is_open() {
+            return;
+        }
         match action {
             Action::Close => {
                 if !unset_name(&net::name(m)) {
@@ -1264,6 +1339,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                     choose(m, server);
                 }
             }
+            Action::Disconnect => leave(m),
             Action::Switch(key) => {
                 if let Some(server) = listed(&key).filter(|s| with(|st| st.confirm.as_ref() == Some(&s.key))) {
                     return switch(m, server);
@@ -1305,8 +1381,24 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                     }
                 }
             }
+            Action::FluxerCommunity => {
+                let note = match crate::fluxer::open_browser(crate::fluxer::COMMUNITY) {
+                    Ok(()) => ("Opened SixM's Fluxer in your web browser.", Tone::Good),
+                    Err(_) => ("Could not open your web browser.", Tone::RED),
+                };
+                with(|s| s.note = Some((note.0.into(), note.1)));
+            }
         }
     }
+}
+
+/// The server a Fluxer sign-in was started for, if it is still listed with
+/// the same fingerprint.
+fn waiting_join(waiting: Option<(String, String)>, servers: &[Listed]) -> Option<&Listed> {
+    let (key, fingerprint) = waiting?;
+    servers
+        .iter()
+        .find(|s| s.key == key && s.listing.fingerprint == fingerprint)
 }
 
 fn begin_join(m: &Mod, server: &Listed) {
@@ -1327,16 +1419,25 @@ fn begin_listed(m: &Mod, server: &Listed, share: bool) {
     let fingerprint = &server.listing.fingerprint;
     let pin = (!server.key.is_empty() || !fingerprint.is_empty()).then_some(fingerprint.as_str());
     match net::connect_listed(m, &server.join, pin, required && share) {
-        Ok(_) => with(|s| {
-            s.joining = Some(Join {
-                server: server.clone(),
-                since: Instant::now(),
+        Ok(_) => {
+            with(|s| {
+                s.joining = Some(Join {
+                    server: server.clone(),
+                    since: Instant::now(),
+                });
+                s.refusal = None;
+                s.join_error = None;
+                s.setup = None;
+                s.note = None;
             });
-            s.refusal = None;
-            s.join_error = None;
-            s.setup = None;
-            s.note = None;
-        }),
+            // Out of the way while the join goes on, so the game shows the
+            // switch; [`follow_join`] brings it back if the join fails.
+            if is_open() {
+                set_open(m, false);
+                let (_, name) = mode(&server.listing.name);
+                crate::ui::notify(m, &format!("Joining {}…", cut(name, 40)), 4000);
+            }
+        }
         Err(e) => join_failed(m, server, &e),
     }
 }
@@ -1516,8 +1617,9 @@ pub fn resume(m: &Mod, server: &Listed) {
 
 fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     let (at, joining, note) = with(|s| (s.at, s.joining.clone(), s.note.clone()));
+    let destination = net::destination();
     let mut p = Panel::new(COLUMNS);
-    let online: usize = servers.iter().map(|s| s.listing.players.len()).sum();
+    let online: usize = servers.iter().map(|s| s.listing.occupancy()).sum();
     let count = format!("{} servers  {online} playing", servers.len());
     p.row(
         Band::Title,
@@ -1570,8 +1672,8 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
             Some(false) => ("ONLINE", Tone::Value),
             None => ("ANY MODE", Tone::Dim),
         };
-        let players = format!("{} / {} players", l.players.len(), l.max_players);
-        let busy = if l.players.is_empty() {
+        let players = format!("{} / {} players", l.occupancy(), l.max_players);
+        let busy = if l.occupancy() == 0 {
             Tone::Dim
         } else {
             Tone::Good
@@ -1579,6 +1681,10 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         let band = if here { Band::Selected } else { Band::Plain };
         let end = if old {
             "OTHER VERSION".to_owned()
+        } else if here && is_current(&destination, s) && joining.is_some() {
+            "ENTER to cancel join".to_owned()
+        } else if here && is_current(&destination, s) {
+            "ENTER to disconnect".to_owned()
         } else if here {
             "ENTER to join".to_owned()
         } else {
@@ -1592,7 +1698,7 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
                 (COLUMNS - 1 - end.len() as u16, end, Tone::Heading),
             ],
         );
-        let fill = l.players.len() as f32 / l.max_players.max(1) as f32;
+        let fill = (l.occupancy() as f32 / l.max_players.max(1) as f32).min(1.0);
         p.row(
             Band::Meter {
                 fill,
@@ -1618,8 +1724,16 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         if !l.description.is_empty() {
             p.row(Band::Plain, [(1, cut(&l.description, 50), Tone::Text)]);
         }
-        let who = if l.players.is_empty() {
+        let who = if l.occupancy() == 0 {
             "Nobody is in. Be the first.".to_owned()
+        } else if l.players.is_empty() {
+            "Player names unavailable.".to_owned()
+        } else if l.occupancy() > l.players.len() {
+            format!(
+                "In now (+{} more): {}",
+                l.occupancy() - l.players.len(),
+                l.players.join(", ")
+            )
         } else {
             format!("In now: {}", l.players.join(", "))
         };
@@ -1671,6 +1785,48 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fluxer_sign_in_joins_only_the_server_it_was_for() {
+        let mut server = listed("online");
+        server.listing.fingerprint = "ab".repeat(32);
+        let servers = [listed("story mode"), server.clone()];
+        let waiting = |key: &str, fingerprint: &str| Some((key.to_owned(), fingerprint.to_owned()));
+        let found = waiting_join(waiting("online", &server.listing.fingerprint), &servers);
+        assert_eq!(found.map(|s| s.key.as_str()), Some("online"));
+        // Gone from the list, or listed with another fingerprint: no join.
+        assert!(waiting_join(waiting("gone", &server.listing.fingerprint), &servers).is_none());
+        assert!(waiting_join(waiting("online", &"cd".repeat(32)), &servers).is_none());
+        assert!(waiting_join(None, &servers).is_none());
+    }
+
+    #[test]
+    fn a_join_is_followed_with_the_browser_closed() {
+        // The browser closed as the join started; the connection then drops.
+        let mut s = State {
+            open: false,
+            joining: Some(Join {
+                server: listed("online"),
+                since: Instant::now(),
+            }),
+            ..State::default()
+        };
+        s.join_error = Some("timed out".to_owned());
+        let (server, why) = s
+            .take_join_error()
+            .expect("the failure, to show on reopening");
+        assert_eq!((server.key.as_str(), why.as_str()), ("online", "timed out"));
+        assert!(s.joining.is_none());
+        // And one let in is seen as joined, open or not.
+        s.joining = Some(Join {
+            server: listed("online"),
+            since: Instant::now(),
+        });
+        assert!(
+            s.join_result(true, Instant::now())
+                .is_some_and(|(_, ok)| ok)
+        );
+    }
 
     fn listed(mode: &str) -> Listed {
         Listed {

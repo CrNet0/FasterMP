@@ -66,6 +66,76 @@ pub struct CommandInfo {
     pub help: String,
     /// Only the server's console and its admins may run it (on the server).
     pub restricted: bool,
+    /// How it is typed, as `/tp [name or #id]`, for `/help <command>`.
+    pub usage: String,
+    /// What each of its values means, a line each, for `/help <command>`.
+    pub details: Vec<String>,
+    /// The words Tab offers for each of its values in turn (the first
+    /// list for the first value), as weather names for `/weather`.
+    pub complete: Vec<Vec<String>>,
+}
+
+/// The longest `usage` and detail line kept, and the most detail lines.
+const USAGE_MAX: usize = 120;
+const DETAIL_MAX: usize = 160;
+const DETAILS_MAX: usize = 12;
+/// The most values `complete` lists words for, words for each, and letters
+/// in a word.
+const COMPLETE_ARGS: usize = 8;
+const COMPLETE_WORDS: usize = 128;
+const WORD_MAX: usize = 32;
+
+/// `complete`'s words: a list of lists, one for each value, or one list of
+/// words for the first. A word is one word, kept as it is; anything else
+/// is left out.
+fn complete_words(list: &Table) -> Vec<Vec<String>> {
+    let word = |v: &mlua::Value| match v {
+        mlua::Value::String(s) => s.to_str().ok().map(|s| s.to_string()).filter(|w| {
+            !w.is_empty() && w.chars().count() <= WORD_MAX && !w.contains(char::is_whitespace)
+        }),
+        _ => None,
+    };
+    let words = |t: &Table| -> Vec<String> {
+        t.clone()
+            .sequence_values::<mlua::Value>()
+            .flatten()
+            .filter_map(|v| word(&v))
+            .take(COMPLETE_WORDS)
+            .collect()
+    };
+    let first: Vec<mlua::Value> = list
+        .clone()
+        .sequence_values::<mlua::Value>()
+        .flatten()
+        .collect();
+    if matches!(first.first(), Some(mlua::Value::String(_))) {
+        return vec![words(list)];
+    }
+    first
+        .iter()
+        .take(COMPLETE_ARGS)
+        .map(|v| {
+            if let mlua::Value::Table(t) = v {
+                words(t)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// [`complete_words`] as the table a script reads back.
+fn complete_table(lua: &Lua, lists: &[Vec<String>]) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    for words in lists {
+        out.raw_push(lua.create_sequence_from(words.iter().cloned())?)?;
+    }
+    Ok(out)
+}
+
+/// `s` cut to at most `max` characters.
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// `source` as a chunk of source text. Every script is loaded through here.
@@ -87,6 +157,9 @@ pub struct Vm {
     /// Its timers: id -> { at, every, fn } (at: seconds on its clock).
     timers: Table,
     next_timer: Rc<Cell<i64>>,
+    /// How many of its timers are live, so one more can be refused without
+    /// counting the table (cleared ones leave holes).
+    live_timers: Rc<Cell<i64>>,
     deadline: Rc<Cell<Option<Instant>>>,
     strict_nui_deadline: Rc<Cell<bool>>,
     limits: Limits,
@@ -151,6 +224,7 @@ impl Vm {
             commands: lua.create_table().map_err(err)?,
             timers: lua.create_table().map_err(err)?,
             next_timer: Rc::new(Cell::new(1)),
+            live_timers: Rc::new(Cell::new(0)),
             deadline,
             strict_nui_deadline,
             limits,
@@ -248,15 +322,36 @@ impl Vm {
                 c.raw_set("fn", f)?;
                 c.raw_set("help", opts.as_ref().and_then(|o| o.raw_get::<Option<String>>("help").ok().flatten()).unwrap_or_default())?;
                 c.raw_set("restricted", opts.as_ref().and_then(|o| o.raw_get::<Option<bool>>("restricted").ok().flatten()).unwrap_or(false))?;
+                // Help text only: a wrong type is left out, not an error.
+                let usage = opts.as_ref().and_then(|o| o.raw_get::<Option<String>>("usage").ok().flatten()).unwrap_or_default();
+                c.raw_set("usage", clip(&usage, USAGE_MAX))?;
+                let details = lua.create_table()?;
+                if let Some(list) = opts.as_ref().and_then(|o| o.raw_get::<Option<Table>>("details").ok().flatten()) {
+                    for line in list.sequence_values::<String>().flatten().take(DETAILS_MAX) {
+                        details.raw_push(clip(&line, DETAIL_MAX))?;
+                    }
+                }
+                c.raw_set("details", details)?;
+                let complete = opts.as_ref().and_then(|o| o.raw_get::<Option<Table>>("complete").ok().flatten());
+                c.raw_set("complete", complete_table(lua, &complete.as_ref().map(complete_words).unwrap_or_default())?)?;
                 commands.raw_set(name, c)
             })?,
         )?;
 
         for (name, repeat) in [("set_timeout", false), ("set_interval", true)] {
-            let (timers, next) = (self.timers.clone(), self.next_timer.clone());
+            let (timers, next, live) = (
+                self.timers.clone(),
+                self.next_timer.clone(),
+                self.live_timers.clone(),
+            );
             self.env.raw_set(
                 name,
                 lua.create_function(move |lua, (ms, f): (f64, Function)| {
+                    if live.get() >= MOST_TIMERS {
+                        return Err(mlua::Error::runtime(format!(
+                            "too many timers at once ({MOST_TIMERS}); clear one first"
+                        )));
+                    }
                     let id = next.get();
                     next.set(id + 1);
                     let secs = (ms / 1000.0).max(0.0);
@@ -265,17 +360,28 @@ impl Vm {
                     t.raw_set("every", if repeat { secs.max(0.001) } else { 0.0 })?;
                     t.raw_set("fn", f)?;
                     timers.raw_set(id, t)?;
+                    live.set(live.get() + 1);
                     Ok(id)
                 })?,
             )?;
         }
-        let timers = self.timers.clone();
-        self.env.raw_set("clear_timer", lua.create_function(move |_, id: i64| timers.raw_set(id, Value::Nil))?)?;
+        let (timers, live) = (self.timers.clone(), self.live_timers.clone());
+        self.env.raw_set(
+            "clear_timer",
+            lua.create_function(move |_, id: i64| {
+                if !matches!(timers.raw_get::<Value>(id)?, Value::Nil) {
+                    timers.raw_set(id, Value::Nil)?;
+                    live.set(live.get() - 1);
+                }
+                Ok(())
+            })?,
+        )?;
 
         let json = lua.create_table()?;
         json.raw_set(
             "encode",
             lua.create_function(|lua, v: Value| {
+                within_json(&v)?;
                 let j: Json = lua.from_value(v)?;
                 serde_json::to_string(&j).map_err(mlua::Error::external)
             })?,
@@ -292,7 +398,28 @@ impl Vm {
     }
 
     /// Runs `f` with the time limit armed.
-    fn guarded<R>(&self, f: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
+    /// Capture only the unused portion of this turn. A continuation may shorten,
+    /// but never extend, the deadline of its callback.
+    pub fn database_budget(&self) -> Result<(), String> {
+        let deadline = self.deadline.clone();
+        let no_turn = || mlua::Error::runtime("outside VM turn");
+        let budget = self
+            .lua
+            .create_function(move |lua, (): ()| {
+                let left = deadline.get().ok_or_else(no_turn)?.saturating_duration_since(Instant::now());
+                let deadline = deadline.clone();
+                lua.create_function(move |_, (): ()| {
+                    let outer = deadline.get().ok_or_else(no_turn)?;
+                    deadline.set(Some(outer.min(Instant::now() + left)));
+                    Ok(())
+                })
+            })
+            .map_err(err)?;
+        // Not for scripts: database.luau takes it and removes it before any of them runs.
+        self.api("db").raw_set("_budget", budget).map_err(err)
+    }
+
+    pub fn guarded<R>(&self, f: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
         // Nested calls (an event fired from a script) keep the outer limit.
         let outer = self.deadline.get();
         if outer.is_none() {
@@ -378,6 +505,7 @@ impl Vm {
     pub fn eval(&self, source: &str) -> Result<Json, String> {
         self.guarded(|| {
             let v: Value = text(&self.lua, source).set_name(format!("={}", self.name)).set_environment(self.env.clone()).eval()?;
+            within_json(&v)?;
             self.lua.from_value(v)
         })
     }
@@ -450,7 +578,23 @@ impl Vm {
     pub fn commands(&self) -> Vec<CommandInfo> {
         let mut out = Vec::new();
         for (name, c) in self.commands.clone().pairs::<String, Table>().flatten() {
-            out.push(CommandInfo { name, help: c.raw_get("help").unwrap_or_default(), restricted: c.raw_get("restricted").unwrap_or(false) });
+            let details = c.raw_get::<Table>("details").map(|t| t.sequence_values::<String>().flatten().collect()).unwrap_or_default();
+            out.push(CommandInfo {
+                name,
+                help: c.raw_get("help").unwrap_or_default(),
+                restricted: c.raw_get("restricted").unwrap_or(false),
+                usage: c.raw_get("usage").unwrap_or_default(),
+                details,
+                complete: c
+                    .raw_get::<Table>("complete")
+                    .map(|t| {
+                        t.sequence_values::<Table>()
+                            .flatten()
+                            .map(|w| w.sequence_values::<String>().flatten().collect())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
@@ -491,7 +635,11 @@ impl Vm {
             if every > 0.0 {
                 let _ = t.raw_set("at", now + every);
             } else {
-                let _ = self.timers.raw_set(id, Value::Nil);
+                // One an earlier timer's call cleared meanwhile still runs, as ever; it is not counted twice.
+                if !matches!(self.timers.raw_get::<Value>(id), Ok(Value::Nil)) {
+                    let _ = self.timers.raw_set(id, Value::Nil);
+                    self.live_timers.set(self.live_timers.get() - 1);
+                }
             }
             let r = self.guarded(|| t.raw_get::<Function>("fn")?.call::<()>(()));
             if let Err(e) = r {
@@ -581,9 +729,55 @@ pub fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
     })
 }
 
+/// How deep a script's value may nest to cross into the host as JSON. The conversion recurses in Rust with
+/// no limit of its own, so a table nested far enough, or one that holds itself, would end the process.
+/// A page's messages are checked the same way (`nui::message`).
+const MOST_DEPTH: usize = 32;
+/// How many values it may hold, each written out wherever it is shared (so a flat list of about a million
+/// numbers, more JSON than a message carries anyway).
+const MOST_TO_JSON: usize = 1 << 20;
+
+/// How many timers a script may have at once. Each is a table and a function
+/// that live until they run or are cleared, and nothing bounded them: a loop
+/// of `set_interval`s grew a resource for as long as it ran. One more is
+/// refused with an error until some have run or are cleared.
+const MOST_TIMERS: i64 = 1024;
+
+/// Whether `v` can be turned into JSON: not nested past [`MOST_DEPTH`], and not one whose tables are shared
+/// so often that writing each out in full has no end (`local t = {1} for i = 1, 20 do t = {t, t} end`).
+/// Walked here first, within those two; what follows converts it as ever. The walk is not stopped by the
+/// time limit (it is not script): at the second limit it takes about a tenth of a second.
+fn within_json(v: &Value) -> mlua::Result<()> {
+    let mut left = MOST_TO_JSON;
+    nested(v, 0, &mut left)
+}
+
+fn nested(v: &Value, depth: usize, left: &mut usize) -> mlua::Result<()> {
+    *left = left.checked_sub(1).ok_or_else(|| mlua::Error::runtime("too much to turn into JSON"))?;
+    if depth > MOST_DEPTH {
+        return Err(mlua::Error::runtime("nested too deeply to turn into JSON"));
+    }
+    if let Value::Table(t) = v {
+        for pair in t.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            // A key is hardly ever a table; where one is, it is walked like any other.
+            if matches!(k, Value::Table(_)) {
+                nested(&k, depth + 1, left)?;
+            }
+            nested(&v, depth + 1, left)?;
+        }
+    }
+    Ok(())
+}
+
 /// A script's values (a host function's arguments) as JSON.
 pub fn to_json(lua: &Lua, args: Variadic<Value>) -> mlua::Result<Vec<Json>> {
-    args.into_iter().map(|v| if v.is_nil() { Ok(Json::Null) } else { lua.from_value(v) }).collect()
+    args.into_iter()
+        .map(|v| if v.is_nil() { Ok(Json::Null) } else {
+            within_json(&v)?;
+            lua.from_value(v)
+        })
+        .collect()
 }
 
 #[cfg(test)]

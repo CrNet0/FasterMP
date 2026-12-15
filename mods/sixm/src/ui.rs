@@ -10,6 +10,7 @@ pub mod console;
 pub mod list;
 pub mod panels;
 pub mod plates;
+pub mod race_hud;
 pub mod settings;
 pub mod store;
 
@@ -69,16 +70,31 @@ struct Ui {
     /// Other players' nameplates, nearest first, and when they were placed.
     plates: Vec<plates::Plate>,
     plates_at: Option<std::time::Instant>,
+    /// The plates were placed again since they were last drawn.
+    plates_new: bool,
+    /// What the painter has now is the plates alone, drawn the quick way.
+    plates_alone: bool,
+    /// Each plate's picture, made once.
+    pictures: plates::Pictures,
+    /// The race's numbers in the game's look (`race.hud`).
+    race_hud: Option<race_hud::RaceHud>,
+    /// Captured NUI pages' textures, by page: the image's serial and its texture.
+    nui: std::collections::BTreeMap<String, (u64, egui::TextureHandle)>,
 }
 
 impl Ui {
     /// The nameplates to draw: none once the game stopped placing them (off
     /// a server, or names hidden), as each lasts only until the next.
     fn plates(&self) -> &[plates::Plate] {
-        let fresh = self
-            .plates_at
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150));
-        if fresh { &self.plates } else { &[] }
+        if self.plates_fresh() {
+            &self.plates
+        } else {
+            &[]
+        }
+    }
+    fn plates_fresh(&self) -> bool {
+        self.plates_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150))
     }
 }
 
@@ -86,6 +102,13 @@ static UI: Mutex<Option<Ui>> = Mutex::new(None);
 
 fn ui() -> std::sync::MutexGuard<'static, Option<Ui>> {
     UI.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The runner reads its settings toggle after its pad sweep. The caller
+/// checks the game window is in front before asking for this one key.
+#[cfg(windows)]
+pub(crate) fn runner_toggle_down() -> bool {
+    mouse::down(0x79) // F10
 }
 
 /// Hooks the game's frames, unless `no-egui.txt` says not to.
@@ -99,6 +122,9 @@ pub fn start(m: &Mod) {
             clear_host_note_soon(m);
             let context = egui::Context::default();
             browser::style(&context);
+            if let Err(e) = race_hud::load_font(&context) {
+                m.log(&format!("ui: the race HUD's type: {e}; egui's own instead"));
+            }
             *ui() = Some(Ui {
                 context,
                 typed: String::new(),
@@ -117,6 +143,11 @@ pub fn start(m: &Mod) {
                 toasts: Vec::new(),
                 plates: Vec::new(),
                 plates_at: None,
+                plates_new: false,
+                plates_alone: false,
+                pictures: plates::Pictures::default(),
+                race_hud: None,
+                nui: Default::default(),
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -167,6 +198,7 @@ pub fn typed(text: &str) {
 pub fn hide() {
     if let Some(u) = ui().as_mut() {
         u.shown = false;
+        u.plates_alone = false;
     }
     sixm_egui::hide();
 }
@@ -192,8 +224,23 @@ pub fn show_plates(m: &Mod, list: Vec<plates::Plate>) -> bool {
     if let Some(u) = ui().as_mut() {
         u.plates = list;
         u.plates_at = Some(std::time::Instant::now());
+        u.plates_new = true;
     }
     true
+}
+
+/// Shows the race's numbers in the game's look, or takes them away: false
+/// where egui is not drawing (show them another way).
+pub fn show_race_hud(m: &Mod, hud: Option<race_hud::RaceHud>) -> bool {
+    let shown = hud.is_some();
+    if shown && !usable(m) {
+        return false;
+    }
+    if let Some(u) = ui().as_mut() {
+        u.race_hud = hud;
+        return true;
+    }
+    !shown
 }
 
 pub fn hide_panel(surface: larp_mod_api::Surface) {
@@ -269,6 +316,7 @@ const NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
 /// After everything else in the tick: the resources' panels drawn when no
 /// screen was, or nothing drawn when there is nothing to draw.
 pub fn end_tick(m: &Mod) {
+    forward_nui_input();
     // Once egui draws: the note that sixm is loaded, in its look (the
     // host's text one was taken away at load). Where egui failed, the
     // runner's text says it instead.
@@ -291,7 +339,7 @@ pub fn end_tick(m: &Mod) {
             u.notice = Some((key, std::time::Instant::now() + NOTICE));
         }
     }
-    let (drew, panels, shown) = {
+    let (drew, others, plates, plates_redrawn, shown) = {
         let mut held = ui();
         let Some(u) = held.as_mut() else { return };
         if u.notice
@@ -306,15 +354,41 @@ pub fn end_tick(m: &Mod) {
             std::mem::take(&mut u.drew),
             u.panels.iter().any(Option::is_some)
                 || u.notice.is_some()
+                || crate::voice::badge()
                 || !u.toasts.is_empty()
-                || !u.plates().is_empty(),
+                || u.race_hud.is_some()
+                || crate::nui_frames::any(),
+            !u.plates().is_empty(),
+            u.plates_alone && !u.plates_new,
             u.shown,
         )
     };
     if drew {
         return;
     }
-    if panels && usable(m) {
+    // The plates alone: moved where the game last placed them, once a frame
+    // of the game's (the scripts run more often), without a frame of egui's
+    // while each plate's picture is made already.
+    if plates && !others && usable(m) {
+        if plates_redrawn {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let quick = plates_alone();
+        if !quick {
+            frame(m, false, |_, _, _| {});
+        }
+        if let Some(u) = ui().as_mut() {
+            u.drew = false;
+            u.plates_alone = true;
+        }
+        // Drawn by frame() instead, it timed them itself.
+        if quick {
+            crate::nameplates::perf::drawn(began.elapsed(), crate::nameplates::perf::Drawn::Quick);
+        }
+        return;
+    }
+    if (others || plates) && usable(m) {
         frame(m, false, |_, _, _| {});
         if let Some(u) = ui().as_mut() {
             u.drew = false;
@@ -322,6 +396,31 @@ pub fn end_tick(m: &Mod) {
     } else if shown {
         hide();
     }
+}
+
+/// Hands the painter the plates alone, a square each with its picture on
+/// it: false where it cannot draw yet.
+fn plates_alone() -> bool {
+    let mut held = ui();
+    let Some(u) = held.as_mut() else { return false };
+    let Some(size) = sixm_egui::status().size else {
+        return false;
+    };
+    let points = points_per_pixel(size, u.browser.size());
+    let screen = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(size.0 as f32 / points, size.1 as f32 / points),
+    );
+    let list = if u.plates_fresh() { &u.plates[..] } else { &[] };
+    let (primitives, textures) = u.pictures.squares(list, screen, points);
+    sixm_egui::submit(sixm_egui::Frame {
+        primitives,
+        textures,
+        pixels_per_point: points,
+    });
+    u.shown = true;
+    u.plates_new = false;
+    true
 }
 
 /// A server joined: it goes first in the browser's history.
@@ -794,6 +893,20 @@ fn with_settings<R>(f: impl FnOnce(&mut settings::State) -> R) -> Option<R> {
 /// With `screen` (a menu or the console, which has the keys) the size keys
 /// work and a pointer is drawn where the system shows none; without, only
 /// the panels are.
+/// Captured NUI pages get what was recorded for them since the last tick,
+/// whether anything is drawn or not.
+fn forward_nui_input() {
+    crate::nui_input::flush(|| {
+        let status = sixm_egui::status();
+        let client = mouse::client(status.window);
+        let size = status
+            .size
+            .unwrap_or((client.0.max(0) as u32, client.1.max(0) as u32));
+        let pointer = mouse::position(status.window, size).map(|(x, y)| (x as i32, y as i32));
+        (pointer, client, size)
+    });
+}
+
 fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path)) {
     let mut held = ui();
     let Some(u) = held.as_mut() else { return };
@@ -817,14 +930,56 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     }
     let points = points_per_pixel(size, u.browser.size());
     mouse::start(status.window);
+    let nui_pointer = crate::nui_input::pointer();
     let (raw, mut clipboard) = input(m, u, size, status.window, points, screen);
     let context = u.context.clone();
     context.set_pixels_per_point(points);
     let dir = m.data_dir();
+    #[cfg(windows)]
+    let badge = crate::voice::badge();
+    let shots = crate::nui_frames::all();
+    u.nui
+        .retain(|name, _| shots.iter().any(|shot| shot.0 == *name));
+    for (name, serial, _, image) in &shots {
+        if u.nui.get(name).map(|(s, _)| *s) == Some(*serial) {
+            continue;
+        }
+        if let Some((s, texture)) = u.nui.get_mut(name) {
+            texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            *s = *serial;
+        } else {
+            let [w, h] = image.resolution();
+            m.log(&format!("nui capture: {name} shown, {w}x{h} pixels"));
+            let texture = context.load_texture(
+                format!("nui-{name}"),
+                image.clone(),
+                egui::TextureOptions::LINEAR,
+            );
+            u.nui.insert(name.clone(), (*serial, texture));
+        }
+    }
+    // In the order drawn, each where its view lies.
+    let nui: Vec<_> = shots
+        .iter()
+        .filter_map(|(name, _, at, _)| {
+            let (_, texture) = u.nui.get(name)?;
+            Some((texture.id(), texture.resolution(), *at))
+        })
+        .collect();
     let output = context.run_ui(raw, |ui| {
-        // Not with a page open: the names would lie over its text.
-        if !screen {
-            plates::paint(ui, u.plates());
+        // Captured NUI pages lie under everything egui draws.
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("sixm-nui"),
+        ));
+        let points = ui.ctx().pixels_per_point();
+        for (texture, [w, h], (x, y)) in &nui {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(*x as f32 / points, *y as f32 / points),
+                egui::vec2(*w as f32 / points, *h as f32 / points),
+            );
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(*texture, rect, uv, egui::Color32::WHITE);
         }
         for (i, surface) in [larp_mod_api::Surface::Menu, larp_mod_api::Surface::Hud]
             .into_iter()
@@ -834,20 +989,41 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
                 panels::paint(ui, surface, panel);
             }
         }
+        // Not over a page or the console.
+        if !screen && let Some(hud) = &u.race_hud {
+            race_hud::paint(ui, hud);
+        }
         if let Some((key, until)) = &u.notice {
             let left = until.saturating_duration_since(std::time::Instant::now());
             panels::notice(ui, key, (left.as_secs_f32() / 1.5).min(1.0));
         }
         build(ui, u, &dir);
         panels::toasts(ui, &u.toasts);
+        #[cfg(windows)]
+        if badge {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip, egui::Id::new("sixm_hot_mic")));
+            let sending = crate::voice::transmitting();
+            let at = ui.max_rect().right_top() + egui::vec2(-14.0, 12.0);
+            let rect = egui::Rect::from_min_size(at - egui::vec2(172.0,0.0), egui::vec2(172.0,28.0));
+            painter.rect_filled(rect, 5.0, egui::Color32::from_gray(20));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER,
+                if sending { "HOT MIC · SENDING" } else { "HOT MIC" },
+                egui::FontId::proportional(15.0),
+                if sending { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW });
+        }
         // Never two: the runner shows the system's own whenever it lets the
         // mouse go, and hides it while it looks around with it.
-        if screen && !mouse::system_pointer_shown() {
+        if (screen || nui_pointer) && !mouse::system_pointer_shown() {
             browser::cursor(ui);
         }
     });
     u.drew = true;
     u.shown = true;
+    u.plates_alone = false;
+    if !screen {
+        u.plates_new = false;
+    }
     // What was copied or cut goes to Windows' clipboard.
     for command in &output.platform_output.commands {
         if let egui::OutputCommand::CopyText(text) = command
@@ -866,12 +1042,33 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
         }
     }
     drop(clipboard);
-    let primitives = context.tessellate(output.shapes, output.pixels_per_point);
+    let mut primitives = context.tessellate(output.shapes, output.pixels_per_point);
+    let mut textures = output.textures_delta;
+    // The names under everything else; not with a page open, where they
+    // would lie over its text.
+    if !screen {
+        let list = if u.plates_fresh() { &u.plates[..] } else { &[] };
+        let whole = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size.0 as f32 / points, size.1 as f32 / points),
+        );
+        let began = std::time::Instant::now();
+        let (names, theirs) = u.pictures.squares(list, whole, points);
+        primitives.splice(0..0, names);
+        textures.append(theirs);
+        if !list.is_empty() {
+            // Drawn with the menus' egui (or where the plates alone could not
+            // be): only the plates' part of the frame.
+            crate::nameplates::perf::drawn(began.elapsed(), crate::nameplates::perf::Drawn::Egui);
+        }
+    }
     sixm_egui::submit(sixm_egui::Frame {
         primitives,
-        textures: output.textures_delta,
+        textures,
         pixels_per_point: output.pixels_per_point,
     });
+    #[cfg(windows)]
+    if badge { crate::voice::submitted(sixm_egui::status().drawn); }
 }
 
 /// Where in a frame of `frame` pixels a place in a window of `client` pixels
@@ -987,6 +1184,16 @@ mod mouse {
             GetCursorInfo(&mut info) != 0
                 && info.flags & CURSOR_SHOWING != 0
                 && !info.hCursor.is_null()
+        }
+    }
+
+    /// The size of the window's client area.
+    pub fn client(window: usize) -> (i32, i32) {
+        // SAFETY: a plain query on the game's window.
+        unsafe {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window as HWND, &mut client);
+            (client.right, client.bottom)
         }
     }
 
@@ -1116,6 +1323,9 @@ mod mouse {
     }
     pub fn system_pointer_shown() -> bool {
         false
+    }
+    pub fn client(_: usize) -> (i32, i32) {
+        (0, 0)
     }
     pub fn position(_: usize, _: (u32, u32)) -> Option<(f32, f32)> {
         None

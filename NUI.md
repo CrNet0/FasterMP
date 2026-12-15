@@ -69,6 +69,88 @@ whenever it is open. F9 `nui release` clears resource focus. If the browser has 
 use Ctrl+Shift+F8 to give it back. Stopping the
 resource or disconnecting removes the pane.
 
+### One shared view, pages loaded on use
+
+Every resource page is an iframe in one transparent browser view over the
+game, each from an origin of its own (`https://sixmnui.r<pid>-<n>.localhost`),
+so a page can't read or script another page or the view around it. There is
+no fixed page limit (a safety bound of 64 pages loaded at once makes the least
+recently used idle page unload first). Pages keep the FiveM interface: the
+`message` event with `.data`, `fetch('https://<resource>/<route>')` or
+`fetch('/route')`, and `GetParentResourceName()`.
+
+A page is loaded when it is first used: `SendNUIMessage`, `SetNuiFocus(true,
+…)`, `SetNuiVisible(true)` or `SetNuiRect(…)`. Messages sent before it has
+loaded wait and arrive in order after the page's `load` event. `IsNuiReady()`
+is true for a page that can take messages: loaded, or not loaded yet but ready
+to be (it loads on use). It is false while a page loads, for a while after a
+page failed, and before the browser has started.
+
+A loaded page is unloaded again after 60 s left alone (no message, no focus,
+not shown or placed) unless it is persistent. Change the time with
+`nui-idle-seconds.txt` in the mod's data folder (`0` never unloads). A page is
+persistent when:
+
+- its resource calls `SetNuiPersistent(true)` (this also loads it now;
+  `SetNuiPersistent(false)` lets it unload again), or the page has
+  `<meta name="sixm-nui-persistent" content="true">`, which also loads it
+  when the resource starts; or
+- it is used as an overlay: given a message, shown or placed while it doesn't
+  have focus, and without taking or losing focus within 3 s of that (a HUD, a
+  phone told the player's data while closed). Messages that open or close a
+  menu around `SetNuiFocus` don't count.
+
+A page that was unloaded loads fresh: whatever it only had in memory is gone.
+SixM tells the resource: the Luau event `nui_ready` fires when its page has
+loaded, with `true` when an earlier copy was unloaded, and `nui_unloaded`
+fires when it is unloaded, so a resource can send its state again:
+
+```lua
+on("nui_ready", function(reloaded)
+    if reloaded then SendNUIMessage({ action = "setup", config = config }) end
+end)
+```
+
+(With the FiveM layer, `AddEventHandler("nui_ready", ...)` does the same.)
+
+`IsNuiReady()` is false while the page loads again, so a resource that waits
+for it to turn true (and then sends what the page needs) keeps working as is.
+
+The focused page takes the mouse and keyboard; every other page lets the mouse
+through. If a page's renderer fails, the page is
+unloaded, gives up input focus, and loads again when next used (after a short
+wait; after five failures in a row it stays off until its resource restarts).
+F8 `nui status` lists the pages registered, loaded and kept loaded.
+
+### Showing, placing and keeping a page
+
+Every page covers the whole game window by default, drawn above the pages
+before it. Three functions change that for the calling resource's page; each
+returns `true` when it was applied:
+
+- `SetNuiVisible(visible)` hides the page (`false`) without unloading it, or
+  shows it again (`true`, which also loads it). A hidden page still gets its
+  messages; it isn't drawn and takes no input.
+- `SetNuiRect(left, top, width, height, pinned)` puts the page in part of the
+  window, in fractions of the window from 0 to 1 (`SetNuiRect(0.75, 0, 0.25,
+  0.4)` is the top right corner; other numbers are refused). The rect is the page's viewport. With
+  `pinned` true the page draws above every page that isn't pinned, even the
+  focused one, but it still takes no input unless it has the focus.
+  `SetNuiRect()` without numbers makes the page full-window again.
+- `SetNuiPersistent(keep)` keeps the page loaded (`true`, which also loads it
+  now) or lets it unload again when idle (`false`); see above.
+
+```lua
+-- A small HUD in the bottom left corner, always above menus.
+SetNuiRect(0.01, 0.75, 0.2, 0.2, true)
+SetNuiPersistent(true)
+SendNUIMessage({ action = "hud", health = 100 })
+```
+
+`no-nui-stage.txt` in the mod's data folder gives each resource page a browser
+view of its own again, as in earlier builds (at most 24 at once). The F8
+console and the server browser always keep their own views.
+
 ## Try the demo
 
 On a separate test server, copy `examples/nui_demo` into its resources folder.
@@ -98,6 +180,51 @@ The helper is embedded in the DLL, so the existing signed updater and normal
 mod install don't need a separate download. Never package a production NUI
 release without building the helper first. An ordinary developer build without
 the env variable intentionally doesn't launch a separate executable.
+
+## Linux (Proton/Wine)
+
+Under Wine a page's child window cannot be seen over the game: the game's
+Vulkan output covers it, and without DirectComposition its background is not
+transparent. There the helper renders each view (the shared stage, the
+console and the server browser) in a window off screen, reads its pixels
+through the DevTools protocol (`Page.captureScreenshot`, with a transparent
+background) and sends them to the mod as PNG, with where the view lies in the
+game's window; the mod draws them with egui under its own interface, the
+stage below the others. A view is captured up to 30 times a second while it
+changes or the player works it, and less often, down to twice a second, while
+it stays the same. What a page draws in answer to input therefore shows a
+little later than on Windows (about 50 to 90 ms at 2560x1440); SixM's own
+pointer is drawn at once.
+
+Input reaches a captured page the same way. While a page has the focus
+(`SetNuiFocus`), the mod records the game window's messages as they leave its
+queue (key presses and releases, typed characters, mouse buttons, the wheel)
+and the pointer's position once a frame, and sends them to the helper (the
+keys if the page took the keyboard, the mouse if it took the cursor), which
+hands them to the focused view in order with `Input.dispatchMouseEvent` and
+`Input.dispatchKeyEvent`: a key press comes with its key code, its `code`
+from the scan code and its `key` from the character it types (with Alt held
+it types nothing, as on Windows), Ctrl+A, C, V,
+X, Z and Y run the editing commands, and a second click soon and near is a
+double click. The page acts focused (`Emulation.setFocusEmulationEnabled`)
+though its window never is. Each view has one sequence for its input and
+for the scripts that change which page gets it (the shared view's focus, and
+pages mounted, removed or shown), so a press and its release reach the page
+they were meant for. The helper keeps what each page was handed down, and
+lets go of it before anything else reaches the page: when the focus moves to
+another page or load, when the page gives up the keyboard or the cursor, is
+hidden or removed, when the game's window goes behind another or is
+minimized, and when input could not keep up (the mod's queue or the page's
+backlog overflowed). Input that arrives meanwhile is dropped. A release that
+fails is tried again; a page that turns its releases down five times in a
+row is unloaded, as is a page whose renderer fails. A call that has not come
+back after two seconds counts as failed. SixM draws the
+pointer when the page asked for one. A page that lets the game keep the input
+(`SetNuiFocusKeepInput`) gets it as well, as on Windows. Not handed on: input
+method editors and the page's pointer shapes.
+
+The helper finds Wine itself. `SIXM_NUI_CAPTURE=1` turns capturing on
+elsewhere (to try it on Windows), `SIXM_NUI_CAPTURE=0` turns it off.
 
 ## FiveM compatibility
 

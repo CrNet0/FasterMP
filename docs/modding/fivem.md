@@ -33,6 +33,7 @@ Before you start, some scripts won't work whatever you do:
 | `stream/` (its own cars, clothes, maps) | not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |
 | A `ui_page` on the web | only pages in the resource itself |
+| More than 1,024 threads or timeouts waiting at once in one resource | refused: "too many timers at once"; the thread that hit it ends |
 
 ## 2. What works as it is
 
@@ -143,3 +144,5 @@ use it, and the server reads where the admin stands instead of asking their game
 - Join with a second person. Some things only break with two.
 - `restart` it while people are in. Cars and pages should not stay behind.
 - Name the original author and licence in your README.
+
+Server resource database: MySQL query/single/scalar/insert/update/prepare/rawExecute/transaction, Async and Sync aliases, MySQL.ready and exports.oxmysql. See [database limits](database.md). These names alone do not implement ESX or QBCore.

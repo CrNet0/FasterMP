@@ -132,6 +132,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `nui.rs`: Browser resource lifetimes and focus.
 - `objects.rs`: Shared object lifecycle.
 - `outfit.rs`: Clothing synchronisation.
+- `barber.rs` keeps visible hair and facial hair in large outfit updates.
 - `outfit_queue.rs`: Queued clothing application.
 - `pool.rs`: Local character pool reads.
 - `pose.rs`: Remote body poses.
@@ -141,6 +142,9 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `resources.rs`: Client resource execution.
 - `ride.rs`: Passenger entry.
 - `sdl_pad.rs`: Controller state through SDL.
+- `game_interaction.rs`: The game's own interactions on a person (its world prompt), with a mod's words.
+- `game_prompt.rs`: The game's own button prompts with a mod's words.
+- `list_menu.rs`: The game's own list menu with a mod's words (lent labels in the game's text table) and the `listmenu` test command.
 - `script_markers.rs`: The game's script markers (race checkpoints) and the `marker` test command.
 - `takeoff.rs`: Airborne movement and send timing.
 - `testdata/`: Recorded driving trace fixture.
@@ -149,6 +153,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `ui/`: Console, settings and panel views.
 - `ui/browser.rs`: Browser and name prompt rendering.
 - `update.rs`: Client update scheduling and installation.
+- `update_server.rs`: Changing to the build a server asks for, and staying on it.
 - `vehicle_lights.rs`: Vehicle indicators, lights, horn and sirens.
 - `vehicle_looks.rs`: Vehicle appearance replication.
 - `voice.rs`: Nearby voice and audio devices.

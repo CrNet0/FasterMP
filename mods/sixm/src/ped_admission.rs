@@ -68,14 +68,26 @@ struct Watch {
     second_since: Option<Instant>,
     last: Option<Instant>,
     probe: Option<Instant>,
+    sample: Option<Sample>,
     stalled: bool,
     progress: bool,
     priority: Option<Instant>,
+    /// When a player's ped was last refused a turn: copies wait meanwhile.
+    player_refused: Option<Instant>,
 }
 impl Watch {
     const fn empty() -> Self {
-        Self { first: None, second_since: None, last: None, probe: None,
-               stalled: false, progress: false, priority: None }
+        Self {
+            first: None,
+            second_since: None,
+            last: None,
+            probe: None,
+            sample: None,
+            stalled: false,
+            progress: false,
+            priority: None,
+            player_refused: None,
+        }
     }
     fn accepted(&mut self, now: Instant, model: u64, at: Vector3) {
         let (old, site) = *self.first.get_or_insert((model, at));
@@ -90,7 +102,7 @@ impl Watch {
         self.progress |= self.stalled;
         self.stalled = false;
         self.first = None;
-        self.second_since = None;
+        self.second_since = None; self.sample = None;
         self.last = None;
         self.probe = None;
     }
@@ -108,7 +120,7 @@ impl Watch {
         if self.last.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(35)) {
             self.last = None;
             self.first = None;
-            self.second_since = None;
+            self.second_since = None; self.sample = None;
             self.probe = None;
             return std::mem::take(&mut self.stalled).then_some("idle");
         }
@@ -123,6 +135,13 @@ impl Watch {
             self.priority = Some(now);
             return true;
         }
+        // A player near us still waiting goes before any copy of an NPC.
+        if self
+            .player_refused
+            .is_some_and(|t| now.saturating_duration_since(t) < SPACING * 2)
+        {
+            return false;
+        }
         if self.stalled || self.waiting(now) {
             return self.probe.is_none_or(|t| now.saturating_duration_since(t) >= PROBE);
         }
@@ -136,15 +155,29 @@ pub(crate) fn admit() -> bool { try_for(true) }
 pub(crate) fn admit_copy() -> bool { try_for(false) }
 fn try_for(player: bool) -> bool {
     let Ok(mut m) = M.try_lock() else { return false };
-    let now = Instant::now();
-    if !m.watch.turn(player, now) || !m.admit(now) { return false; }
-    // Keep the spacing even on a full sample, not a memory read per waiting NPC.
-    if !room(player, crate::pool::request_room()) {
-        m.n.begin -= 1;
-        m.n.deferred_ticks = m.n.deferred_ticks.saturating_add(1);
-        return false;
+    m.take_turn(player, Instant::now(), crate::pool::request_room)
+}
+impl Meter {
+    fn take_turn(
+        &mut self,
+        player: bool,
+        now: Instant,
+        free: impl FnOnce() -> Option<u32>,
+    ) -> bool {
+        let given = self.watch.turn(player, now) && self.admit(now) && {
+            // Keep the spacing even on a full sample, not a memory read per waiting NPC.
+            let roomy = room(player, free());
+            if !roomy {
+                self.n.begin -= 1;
+                self.n.deferred_ticks = self.n.deferred_ticks.saturating_add(1);
+            }
+            roomy
+        };
+        if player && !given {
+            self.watch.player_refused = Some(now);
+        }
+        given
     }
-    true
 }
 pub(crate) fn stalled() -> Option<bool> {
     let m = M.try_lock().ok()?;
@@ -157,9 +190,59 @@ pub(crate) fn progressing() -> bool {
 pub(crate) fn matched() {
     if let Ok(mut m) = M.try_lock() { m.bound = Some(Instant::now()); m.watch.matched(); }
 }
+// A single diagnostic on the existing begin event. Never consulted by admission.
+#[derive(Default, Copy, Clone)]
+pub(super) struct Sample {
+    pub(super) pool: bool,
+    pub(super) missing: u32,
+    pub(super) count: u32,
+    pub(super) partial: bool,
+    nearest: Option<(f32, Option<bool>, Option<Duration>)>,
+}
+impl Sample {
+    pub(super) fn see(&mut self, distance: Option<f32>, same: Option<bool>, age: Option<Duration>) {
+        self.count += 1;
+        let Some(d) = distance.filter(|d| d.is_finite()) else { self.missing += 1; return };
+        if self.nearest.is_none_or(|(old, ..)| d < old) {
+            self.nearest = Some((d, same, age));
+        }
+    }
+    fn fields(self) -> String {
+        let mut out = format!(" pool_ok={} new={} gap={}", u8::from(self.pool), self.count, self.missing);
+        if self.partial { out += " partial=1"; }
+        if let Some((d, same, age)) = self.nearest {
+            let ms = age.map_or_else(|| "na".to_string(), |t| t.as_millis().to_string());
+            let kind = match same { Some(true) => "1", Some(false) => "0", None => "na" };
+            out += &format!(" cm={} same={kind} seen_ms={ms}", (d * 100.).round() as u32);
+        }
+        out
+    }
+}
+pub(super) fn sample_due(now: Instant) -> bool {
+    M.try_lock().is_ok_and(|m| !m.watch.stalled && m.watch.sample.is_none()
+        && m.watch.second_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(8)))
+}
+pub(super) fn record(sample: Sample) {
+    if let Ok(mut m) = M.try_lock() {
+        if !m.watch.stalled && m.watch.second_since.is_some() {
+            m.watch.sample.get_or_insert(sample);
+        }
+    }
+}
+
 pub(crate) fn stall_report(allowed: impl FnOnce() -> bool) -> Option<String> {
-    let phase = M.try_lock().ok()?.watch.transition(Instant::now())?;
-    allowed().then(|| stall_line(phase, &crate::crashfix::people_free(), &crate::pool::people_snapshot()))
+    let (phase, sample) = {
+        let mut m = M.try_lock().ok()?;
+        let phase = m.watch.transition(Instant::now())?;
+        (phase, m.watch.sample.take())
+    };
+    allowed().then(|| {
+        let mut pools = crate::crashfix::people_free();
+        if phase == "begin" {
+            pools += &sample.map_or_else(|| " pool_ok=na".to_owned(), Sample::fields);
+        }
+        stall_line(phase, &pools, &crate::pool::people_snapshot())
+    })
 }
 fn stall_line(phase:&str, pools:&str, snapshot:&str) -> String {
     let status = if phase == "begin" { "begin".to_string() } else { format!("end reason={phase}") };
@@ -208,6 +291,20 @@ pub(crate) fn report(allowed: impl FnOnce() -> bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sample_nearest_is_not_necessarily_the_requested_model() {
+        let mut s = Sample { pool: true, ..Default::default() };
+        s.see(Some(5.), Some(true), None);
+        assert!(s.fields().ends_with("seen_ms=na"));
+        s.see(Some(1.25), Some(false), Some(Duration::from_millis(90)));
+        s.see(Some(f32::NAN), None, None);
+        assert_eq!(s.fields(), " pool_ok=1 new=3 gap=1 cm=125 same=0 seen_ms=90");
+        assert_eq!(Sample::default().fields(), " pool_ok=0 new=0 gap=0");
+        let mut w = Watch::empty();
+        w.sample = Some(s);
+        w.matched();
+        assert!(w.sample.is_none());
+    }
     #[test]
     fn stats_resource_accepts_a_long_sample() {
         let line = stall_line("begin", "movement_free=na drawable_free=0", &format!("q=1_2 free={}", "ffff".repeat(100)));
@@ -270,6 +367,25 @@ mod tests {
         w.transition(t+EVERY);
         assert_eq!(w.transition(t+EVERY*4), Some("idle"));
         assert!(w.turn(false,t+EVERY*4));
+    }
+    #[test]
+    fn copies_wait_while_a_player_waits_for_a_turn() {
+        let t = Instant::now();
+        let mut m = Meter::default();
+        let free = || Some(10);
+        assert!(m.take_turn(true, t, free));
+        // The next player is refused (too soon), so the copy asking when
+        // the spacing is over does not take the turn from them.
+        assert!(!m.take_turn(true, t + SPACING / 2, free));
+        assert!(!m.take_turn(false, t + SPACING, free));
+        assert!(m.take_turn(true, t + SPACING, free));
+        // Nobody waiting any more: copies get turns again.
+        assert!(!m.take_turn(false, t + SPACING * 2, free));
+        assert!(m.take_turn(false, t + SPACING * 3, free));
+        // A player refused for want of room counts as waiting too.
+        assert!(!m.take_turn(true, t + SPACING * 4, || Some(0)));
+        assert!(!m.take_turn(false, t + SPACING * 5, free));
+        assert!(m.take_turn(false, t + SPACING * 6, free));
     }
     #[test]
     fn burst_is_bounded_slots_stay_eligible() {

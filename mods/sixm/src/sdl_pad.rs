@@ -93,7 +93,7 @@ fn put_back(patches: &[(&AtomicUsize, usize, usize)]) -> bool {
 }
 
 #[cfg(windows)]
-pub use win::{read, take_note, uninstall};
+pub use win::{discover, read, take_note, uninstall};
 
 #[cfg(not(windows))]
 pub fn read() -> Option<RawPad> {
@@ -163,11 +163,14 @@ mod win {
         if crate::game_input::blocked() {
             return false;
         }
+        // SAFETY: as above.
+        let down = unsafe { real(pad, button) };
+        let bit = BUTTONS.iter().find(|&&(b, _)| b == button).map_or(0, |&(_, bit)| bit);
         // A sixm shortcut's button, while its modifier is held, is not the
         // game's: pressing it opens sixm's menu and not the phone as well.
-        if let Some(&(_, bit)) = BUTTONS.iter().find(|&&(b, _)| b == button)
-            && bit & !(pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER) != 0
-        {
+        // One the game had before the modifier stays the game's.
+        let shoulders = pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER;
+        if bit & !shoulders != 0 {
             // SAFETY: as above, for LB and RB.
             let held = unsafe {
                 (if real(pad, 9) { pad::LEFT_SHOULDER } else { 0 })
@@ -177,12 +180,13 @@ mod win {
                         0
                     })
             };
-            if crate::keys::kept_from_game(held) & bit != 0 {
+            let held = held | if down { bit } else { 0 };
+            let id = crate::keys::PadId::Sdl(pad as usize);
+            if crate::keys::kept_from_game(id, held, bit | shoulders) & bit != 0 {
                 return false;
             }
         }
-        // SAFETY: as above.
-        unsafe { real(pad, button) }
+        crate::pad_keys::button(pad as usize, button, bit, down)
     }
 
     /// The runner's SDL_GetGamepadAxis, at rest while sixm holds the input.
@@ -195,7 +199,8 @@ mod win {
             return 0;
         }
         // SAFETY: as above.
-        unsafe { std::mem::transmute::<usize, Axis>(real)(pad, axis) }
+        let value = unsafe { std::mem::transmute::<usize, Axis>(real)(pad, axis) };
+        crate::pad_keys::axis(pad as usize, axis, value)
     }
 
     fn note(text: String) {
@@ -209,6 +214,10 @@ mod win {
 
     /// SDL3 in this process, once the runner has loaded it; its entries
     /// swapped the first time it is found.
+    pub fn discover() {
+        let _ = sdl();
+    }
+
     fn sdl() -> Option<Sdl> {
         let mut held = SDL.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a lookup of a module already loaded; no reference is taken.

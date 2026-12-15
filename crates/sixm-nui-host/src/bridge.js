@@ -1,15 +1,136 @@
 // Trusted bootstrap, inserted by the browser host before resource code.
+// Two modes: a page alone in its own view (the reserved SixM panes) talks to
+// the host directly; a resource page is an iframe of the shared NUI stage and
+// talks to the stage document over a MessagePort the stage hands it.
 (() => {
 'use strict';
-const name = __RESOURCE_NAME__, origin = __RESOURCE_ORIGIN__;
-if (window.top !== window || location.origin !== origin) return;
+const stageOrigin = "__STAGE_ORIGIN__", framed = stageOrigin.startsWith('https://');
+let name = __RESOURCE_NAME__, origin = __RESOURCE_ORIGIN__;
+if (framed) {
+  // Every frame of the shared view runs this; only a resource's own iframe
+  // (its own origin, a direct child of the stage) gets the bridge.
+  if (window.top === window || window.parent !== window.top || location.origin === stageOrigin
+    || !/^https:\/\/sixmnui\.r[0-9]+-[0-9]+\.localhost$/.test(location.origin)) return;
+  name = String(window.name); origin = location.origin;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) return;
+  // Chromium gives an iframe whose used colour scheme differs from its
+  // embedder's (the stage is "normal") an opaque backdrop: a page with
+  // `:root{color-scheme:dark}` would paint the whole game dark. Keep every
+  // page's root scheme "normal" and its root clear; body backgrounds stay.
+  let watched = [null, null];
+  const scheme = new MutationObserver(() => clearScheme());
+  function clearScheme() {
+    const root = document.documentElement;
+    if (root) {
+      if (root.style.getPropertyValue('color-scheme') !== 'normal' || root.style.getPropertyPriority('color-scheme') !== 'important')
+        root.style.setProperty('color-scheme', 'normal', 'important');
+      if (root.style.getPropertyValue('background') !== 'transparent' || root.style.getPropertyPriority('background') !== 'important')
+        root.style.setProperty('background', 'transparent', 'important');
+    }
+    for (const m of document.querySelectorAll('meta[name="color-scheme" i]'))
+      if (m.getAttribute('content') !== 'normal') m.setAttribute('content', 'normal');
+    const head = document.head;
+    if (head && !head.querySelector('style[data-sixm-scheme]')) {
+      const st = document.createElement('style');
+      st.setAttribute('data-sixm-scheme', '');
+      st.textContent = ':root,html{color-scheme:normal!important;background:transparent!important}';
+      head.prepend(st);
+    }
+    if (watched[0] !== root || watched[1] !== head) {
+      watched = [root, head];
+      scheme.disconnect();
+      scheme.observe(document, {childList: true});
+      if (root) scheme.observe(root, {childList: true, attributes: true, attributeFilter: ['style']});
+      if (head) scheme.observe(head, {childList: true, subtree: true, attributes: true, attributeFilter: ['content', 'name']});
+    }
+  }
+  clearScheme();
+  document.addEventListener('DOMContentLoaded', clearScheme, {once: true});
+} else if (window.top !== window || location.origin !== origin) return;
+// A page focuses its input as it opens, often on the message that opens it,
+// which can arrive before the stage hands this frame the keys (until then the
+// frame is inert and the call does nothing) or after the stage has tried,
+// while the input is still hidden. Keep the last element asked for until it
+// has the focus, and try again when the stage says the frame has the keys
+// (`focus` on the port), when the window gets the focus, and for a few frames
+// after, unless the page or the player has focused something else. And when
+// the focus leaves an element with the window and comes straight back (the
+// stage focusing the frame again sends this document's focus to its body),
+// it returns to that element, if the window's focus comes back within 100 ms
+// (the game's log showed 2 ms); a page opened again later starts afresh.
+const rawFocus = HTMLElement.prototype.focus;
+// Every open starts its own 30 tries; one frame is queued at a time.
+let wanted = null, tries = 0, queued = false;
+function refocus() {
+  const el = wanted, active = document.activeElement;
+  if (!el || !el.isConnected || (active && active !== document.body && active !== el)) { wanted = null; tries = 0; return; }
+  if (active !== el) rawFocus.call(el, {preventScroll: true});
+  if (document.activeElement === el && document.hasFocus()) { wanted = null; tries = 0; return; }
+  if (tries > 0 && !queued) { tries--; queued = true; requestAnimationFrame(() => { queued = false; refocus(); }); }
+}
+function refocusSoon() { if (wanted) { tries = 30; refocus(); } }
+let leaving = null, restore = null;
+function back() {
+  const r = restore, active = document.activeElement; restore = null;
+  const el = r && performance.now() - r.at < 100 ? r.el : null;
+  if (el && el.isConnected && !wanted && (!active || active === document.body)) rawFocus.call(el, {preventScroll: true});
+}
+if (framed) {
+  HTMLElement.prototype.focus = function (...a) {
+    const r = rawFocus.apply(this, a);
+    wanted = document.hasFocus() && document.activeElement === this ? null : this;
+    return r;
+  };
+  document.addEventListener('focusout', (e) => {
+    leaving = e.relatedTarget ? null : {el: e.target, at: performance.now()};
+  }, true);
+  window.addEventListener('blur', () => {
+    const now = performance.now();
+    restore = leaving && now - leaving.at < 50 ? {el: leaving.el, at: now} : null;
+    leaving = null;
+  });
+  window.addEventListener('focus', () => { back(); refocusSoon(); });
+}
 const rawFetch = window.fetch.bind(window), pending = new Map(); let next = 1;
 Object.defineProperty(window, 'GetParentResourceName', {value: () => name});
-Object.defineProperty(window, '__sixmReply', {value: (id, data) => {
+function settle(id, data) {
   const p = pending.get(id); if (!p) return;
   pending.delete(id);clearTimeout(p.timer);
   p.resolve(new Response(JSON.stringify(data), {status:200,headers:{'Content-Type':'application/json'}}));
-}});
+}
+let toHost;
+if (framed) {
+  // Messages from SixM wait for the page's load (as a page of its own did),
+  // then arrive as the same window message events, after the page's load handlers.
+  let port = null, loaded = false;
+  const outbox = [], early = [];
+  const deliver = (data) => window.dispatchEvent(new MessageEvent('message', {data}));
+  const toStage = (m) => { if (port) port.postMessage(m); else outbox.push(m); };
+  toHost = (m) => toStage({t: 'call', id: m.id, route: m.route, data: m.data});
+  window.addEventListener('message', (e) => {
+    // Other windows (sibling pages, the stage) never reach the page's own
+    // listeners: only the stage's port handover is taken, here.
+    if (!e.isTrusted || e.source === window) return;
+    e.stopImmediatePropagation();
+    if (e.source !== window.parent || e.origin !== stageOrigin || e.data?.sixm !== 'port' || e.ports.length !== 1) return;
+    port = e.ports[0]; // an earlier port stays open: what was sent on it still arrives
+    port.onmessage = ({data: m}) => {
+      if (m?.t === 'msg') { if (loaded) deliver(m.data); else early.push(m.data); }
+      else if (m?.t === 'reply') settle(m.id, m.data);
+      else if (m?.t === 'focus') refocusSoon();
+    };
+    for (const m of outbox.splice(0)) port.postMessage(m);
+  }, true);
+  window.addEventListener('load', () => setTimeout(() => {
+    loaded = true;
+    for (const data of early.splice(0)) deliver(data);
+    toStage({t: 'loaded'});
+  }, 0));
+  window.parent.postMessage({sixm: 'hello'}, stageOrigin);
+} else {
+  Object.defineProperty(window, '__sixmReply', {value: settle});
+  toHost = (m) => window.ipc.postMessage(JSON.stringify(m));
+}
 function isCallback(method, u) {
   return method === 'POST' && (u.origin === origin || u.origin === 'https://'+name.toLowerCase() || u.origin === 'http://'+name.toLowerCase());
 }
@@ -24,7 +145,7 @@ window.fetch = async function(input, init) {
   return new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>{pending.delete(id);reject(new Error('NUI callback timed out'));},15000);
     pending.set(id,{resolve,reject,timer});
-    try {window.ipc.postMessage(JSON.stringify({id,route,data}));}
+    try {toHost({id,route,data});}
     catch(error){clearTimeout(timer);pending.delete(id);reject(error);}
   });
 };
