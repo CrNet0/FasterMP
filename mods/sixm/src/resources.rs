@@ -32,6 +32,7 @@
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
+//!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
@@ -42,7 +43,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use larp_mod_api::{Band, Mod, Panel, Surface, Tone, game, vk};
+use larp_mod_api::{Band, Mod, Panel, Surface, Tone, Vector3, game, vk};
 use larp_net::{Bundle, Client, Event, ResourceRef, View};
 use mlua::{Lua, Table, Value, Variadic};
 use sixm_script::{Json, Limits, Vm, to_json, to_lua};
@@ -212,6 +213,9 @@ struct Shared {
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
+    /// What each other resource asked the map to show (`map.marks`), by
+    /// resource name.
+    map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
     /// The organizers the race resource asked for (`race.organizers`).
     race_organizers: Vec<crate::race_organizers::Want>,
     /// The words of the game's interaction on each organizer
@@ -332,6 +336,15 @@ impl Shared {
         self.text.remove(owner);
         self.route_text(None);
         self.retyped(before);
+    }
+
+    /// What a resource whose start failed may still hold: a script can ask
+    /// for input, map marks or the respawn hold before a later load fails,
+    /// and with no running VM stop() never releases them.
+    fn release_failed_start(&mut self, owner: &str) {
+        self.release_input(owner);
+        self.map_marks.remove(owner);
+        crate::combat::release_hold(owner);
     }
 
     fn expire_pages(&mut self, generation: impl Fn(&str) -> Option<u64>) {
@@ -500,6 +513,98 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     Ok(())
 }
 
+/// `map.marks(list)`: this resource's marks on the map, a list of
+/// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
+/// also stand as the game's checkpoint beam). Nil or an empty list takes them
+/// off. All resources share the 20 the game is given. True when this build
+/// can draw them; false: show it another way.
+fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("map", "marks", move |_, list: Option<Table>| {
+        let marks = match list {
+            Some(l) => crate::race::parse(&l)?,
+            None => Vec::new(),
+        };
+        if !supported {
+            return Ok(false);
+        }
+        let mut sh = shared.borrow_mut();
+        if marks.is_empty() {
+            sh.map_marks.remove(&owner);
+        } else {
+            sh.map_marks.insert(owner.clone(), marks);
+        }
+        Ok(true)
+    })
+}
+
+/// The most `health.set` takes before the ped's own maximum caps it.
+const HEALTH_LIMIT: f64 = 100_000.0;
+/// The farthest from the origin on any axis `health.revive` takes a point.
+const REVIVE_RANGE: f64 = 100_000.0;
+
+/// `health.set`'s number as a whole health: finite, from 0 to the limit. A
+/// number above 0 is at least 1, so only 0 itself kills.
+fn health_amount(v: f64) -> Result<i32, String> {
+    if !v.is_finite() || !(0.0..=HEALTH_LIMIT).contains(&v) {
+        return Err(format!(
+            "health.set: health is a number from 0 to {HEALTH_LIMIT}"
+        ));
+    }
+    Ok(if v > 0.0 { (v.round() as i32).max(1) } else { 0 })
+}
+
+/// `health.revive`'s point: none, or all of x, y and z, finite and in range.
+fn revive_point(x: Option<f64>, y: Option<f64>, z: Option<f64>) -> Result<Option<Vector3>, String> {
+    let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+        return if x.is_none() && y.is_none() && z.is_none() {
+            Ok(None)
+        } else {
+            Err("health.revive: give x, y and z together, or none".into())
+        };
+    };
+    let in_range = |v: &f64| v.is_finite() && v.abs() <= REVIVE_RANGE;
+    if ![x, y, z].iter().all(in_range) {
+        return Err(format!(
+            "health.revive: x, y and z are numbers within {REVIVE_RANGE} of the origin"
+        ));
+    }
+    Ok(Some(Vector3::new(x as f32, y as f32, z as f32)))
+}
+
+/// `health.set(n)`, `health.revive(x?, y?, z?)` and `health.hold(on)`: the
+/// player's own health, from a script. `set` caps `n` at the ped's maximum
+/// and returns the health it reads back (0 kills); `revive` brings the
+/// player back from a death, where they lie or at a point, and returns
+/// whether it did; `hold(true)` keeps the player down after a death instead
+/// of the automatic respawn, for up to ten minutes. `set` and `revive`
+/// return false where the game would fight them (story mode, a race, or
+/// `revive` on a player who is alive); `hold` returns false with no player
+/// yet. A hold goes when the resource stops.
+fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
+    let mm = m.clone();
+    vm.function("health", "set", move |_, n: f64| {
+        let n = health_amount(n).map_err(mlua::Error::runtime)?;
+        Ok(match crate::combat::set_health(&mm, n) {
+            Some(hp) => Value::Integer(hp.into()),
+            None => Value::Boolean(false),
+        })
+    })?;
+    let mm = m.clone();
+    vm.function(
+        "health",
+        "revive",
+        move |_, at: (Option<f64>, Option<f64>, Option<f64>)| {
+            let at = revive_point(at.0, at.1, at.2).map_err(mlua::Error::runtime)?;
+            Ok(crate::combat::revive(&mm, at))
+        },
+    )?;
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("health", "hold", move |_, on: bool| {
+        Ok(crate::combat::hold(&mm, &owner, on))
+    })
+}
+
 /// Only the failing handler's new claims are lost. Never undo a release.
 fn run_started(shared: &RefCell<Shared>, vm: &Vm) -> Vec<String> {
     let owner = vm.name();
@@ -565,6 +670,8 @@ struct Runtime {
     engine_gate: Option<bool>,
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
+    /// The game's blips and checkpoints for `map.marks`, all resources together.
+    map_marks: crate::race::RaceMarks,
     race_organizers: crate::race_organizers::Organizers,
     /// The game prompt shown for the race resource (handle, words), and how
     /// the focused organizer was last seen.
@@ -630,6 +737,8 @@ pub fn queue(e: &Event) {
             | Event::Notice(_)
             | Event::Joined(_)
             | Event::Left(_)
+            | Event::Died { .. }
+            | Event::Respawned(_)
     ) {
         with_rt(|rt| rt.queue.push(e.clone()));
     }
@@ -795,6 +904,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
+            let mine = crate::race::merged(&s.map_marks);
+            rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
@@ -931,6 +1042,7 @@ pub fn stop_all(m: &Mod) {
         }
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
+        rt.map_marks.clear(m);
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
         crate::list_menu::close(m);
@@ -1235,8 +1347,32 @@ impl Runtime {
                 let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
                 self.fire_all(m, "player_left", &[serde_json::json!({"id": id, "name": name})]);
             }
+            Event::Died { id, killer, weapon } => {
+                let (p, death) = self.death_args(id, killer, weapon);
+                self.fire_all(m, "player_died", &[p, death]);
+            }
+            Event::Respawned(id) => {
+                let p = self.player_args(id);
+                self.fire_all(m, "player_respawned", &[p]);
+            }
             _ => {}
         }
+    }
+
+    /// `{id, name}` of a player in view (`name` is nil once they are gone).
+    fn player_args(&self, id: u32) -> Json {
+        let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
+        serde_json::json!({"id": id, "name": name})
+    }
+
+    /// What `player_died` gets: the player, and `{weapon, killer}` (no
+    /// `killer` when the game named none).
+    fn death_args(&self, id: u32, killer: Option<u32>, weapon: u64) -> (Json, Json) {
+        let mut death = serde_json::json!({"weapon": weapon});
+        if let Some(k) = killer {
+            death["killer"] = Json::from(k);
+        }
+        (self.player_args(id), death)
     }
 
     fn fire_all(&self, m: &Mod, event: &str, args: &[Json]) {
@@ -1286,6 +1422,10 @@ impl Runtime {
             s.player_blips = false;
             self.player_blips.retire(m);
         }
+        // Its map marks go with it; the next tick takes them off the map.
+        s.map_marks.remove(name);
+        // So does its hold on the respawn: the normal respawn comes.
+        crate::combat::release_hold(name);
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
             s.race_organizers.clear();
@@ -1413,9 +1553,10 @@ impl Runtime {
                 self.refresh_commands();
             }
             Err(e) => {
-                // A script can ask for input before a later load fails.
-                // No running VM means stop() will never release its claims.
-                self.shared.borrow_mut().release_input(&name);
+                // A script can ask for input or map marks before a later
+                // load fails. No running VM means stop() will never release
+                // them.
+                self.shared.borrow_mut().release_failed_start(&name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -1436,6 +1577,9 @@ impl Runtime {
             // Where the runner's capture does not keep the input from the
             // game (the stock runner with sixm_host), this does.
             crate::game_input::set_blocked(keep);
+            if let Some(note) = crate::game_input::take_note() {
+                for line in note.lines() { m.log(line); }
+            }
             self.capturing = keep;
         }
         if keep {
@@ -1497,7 +1641,15 @@ impl Runtime {
             m.want_text(text);
             self.texting = text;
         }
-        let typed: String = if text { m.typed().into_iter().collect() } else { String::new() };
+        // While sixm holds the input the message hook sees the typing; the
+        // host may not, with the key presses kept from everyone.
+        let ours = crate::game_input::take_typed();
+        let typed: String = if text {
+            let host: String = m.typed().into_iter().collect();
+            ours.unwrap_or(host)
+        } else {
+            String::new()
+        };
         let wheel = crate::ui::take_wheel_notches();
         if console_open {
             console::typed(m, &typed);
@@ -1654,6 +1806,14 @@ impl Runtime {
             vm.function("voice", "settings", move |_, ()| {
                 crate::menu::open_rebinds(&settings, false);
                 Ok(())
+            })?;
+            // Who talked a moment ago, for the range map: player `id`, or
+            // this one with none. Only what the Players list already shows;
+            // someone this player muted is not lit, as there.
+            vm.function("voice", "talking", |_, id: Option<u32>| {
+                Ok(voice_running()
+                    && crate::voice::talking(id)
+                    && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
             })?;
         }
         // The player list's microphone buttons. Who this player muted is theirs
@@ -1969,6 +2129,9 @@ impl Runtime {
             Ok(())
         })?;
 
+        map_marks(vm, &self.shared, crate::race::supported(m))?;
+        health_calls(vm, m)?;
+
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
         // notice (banner, big, tip, toast or card). True when this build has
         // them (it is posted next frame, in place of this resource's last one
@@ -2158,8 +2321,11 @@ impl Runtime {
             let pos = |p: [f32; 3]| serde_json::json!({"x": p[0], "y": p[1], "z": p[2]});
             let j = match &s.me {
                 Some((me, name)) if *me == id => {
-                    let at = game::player_ped(&mm).and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
-                    Some(serde_json::json!({"id": id, "name": name, "pos": at}))
+                    let ped = game::player_ped(&mm);
+                    let at = ped.and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
+                    // Which way this player faces, for maps that turn with them.
+                    let heading = ped.and_then(|ped| crate::world::heading(&mm, ped));
+                    Some(serde_json::json!({"id": id, "name": name, "pos": at, "heading": heading}))
                 }
                 _ => s.view.as_ref().and_then(|v| {
                     v.players.get(&id).map(|p| serde_json::json!({"id": id, "name": p.name, "pos": v.states.get(&id).map(|(st, _)| pos(st.pos))}))
@@ -2308,9 +2474,10 @@ mod input_tests {
     }
 
     use super::{
-        Change, Json, Limits, Rc, RefCell, Shared, Vm, from_page, input_claims, run_started,
+        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, Rc, RefCell, Shared, Vm, from_page,
+        health_amount, input_claims, map_marks, revive_point, run_started,
     };
-    use larp_mod_api::{Panel, Surface, Tone};
+    use larp_mod_api::{Panel, Surface, Tone, Vector3};
 
     #[test]
     fn newest_editor_owns_enter_even_when_read_last() {
@@ -2384,6 +2551,198 @@ mod input_tests {
         assert!(s.capture.contains_key("menu"));
         assert!(!s.capture.contains_key("editor"));
         assert!(s.text.contains_key("editor"));
+    }
+
+    #[test]
+    fn a_failed_start_takes_its_map_marks_off() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, true).unwrap();
+        let other = crate::race::mark(5.0, 6.0, 7.0, "after", Some("Stop")).unwrap();
+        shared
+            .borrow_mut()
+            .map_marks
+            .insert("bus".into(), vec![other]);
+        // The first script puts a mark up; a later one fails to load.
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next", label="Pickup"}}))"#,
+        )
+        .unwrap();
+        assert!(vm.load("second", "error('bad')").is_err());
+        assert!(shared.borrow().map_marks.contains_key("taxi"));
+        shared.borrow_mut().release_failed_start("taxi");
+        let s = shared.borrow();
+        assert!(!s.map_marks.contains_key("taxi"));
+        // Another resource's marks stay.
+        let left = crate::race::merged(&s.map_marks);
+        assert_eq!(
+            left.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["Stop"]
+        );
+    }
+
+    #[test]
+    fn health_set_takes_whole_finite_numbers_in_range() {
+        assert_eq!(health_amount(0.0), Ok(0));
+        assert_eq!(health_amount(150.4), Ok(150));
+        // Only 0 kills: a small number above 0 is at least 1.
+        assert_eq!(health_amount(0.4), Ok(1));
+        assert_eq!(health_amount(f64::MIN_POSITIVE), Ok(1));
+        assert_eq!(health_amount(1.4), Ok(1));
+        assert_eq!(health_amount(HEALTH_LIMIT), Ok(100_000));
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.5];
+        for v in bad.into_iter().chain([HEALTH_LIMIT + 1.0, 1e300]) {
+            assert!(health_amount(v).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn health_revive_takes_a_whole_point_or_none() {
+        assert_eq!(revive_point(None, None, None), Ok(None));
+        assert_eq!(
+            revive_point(Some(1.0), Some(-2.5), Some(3.0)),
+            Ok(Some(Vector3::new(1.0, -2.5, 3.0)))
+        );
+        // Part of a point is a mistake, not a guess.
+        assert!(revive_point(Some(1.0), None, None).is_err());
+        assert!(revive_point(Some(1.0), Some(2.0), None).is_err());
+        assert!(revive_point(None, Some(2.0), Some(3.0)).is_err());
+        let bad = [f64::NAN, f64::INFINITY, REVIVE_RANGE + 1.0, -REVIVE_RANGE - 1.0];
+        for v in bad {
+            for at in [(v, 0.0, 0.0), (0.0, v, 0.0), (0.0, 0.0, v)] {
+                let point = revive_point(Some(at.0), Some(at.1), Some(at.2));
+                assert!(point.is_err(), "{at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 1 };
+        let mut shared = Shared::default();
+        crate::combat::hold_for_test("health-test-taxi", ped);
+        crate::combat::hold_for_test("health-test-bus", ped);
+        assert!(crate::combat::holding("health-test-taxi"));
+        shared.release_failed_start("health-test-taxi");
+        assert!(!crate::combat::holding("health-test-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-test-bus"));
+        crate::combat::release_hold("health-test-bus");
+        assert!(!crate::combat::holding("health-test-bus"));
+    }
+
+    /// A host that answers nothing: enough for `Runtime::stop`, which only
+    /// asks the game to take down what a resource showed.
+    mod bare_host {
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
+        use std::ffi::{c_char, c_void};
+
+        extern "C" fn invoke(_: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
+            false
+        }
+        extern "C" fn log(_: *const c_char, _: *const c_char) {}
+        extern "C" fn register(_: TickFn, _: *mut c_void) {}
+        extern "C" fn key(_: u32) -> bool {
+            false
+        }
+        extern "C" fn exists(_: u64) -> bool {
+            false
+        }
+        extern "C" fn ticks() -> u64 {
+            0
+        }
+        extern "C" fn command(_: *const c_char, _: CommandFn, _: *mut c_void) {}
+        extern "C" fn reply(_: *const c_char) {}
+        extern "C" fn panel(_: u32, _: u16, _: *const RawRow, _: u32) -> bool {
+            false
+        }
+        extern "C" fn hide(_: u32) {}
+        extern "C" fn notify(_: *const c_char, _: u32) {}
+        extern "C" fn toggle(_: bool) {}
+        extern "C" fn pad(_: *mut RawPad) -> bool {
+            false
+        }
+        extern "C" fn data() -> *const c_char {
+            c"".as_ptr()
+        }
+        extern "C" fn seconds() -> f64 {
+            0.0
+        }
+        extern "C" fn script(_: ScriptStartFn, _: *mut c_void) {}
+        extern "C" fn typed(_: *mut u32, _: u32) -> u32 {
+            0
+        }
+        pub static API: Api = Api {
+            size: std::mem::size_of::<Api>() as u32,
+            version: VERSION,
+            log,
+            on_tick: register,
+            invoke,
+            key_pressed: key,
+            key_down: key,
+            native_exists: exists,
+            tick_count: ticks,
+            on_command: command,
+            reply,
+            show_panel: panel,
+            hide_panel: hide,
+            notify,
+            capture_input: toggle,
+            pad,
+            pad_pressed: key,
+            data_dir: data,
+            on_unload: register,
+            seconds,
+            on_script_start: script,
+            bare_content: toggle,
+            want_text: toggle,
+            typed,
+        };
+    }
+
+    #[test]
+    fn stopping_a_resource_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 2 };
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-hold-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        for name in ["health-stop-taxi", "health-stop-bus"] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(
+                name.into(),
+                Running {
+                    vm,
+                    hash: "same".into(),
+                },
+            );
+            crate::combat::hold_for_test(name, ped);
+        }
+        assert!(crate::combat::holding("health-stop-taxi"));
+        rt.stop(&m, "health-stop-taxi");
+        assert!(!rt.running.contains_key("health-stop-taxi"));
+        assert!(!crate::combat::holding("health-stop-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-stop-bus"));
+        rt.stop(&m, "health-stop-bus");
+        assert!(!crate::combat::holding("health-stop-bus"));
+    }
+
+    #[test]
+    fn map_marks_without_the_natives_keep_nothing() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, false).unwrap();
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next"}}) == false)"#,
+        )
+        .unwrap();
+        assert!(shared.borrow().map_marks.is_empty());
     }
 
     #[test]
@@ -2690,4 +3049,14 @@ fn a_group_spot_is_a_slot_and_a_centre() {
     for bad in ["", "5", "64 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
         assert_eq!(group_spot(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn a_death_tells_the_player_and_the_killer_only_when_named() {
+    let rt = Runtime::default();
+    let (p, death) = rt.death_args(4, Some(9), 7);
+    assert_eq!((p, death), (serde_json::json!({"id": 4, "name": null}), serde_json::json!({"weapon": 7, "killer": 9})));
+    let (_, death) = rt.death_args(4, None, 0);
+    assert_eq!(death, serde_json::json!({"weapon": 0}));
+    assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
 }
