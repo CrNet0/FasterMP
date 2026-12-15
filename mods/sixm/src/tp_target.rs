@@ -75,8 +75,10 @@ pub(super) fn destination(pos: [f32; 3], age: Duration, clearance: f32) -> Resul
     Ok(offset)
 }
 
-/// How far (m, each way) a group's centre may be from where we see the target.
-const CENTRE_DRIFT: f32 = 10.0;
+/// How far (m, each way) a group's centre may be from where we see the target:
+/// the target may walk or drive off while the group is sent, and everybody
+/// still lands around the centre. Further is no longer their group.
+const CENTRE_DRIFT: f32 = 500.0;
 
 /// The slot's place around `centre`, which the server gives everybody alike:
 /// each game's own view of the target differs by a moment, and laying slots
@@ -225,7 +227,8 @@ fn everybody_in_a_group_uses_the_same_centre() {
     // Two games that see the target in different places.
     assert_eq!(slot(0., fresh, 0).unwrap(), [16., 0., 0.5]);
     assert_eq!(slot(3., fresh, 0).unwrap(), [16., 0., 0.5]);
-    assert!(slot(11., fresh, 0).is_err(), "the target isn't there any more");
+    assert_eq!(slot(11., fresh, 0).unwrap(), [16., 0., 0.5], "the target walked off");
+    assert!(slot(501., fresh, 0).is_err(), "the target isn't there any more");
     assert!(slot(f32::NAN, fresh, 0).is_err());
     assert!(slot(0., Duration::from_secs(4), 0).is_err(), "not seen lately");
 }

@@ -50,9 +50,9 @@ fn life(p: &Peer) -> Option<Life> {
 }
 struct Group {
     admin: u32,
-    admin_life: Life,
+    admin_session: u64,
     target: u32,
-    target_life: Life,
+    target_session: u64,
     /// Where the target was when the group began: the one centre everybody's
     /// slot is laid out around.
     origin: [f32;3],
@@ -63,9 +63,12 @@ struct Group {
 }
 impl Group {
     // False means discard this queue, including on cancellation between batches.
-    fn advance(&mut self, now: Instant, enabled: bool, admin: Option<Life>, target: Option<Life>,
+    // An admin's move goes on while the admin and the target are here: moving,
+    // dying or a late update of theirs doesn't stop it, everyone still goes to
+    // `origin`.
+    fn advance(&mut self, now: Instant, enabled: bool, admin: bool, target: bool,
                mut send: impl FnMut(u32, Life, usize) -> bool) -> bool {
-        if !enabled || admin.as_ref() != Some(&self.admin_life) || target.as_ref() != Some(&self.target_life) {
+        if !enabled || !admin || !target {
             return false;
         }
         if now >= self.next {
@@ -84,11 +87,14 @@ fn group_text(requested: usize, skipped: usize, stopped: bool) -> String {
         if stopped { "Group stopped. " } else { "" })
 }
 
+/// Whether `p` is connected and in main Free Roam.
+fn here(p: &Peer) -> bool {
+    p.announced && p.conn.close_reason().is_none() && p.zone == 0
+}
+
 /// Whether `p` is in, alive in main Free Roam and sending where they are.
 fn ready(p: &Peer) -> bool {
-    p.announced
-        && p.conn.close_reason().is_none()
-        && p.zone == 0
+    here(p)
         && p.mobility.free
         && p.mobility.since.is_some()
         && p.raw_pose
@@ -141,7 +147,8 @@ impl Moves {
         if pending.len() > GROUP_LIMIT { return "Group is too large; use individual moves.".into(); }
         pending.make_contiguous().sort_unstable_by_key(|p| p.0);
         for (slot, entry) in pending.iter_mut().enumerate() { entry.2 = slot; }
-        self.group = Some(Group { admin: src, admin_life, target, target_life, origin, pending,
+        self.group = Some(Group { admin: src, admin_session: admin_life.session, target,
+            target_session: target_life.session, origin, pending,
             next: Instant::now() + GROUP_SETTLE, requested: 0, skipped: 0 });
         "Group move queued; arrival is not confirmed.".into()
     }
@@ -149,14 +156,11 @@ impl Moves {
     pub fn step_group(&mut self, server: &Handle, roles: &HashSet<String>, enabled: bool) -> bool {
         let Some(mut g) = self.group.take() else { return false; };
         let h = hub(&server.hub);
-        let admin = h.peers.get(&g.admin).filter(|p| p.session == g.admin_life.session);
-        let destination = h.peers.get(&g.target).filter(|p|
-            p.raw_pose.is_some_and(|(pos, _)| {
-                pos.iter().zip(g.origin).all(|(a,b)| (*a-b).abs() <= 2.0)
-            }));
-        let authorised = admin.filter(|a| crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()));
+        let admin = h.peers.get(&g.admin).filter(|p| p.session == g.admin_session);
+        let destination = h.peers.get(&g.target).filter(|p| p.session == g.target_session && here(p));
+        let authorised = admin.is_some_and(|a| crate::server::is_admin(roles, &a.info.key, a.fluxer.as_ref()));
         let centre = g.origin;
-        if g.advance(Instant::now(), enabled, authorised.and_then(life), destination.and_then(life),
+        if g.advance(Instant::now(), enabled, authorised, destination.is_some(),
             |id, expected, slot| {
                 h.peers.get(&id).is_some_and(|p| life(p).as_ref() == Some(&expected)
                     && !crate::server::is_admin(roles, &p.info.key, p.fluxer.as_ref())
@@ -255,12 +259,12 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
     let now = Instant::now();
     let life = |session| Life { session, since: now };
     let mut g = Group {
-        admin: 1, admin_life: life(1), target: 2, target_life: life(2), origin: [0.; 3],
+        admin: 1, admin_session: 1, target: 2, target_session: 2, origin: [0.; 3],
         pending: (0..5).map(|i| (3 + i, life(3 + u64::from(i)), i as usize)).collect(),
         next: now, requested: 0, skipped: 0,
     };
     let mut slots = Vec::new();
-    assert!(g.advance(now, true, Some(life(1)), Some(life(2)), |_, _, slot| {
+    assert!(g.advance(now, true, true, true, |_, _, slot| {
         slots.push(slot);
         slot == 0
     }));
@@ -268,14 +272,11 @@ fn group_limits_each_batch_and_checks_cancellation_even_before_the_next_tick() {
     assert_eq!((g.requested, g.skipped, g.pending.len()), (1, 1, 3));
     let early = now + Duration::from_millis(499);
     let never = |_, _, _| -> bool { panic!("unexpected dispatch") };
-    assert!(g.advance(early, true, Some(life(1)), Some(life(2)), never));
-    assert!(!g.advance(early, false, Some(life(1)), Some(life(2)), never));
-    assert!(!g.advance(early, true, None, Some(life(2)), never));
-    assert!(!g.advance(early, true, Some(life(1)), None, never));
-    assert!(!g.advance(early, true, Some(life(1)), Some(life(99)), never));
-    let respawn = Life { session: 2, since: early };
-    assert!(!g.advance(early, true, Some(life(1)), Some(respawn), never));
-    assert!(g.advance(now + GROUP_INTERVAL, true, Some(life(1)), Some(life(2)), |_, _, _| true));
+    assert!(g.advance(early, true, true, true, never));
+    assert!(!g.advance(early, false, true, true, never));
+    assert!(!g.advance(early, true, false, true, never));
+    assert!(!g.advance(early, true, true, false, never));
+    assert!(g.advance(now + GROUP_INTERVAL, true, true, true, |_, _, _| true));
     assert_eq!(g.pending.len(), 1);
 }
 
