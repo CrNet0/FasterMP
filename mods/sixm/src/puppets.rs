@@ -5175,6 +5175,11 @@ enum Carry {
     Ask,
 }
 
+/// Whether `car` is being carried now (see [`carry_next`]).
+fn carried_now(car: Guid) -> bool {
+    CARRYING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.car == car && c.carried.is_some())
+}
+
 /// What is done this tick with a car copy that a player drives and we only
 /// watch.
 ///
@@ -5193,11 +5198,6 @@ enum Carry {
 /// placement may itself zero what is read), when it comes near us, or when
 /// its owner stops. `carried` is how long ago the game was last asked and
 /// whether the copy is held (let go a moment ago, it stood still again).
-/// Whether `car` is being carried now (see [`carry_next`]).
-fn carried_now(car: Guid) -> bool {
-    CARRYING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.car == car && c.carried.is_some())
-}
-
 fn carry_next(carried: Option<(Duration, bool)>, may: bool, from_us: Option<f32>, owner_mps: f32, gap: f32,
     still: Duration, read_mps: Option<f32>) -> Carry {
     let Some(off) = from_us.filter(|d| d.is_finite()) else { return Carry::Leave };
