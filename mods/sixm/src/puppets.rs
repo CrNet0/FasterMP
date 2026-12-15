@@ -162,15 +162,38 @@ const CAUGHT_FOR: Duration = Duration::from_millis(800);
 /// game's own fight on it ended.
 const HOLD_AFTER_FIGHT: Duration = Duration::from_millis(1500);
 
-/// Whether a copy `flat` metres off has been caught long enough to be put in
+/// How long a copy that cannot follow at all is left that far off: one a
+/// blow of ours holds, knocked over or getting up, while its owner is on their
+/// feet and walks on. The game knocks a copy over where it only makes its
+/// owner flinch, so the owner ran on: 16.5 m off in 6.5 s, the blows still
+/// landing on the copy at our feet (seen 2026-12-15, two players).
+const LEFT_FOR: Duration = Duration::from_millis(300);
+
+/// Whether a copy `flat` metres off has been so for `wait`, and is put in
 /// its place. `free` is false while something else explains the distance (a
 /// jump, a fall, a hit, a swing): the wait starts again after it.
-fn caught(since: &mut Option<Instant>, now: Instant, flat: f32, free: bool) -> bool {
+fn caught(since: &mut Option<Instant>, now: Instant, flat: f32, free: bool, wait: Duration) -> bool {
     if !free || flat <= CAUGHT_M {
         *since = None;
         return false;
     }
-    now.saturating_duration_since(*since.get_or_insert(now)) >= CAUGHT_FOR
+    now.saturating_duration_since(*since.get_or_insert(now)) >= wait
+}
+
+#[test]
+fn a_copy_left_lying_while_its_owner_walks_on_is_put_with_them_soon() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut since = None;
+    // Down, but still by its owner: nothing to mend.
+    assert!(!caught(&mut since, t, 1.8, true, LEFT_FOR));
+    assert!(!caught(&mut since, t + ms(100), 2.6, true, LEFT_FOR));
+    assert!(!caught(&mut since, t + ms(390), 4.0, true, LEFT_FOR));
+    assert!(caught(&mut since, t + ms(400), 4.1, true, LEFT_FOR));
+    // Its owner fell too (not `free`): the copy lies where it is.
+    assert!(!caught(&mut since, t + ms(500), 5.0, false, LEFT_FOR));
+    assert!(!caught(&mut since, t + ms(700), 5.0, true, LEFT_FOR));
+    assert!(caught(&mut since, t + ms(1000), 5.0, true, LEFT_FOR));
 }
 
 #[test]
@@ -178,15 +201,15 @@ fn a_copy_caught_on_something_is_put_in_place_after_a_wait() {
     let t = Instant::now();
     let ms = Duration::from_millis;
     let mut since = None;
-    assert!(!caught(&mut since, t, 4.0, true));
-    assert!(!caught(&mut since, t + ms(700), 9.0, true));
-    assert!(caught(&mut since, t + ms(800), 9.5, true));
+    assert!(!caught(&mut since, t, 4.0, true, CAUGHT_FOR));
+    assert!(!caught(&mut since, t + ms(700), 9.0, true, CAUGHT_FOR));
+    assert!(caught(&mut since, t + ms(800), 9.5, true, CAUGHT_FOR));
     // Catching up, or in the air, is not caught: the wait starts again.
-    assert!(!caught(&mut since, t + ms(900), 2.0, true));
-    assert!(!caught(&mut since, t + ms(1000), 6.0, true));
-    assert!(!caught(&mut since, t + ms(1700), 6.0, false));
-    assert!(!caught(&mut since, t + ms(1900), 6.0, true));
-    assert!(caught(&mut since, t + ms(2700), 6.0, true));
+    assert!(!caught(&mut since, t + ms(900), 2.0, true, CAUGHT_FOR));
+    assert!(!caught(&mut since, t + ms(1000), 6.0, true, CAUGHT_FOR));
+    assert!(!caught(&mut since, t + ms(1700), 6.0, false, CAUGHT_FOR));
+    assert!(!caught(&mut since, t + ms(1900), 6.0, true, CAUGHT_FOR));
+    assert!(caught(&mut since, t + ms(2700), 6.0, true, CAUGHT_FOR));
 }
 const PLAYER_FLOOR_MAX_XY: f32 = 1.0;
 const PLAYER_FLOOR_MAX_Z: f32 = 2.5;
@@ -255,6 +278,87 @@ const AIM_EVERY: Duration = Duration::from_millis(250);
 /// And again after this long regardless: one given before the weapon was in
 /// its hand raises nothing.
 const AIM_AGAIN: Duration = Duration::from_secs(2);
+/// How long a copy keeps its weapon up after its owner's last state that
+/// said so. The game's own word for aiming drops out while its player fires:
+/// 23 times in 9 s of aiming and shooting, for 400 ms at most, and 7 of the
+/// 18 shots came without it (seen 2026-12-15). Each time the copy lowered
+/// its weapon and turned to face the way it walked, its back to the target
+/// when its owner stepped backwards.
+const AIM_HOLD: Duration = Duration::from_millis(500);
+
+/// A copy's weapon is up: when its owner last said so, where they aimed, and
+/// with which weapon.
+type AimKept = (Instant, [f32; 3], u64);
+
+/// Where a copy aims this frame, if its weapon is up: its owner's aim point
+/// while they aim or fire, and the last one for [`AIM_HOLD`] after. A
+/// reload, another weapon, a fall, a death or a seat lowers it at once.
+fn weapon_up(kept: &mut Option<AimKept>, s: &PlayerState, now: Instant) -> Option<[f32; 3]> {
+    if s.vehicle == 0 && s.flags & (flags::AIMING | flags::SHOOTING) != 0 && s.aim != [0.0; 3] {
+        *kept = Some((now, s.aim, s.weapon));
+        return Some(s.aim);
+    }
+    let lowered = s.vehicle != 0 || s.health <= 0
+        || s.flags & (flags::RELOADING | flags::RAGDOLL | flags::DEAD | flags::IN_VEHICLE) != 0;
+    match *kept {
+        Some((at, aim, weapon)) if !lowered && weapon == s.weapon && now.saturating_duration_since(at) < AIM_HOLD => Some(aim),
+        _ => {
+            *kept = None;
+            None
+        }
+    }
+}
+
+#[test]
+fn a_copy_keeps_its_weapon_up_through_the_gaps_in_its_owners_aiming() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let aim = [10.0, 20.0, 1.0];
+    let state = |flags: u16, aim: [f32; 3]| PlayerState { flags, aim, weapon: 7, health: 200, ..Default::default() };
+    let mut kept = None;
+    // Nothing before the first word of it.
+    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t), None);
+    assert_eq!(weapon_up(&mut kept, &state(flags::AIMING | flags::WALKING, aim), t), Some(aim));
+    // The frame of a shot comes without the aiming bit: the weapon is up all the same.
+    let shot = [11.0, 20.0, 1.0];
+    assert_eq!(weapon_up(&mut kept, &state(flags::SHOOTING | flags::WALKING, shot), t + ms(50)), Some(shot));
+    // A state with neither, as the game gives between two that aim: the last point holds.
+    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(100)), Some(shot));
+    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(549)), Some(shot));
+    // Really lowered: down after the hold, and it stays down.
+    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(550)), None);
+    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(560)), None);
+    assert_eq!(kept, None);
+}
+
+#[test]
+fn a_reload_another_weapon_or_a_fall_lowers_the_weapon_at_once() {
+    let t = Instant::now();
+    let later = t + Duration::from_millis(50);
+    let aim = [10.0, 20.0, 1.0];
+    let up = PlayerState { flags: flags::AIMING, aim, weapon: 7, health: 200, ..Default::default() };
+    let gap = PlayerState { flags: 0, aim: [0.0; 3], ..up };
+    for lowered in [
+        PlayerState { flags: flags::RELOADING, ..gap },
+        PlayerState { flags: flags::RAGDOLL, ..gap },
+        PlayerState { flags: flags::DEAD, ..gap },
+        PlayerState { health: 0, ..gap },
+        PlayerState { weapon: 8, ..gap },
+        PlayerState { vehicle: 5, flags: flags::IN_VEHICLE, ..gap },
+    ] {
+        let mut kept = None;
+        assert_eq!(weapon_up(&mut kept, &up, t), Some(aim));
+        assert_eq!(weapon_up(&mut kept, &lowered, later), None);
+        assert_eq!(kept, None);
+    }
+    // A car's aim is not a point in the world: never taken for one.
+    let mut kept = None;
+    let seated = PlayerState { vehicle: 5, flags: flags::AIMING | flags::IN_VEHICLE, ..up };
+    assert_eq!(weapon_up(&mut kept, &seated, t), None);
+    // Aiming while reloading is still aiming: the owner's word wins.
+    let both = PlayerState { flags: flags::AIMING | flags::RELOADING, ..up };
+    assert_eq!(weapon_up(&mut kept, &both, t), Some(aim));
+}
 /// How long a swing its player threw is left to play before the steering
 /// tasks the puppet again.
 pub(crate) const SWING_HOLD: Duration = Duration::from_millis(1200);
@@ -1261,6 +1365,10 @@ struct Puppet {
     caught_since: Option<Instant>,
     /// When the game last had this copy in a fight of its own.
     fought_at: Option<Instant>,
+    /// Since when this copy has been held or down, metres from an owner who walks on.
+    left_since: Option<Instant>,
+    /// Its owner's last state with the weapon up ([`weapon_up`]).
+    aim_kept: Option<AimKept>,
     player_hard_floor_since: Option<Instant>,
     /// The last round trip to this player, for what is reported.
     last_rtt_ms: f32,
@@ -1369,7 +1477,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, left_since: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -2763,9 +2871,9 @@ fn pvp_trace(m: &Mod, view: &View, id: u32, p: &Puppet, s: &PlayerState, newest:
         let level = match world::melee_level(m, ped) { Some(true) => "1", Some(false) => "0", None => "?" };
         let handback = match p.handback { Handback::Idle => 0, Handback::Pending => 1, Handback::Returned(_) => 2 };
         text.push_str(&format!(
-            " mel={level} cmb={} swq={} swung={} struck={} hb={handback} ev={} aimt={} hp={} ohp={}",
+            " mel={level} cmb={} swq={} swung={} struck={} hb={handback} ev={} aimt={} hp={} ohp={} body={}",
             u8::from(world::in_combat(m, ped)), u8::from(p.swing_queued.is_some()), since(p.swung_at), since(p.struck_at),
-            u8::from(p.events_open), u8::from(p.aiming.is_some()), world::health(m, ped).unwrap_or(-1), s.health,
+            u8::from(p.events_open), u8::from(p.aiming.is_some()), world::health(m, ped).unwrap_or(-1), s.health, world::body(m, ped),
         ));
     }
     crate::pvplog::line("pup", &text);
@@ -4703,6 +4811,26 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         }
     };
     let swinging = swing_owns_tasks(p, Instant::now());
+    // A blow of ours holds the copy, knocks it over or leaves it getting up,
+    // and none of that is its owner's: they are on their feet and walk on.
+    // It cannot follow, so it is put with them. (An owner who fell too is not
+    // on their feet, and the copy lies where it is.)
+    let owner_up = player_replica && s.health > 0 && !player_airborne(s.flags, s.velocity[2])
+        && !airborne_task && !swinging && sunk.abs() <= 0.75 && since.elapsed() >= FRESH;
+    let left = owner_up && flat_error > CAUGHT_M && !world::is_dead(m, ped)
+        && (reacting || world::is_ragdoll(m, ped) || world::getting_up(m, ped));
+    if caught(&mut p.left_since, now, flat_error, left, LEFT_FOR) {
+        let body = if crate::pvplog::on() { world::body(m, ped) } else { "" };
+        if try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target)) {
+            world::set_heading(m, ped, s.heading);
+            p.walk.reset(m, Some(ped));
+            p.left_since = None;
+            if crate::pvplog::on() {
+                crate::pvplog::line("left", &format!("id={} flat={flat_error:.2} react={} body={body}", p.owner.map_or(-1, i64::from), u8::from(reacting)));
+            }
+            return;
+        }
+    }
     // The take-off code clears this whenever it takes the copy over (a
     // ragdoll, a swing, a jump or climb) or hands it back on landing; on main
     // it is `tasked`. Here the walk order lives in `p.walk`, so the same signal
@@ -4771,7 +4899,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         return;
     }
     let free = player_replica && grounded && !swinging && sunk.abs() <= 0.75;
-    if caught(&mut p.caught_since, now, flat_error, free)
+    if caught(&mut p.caught_since, now, flat_error, free, CAUGHT_FOR)
         && try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target))
     {
         world::set_heading(m, ped, s.heading);
@@ -4779,7 +4907,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         p.caught_since = None;
         return;
     }
-    if s.flags & flags::AIMING != 0 && s.aim != [0.0; 3] {
+    if let Some(aim) = weapon_up(&mut p.aim_kept, s, now) {
         let pace = if s.flags & flags::SPRINTING != 0 {
             3.0
         } else if s.flags & flags::RUNNING != 0 {
@@ -4789,7 +4917,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         } else {
             0.0
         };
-        let aim = v3(s.aim);
+        let aim = v3(aim);
         let lead = if pace > 0.0 { (s.speed * 0.75).max(1.5) } else { 0.0 };
         let up = if pace > 0.0 { 0.0 } else { world::STAND };
         let [dx, dy] = travel_lead(s.velocity, lead);
