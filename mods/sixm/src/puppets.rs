@@ -2877,6 +2877,13 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     let grounded = on_foot && grounded_owner(s) && p.owner_grounded_now && !p.air.is_active();
     let active = reaction(p, ped);
     let reclaim = advance_melee(p, now, grounded, active);
+    if on_foot {
+        // Give steering this tick; a still-valid counter can run next tick.
+        if !reclaim { throw_queued(m, p, ped, me); }
+    } else if p.swing_queued.take().is_some() {
+        p.swing_dropped += 1;
+    }
+    let swinging = swing_owns_tasks(p, Instant::now());
     // Near our player it reacts to events, so a hit plays the game's own
     // reaction on it; farther, it ignores them.
     // A nearby occupant must not react independently to a local threat.
@@ -2892,13 +2899,6 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     if rise && p.struck_at.is_none() && p.action.is_some() {
         begin_melee(p, now);
     }
-    if on_foot {
-        // Give steering this tick; a still-valid counter can run next tick.
-        if counter_ready(p, ped, now, reclaim) { throw_queued(m, p, ped, me); }
-    } else if p.swing_queued.take().is_some() {
-        p.swing_dropped += 1;
-    }
-    let swinging = swing_owns_tasks(p, Instant::now());
     let reacting = reaction(p, ped);
     finish_hit(p, reacting, Instant::now());
     // One gentle clear even for a non-combat stumble. Never interrupt
@@ -4115,36 +4115,9 @@ impl Handback {
     }
 }
 
-// Never dispatch a native counter only to cancel it on handback.
-fn counter_ready(p: &mut Puppet, ped: Guid, now: Instant, reclaim: bool) -> bool {
-    if p.swing_queued.is_some_and(|q| !q.valid(ped, now)) { p.cancel_swing(); }
-    p.swing_queued.is_some() && !reclaim && p.handback != Handback::Pending
-}
-
-#[test]
-fn pending_counter_keeps_its_original_deadline() {
-    let mut p = Puppet::new();
-    let ped = Guid { low: 2, high: 1 };
-    let at = Instant::now();
-    let q = PendingSwing { probe: None, body: Some(ped), target: None,
-        peer: Some(7), shown: false, nobody: false, at, tries: 0 };
-    p.swing_queued = Some(q);
-    begin_melee(&mut p, at);
-    assert!(!counter_ready(&mut p, ped, at, false));
-    let end = at + REACT_LOCAL;
-    assert!(!advance_melee(&mut p, end, false, false));
-    assert!(!counter_ready(&mut p, ped, end, false));
-    assert!(advance_melee(&mut p, end, true, false));
-    assert!(!counter_ready(&mut p, ped, end, true));
-    assert!(counter_ready(&mut p, ped, end + Duration::from_millis(16), false));
-    p.handback = Handback::Pending;
-    assert!(!counter_ready(&mut p, ped, at + SWING_WAIT + Duration::from_millis(1), false));
-    assert!(p.swing_queued.is_none());
-}
-
 fn swing_owns_tasks(p: &Puppet, now: Instant) -> bool {
     // A retry waiting for its target isn't a running task.
-    (p.swing_queued.is_some() && p.handback == Handback::Idle)
+    (p.swing_queued.is_some() && !p.handback.guarding(now))
         || p.swung_at.is_some_and(|at| now.saturating_duration_since(at) < SWING_HOLD)
 }
 
