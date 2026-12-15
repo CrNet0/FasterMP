@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -20,6 +21,7 @@ pub(super) struct Transport {
     io: UdpSocket,
     tuned: Option<UdpSocketState>,
     plain: AtomicBool,
+    last_error: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Transport {
@@ -58,7 +60,15 @@ impl Transport {
         socket2::SockRef::from(&raw).set_no_inherit(true)?;
         let io = UdpSocket::from_std(socket)?;
         let plain = AtomicBool::new(tuned.is_none());
-        Ok((Self { io, tuned, plain }, raw))
+        Ok((
+            Self {
+                io,
+                tuned,
+                plain,
+                last_error: Default::default(),
+            },
+            raw,
+        ))
     }
 
     fn send(
@@ -76,11 +86,41 @@ impl Transport {
                         );
                     }
                 }
-                result => return result,
+                result => return self.drop_send_error(result),
             }
         }
-        // Retry the rejected datagram once. WouldBlock goes back to Quinn.
-        self.io.try_send_to(tx.contents, tx.destination).map(|_| ())
+        // Quinn might still have a GSO transmit buffered from before the
+        // switch. Keep packet boundaries. Once a prefix went out, drop the
+        // unsent suffix on backpressure like normal UDP loss; asking Quinn to
+        // retry the batch would duplicate the prefix.
+        let size = tx.segment_size.unwrap_or(tx.contents.len()).max(1);
+        for (i, bytes) in tx.contents.chunks(size).enumerate() {
+            let result = self.io.try_send_to(bytes, tx.destination).map(|_| ());
+            if let Err(e) = result {
+                if e.kind() == io::ErrorKind::WouldBlock && i != 0 {
+                    return Ok(());
+                }
+                return self.drop_send_error(Err(e));
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_send_error(&self, result: io::Result<()>) -> io::Result<()> {
+        if let Err(e) = result {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+            // Match Quinn's normal send semantics: an unrelated UDP send
+            // error loses a packet, not the entire connection.
+            if let Ok(mut last) = self.last_error.try_lock()
+                && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                *last = Some(Instant::now());
+                let _ = writeln!(io::stderr(), "SixM: UDP send dropped: {e}");
+            }
+        }
+        Ok(())
     }
 
     fn receiver(&self) -> Option<&UdpSocketState> {
@@ -159,9 +199,9 @@ impl AsyncUdpSocket for Transport {
         }
         let mut buf = ReadBuf::new(&mut bufs[0]);
         let addr = match ready!(self.io.poll_recv_from(cx, &mut buf)) {
-            // Winsock discarded a datagram larger than our receive buffer.
+            // Oversized datagram or an ICMP port-unreachable on Winsock.
             // Lose that datagram, not every connection on the endpoint.
-            Err(e) if e.raw_os_error() == Some(10040) => return Poll::Ready(Ok(0)),
+            Err(e) if e.raw_os_error() == Some(10040 | 10054) => return Poll::Ready(Ok(0)),
             result => result?,
         };
         let len = buf.filled().len();
@@ -179,8 +219,22 @@ impl AsyncUdpSocket for Transport {
         self.io.local_addr()
     }
 
-    // Keep the trait defaults (one transmit segment, may fragment) from
-    // the outset: an already buffered transmit must also fit plain UDP.
+    fn max_transmit_segments(&self) -> usize {
+        if self.plain.load(Ordering::Relaxed) {
+            1
+        } else {
+            self.tuned
+                .as_ref()
+                .map_or(1, UdpSocketState::max_gso_segments)
+        }
+    }
+
+    fn may_fragment(&self) -> bool {
+        // A send failure changes the syscall, not the fragmentation
+        // settings on the socket. A socket never tuned may fragment.
+        self.tuned.as_ref().is_none_or(UdpSocketState::may_fragment)
+    }
+
     fn max_receive_segments(&self) -> usize {
         self.receiver().map_or(1, UdpSocketState::gro_segments)
     }
@@ -297,6 +351,12 @@ mod tests {
             let busy = transport.send(&tx, || Err(io::ErrorKind::WouldBlock.into()));
             assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::WouldBlock);
             assert!(!transport.plain.load(Ordering::Relaxed));
+            assert!(
+                transport
+                    .send(&tx, || Err(io::ErrorKind::ConnectionRefused.into()))
+                    .is_ok()
+            );
+            assert!(!transport.plain.load(Ordering::Relaxed));
             timeout(Duration::from_secs(2), async {
                 transport.io.writable().await.unwrap();
                 transport
@@ -305,7 +365,7 @@ mod tests {
                 transport
                     .send(&tx, || panic!("tried tuning again"))
                     .unwrap();
-                for _ in 0..2 {
+                for _ in 0..3 {
                     let mut b = [0; 4];
                     assert_eq!(dest.recv_from(&mut b).await.unwrap().0, 1);
                     assert_eq!(b[0], b'x');
