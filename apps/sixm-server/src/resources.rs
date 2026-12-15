@@ -33,6 +33,7 @@
 //! - `execute(line)`: runs a command as the console;
 //! - `emit(name, ...)` reaches every resource (after the running handler);
 //! - events `player_joined(player)`, `player_left(player)`,
+//!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
 //!   shoots or shoves someone else's entity (returning `false` cancels it).
 //!
@@ -109,6 +110,8 @@ fn yes() -> bool {
 enum In {
     Joined(PlayerInfo),
     Left(PlayerInfo),
+    Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
+    Respawned(PlayerInfo),
     Event { from: u32, name: String, args: Vec<Json> },
     Command { from: u32, session: u64, queued: Instant, line: String },
     /// A console line, and where its answer goes.
@@ -129,6 +132,12 @@ impl Scripts for ToThread {
     }
     fn left(&self, player: &PlayerInfo) {
         let _ = self.0.send(In::Left(player.clone()));
+    }
+    fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
+        let _ = self.0.send(In::Died { player: player.clone(), killer, weapon });
+    }
+    fn respawned(&self, player: &PlayerInfo) {
+        let _ = self.0.send(In::Respawned(player.clone()));
     }
     fn event(&self, from: u32, name: String, args: Vec<Json>) {
         let _ = self.0.send(In::Event { from, name, args });
@@ -167,6 +176,7 @@ impl Resources {
             server,
             dir,
             admins,
+            Default::default(),
             log,
         )
     }
@@ -175,6 +185,7 @@ impl Resources {
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
+        admin_tag: crate::config::AdminTag,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
@@ -182,7 +193,7 @@ impl Resources {
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, Box::new(log)).run(rx))
+            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -234,6 +245,8 @@ struct Host {
     handle: Handle,
     dir: PathBuf,
     admins: Admins,
+    /// `[admin_tag]`, for the chat resource (`chat.admin_tag()`).
+    admin_tag: crate::config::AdminTag,
     log: Arc<dyn Fn(String) + Send>,
     world: registry::World,
     projection: projection::Projection,
@@ -345,6 +358,7 @@ impl Host {
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
+        admin_tag: crate::config::AdminTag,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
         Host {
@@ -353,6 +367,7 @@ impl Host {
             handle,
             dir,
             admins,
+            admin_tag,
             log: Arc::from(log),
             world: registry::World::default(),
             projection: Default::default(),
@@ -450,6 +465,18 @@ impl Host {
             In::Left(p) => {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
                 self.fire_all("player_left", &[player]);
+            }
+            In::Died { player, killer, weapon } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                let mut death = serde_json::json!({"weapon": weapon});
+                if let Some(k) = killer {
+                    death["killer"] = Json::from(k);
+                }
+                self.fire_all("player_died", &[p, death]);
+            }
+            In::Respawned(player) => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                self.fire_all("player_respawned", &[p]);
             }
             In::Event { from, name, args } => {
                 let mut heard = false;
@@ -764,6 +791,10 @@ impl Host {
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
                 Ok(h.set_voice_mode(id, mode))
             })?;
+            let h = self.handle.clone();
+            vm.function("voice", "join", move |_, (id, channel): (u32, u32)| Ok(h.join_voice_channel(id, channel)))?;
+            let h = self.handle.clone();
+            vm.function("voice", "leave", move |_, (id, channel): (u32, u32)| Ok(h.leave_voice_channel(id, channel)))?;
         }
         let h = self.handle.clone();
         vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
@@ -789,7 +820,7 @@ impl Host {
                 let Some(context) = session.get() else { return Ok("Run this command directly.".to_owned()) };
                 if (src == 0) != context.0.is_none() { return Ok("Admin access required.".to_owned()) }
                 if action == "tp_group" {
-                    return Ok(moves.borrow_mut().start_group(&h, &roles, context, src, id));
+                    return Ok(moves.borrow_mut().start_group(&h, &roles, context, src, id, reason == "force"));
                 }
                 if matches!(action.as_str(), "goto" | "bring" | "acceptbring" | "tp") {
                     return Ok(moves.borrow_mut().run(&h, &roles, context, src, &action, id, &reason));
@@ -837,6 +868,13 @@ impl Host {
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        // The chat resource's admin tags, as `[admin_tag]` sets them.
+        if vm.name() == "chat" {
+            let tag = serde_json::to_value(&self.admin_tag).map_err(|e| e.to_string())?;
+            vm.function("chat", "admin_tag", move |lua, ()| {
+                sixm_script::to_lua(lua, &tag)
+            })?;
+        }
         let h = self.handle.clone();
         vm.function("world", "get", move |lua, ()| {
             let w = h.world();

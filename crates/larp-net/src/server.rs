@@ -18,7 +18,7 @@
 //! [`Limit`]), command lines and notices.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,17 @@ pub trait Scripts: Send + Sync {
     /// [`IMPACT_WAIT`] lets it go on.
     fn impact(&self, from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {
         let _ = (from, impact, verdict.send(true));
+    }
+    /// Player `player` died. `killer` is who their game says did it: a player
+    /// who is still in and not themselves, else `None`. Their game reports it,
+    /// so it is no proof. Not called for a message from a connection that has
+    /// been replaced.
+    fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
+        let _ = (player, killer, weapon);
+    }
+    /// Player `player` is back on their feet (same terms as [`Scripts::died`]).
+    fn respawned(&self, player: &PlayerInfo) {
+        let _ = player;
     }
 }
 
@@ -297,6 +308,8 @@ struct Peer {
     radio_sent: Option<(Instant, u32)>,
     voice_mode: u8,
     voice_wideband: bool,
+    /// The voice channels a resource put them on, at most [`VOICE_CHANNELS`].
+    voice_channels: Vec<u32>,
     /// Whom they hear talking: who, when last, how far.
     voice_heard: Vec<(u32, Instant, f32)>,
     /// What goes to them of what is near, and how often.
@@ -305,6 +318,8 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
+    /// The SixM build the game said it is (none: one older than that hello field).
+    build: Option<u32>,
     mod_view: u64,
     on_foot: bool,
     /// By their last state here; not before the first one.
@@ -337,6 +352,25 @@ const VOICE_PER_SECOND: u32 = 60;
 const RADIO_PER_SECOND: u32 = 24;
 /// The most talkers a player is sent at once: the nearest.
 const VOICE_TALKERS: usize = 8;
+/// The most voice channels one player may be on.
+const VOICE_CHANNELS: usize = 8;
+
+/// Whether a listener, who hears `heard` (who, when last, how far), takes
+/// talker `id` at `far` metres: while it has fewer than [`VOICE_TALKERS`]
+/// talkers, or the talker is nearer than the farthest of them, which it drops.
+/// Who is on a channel makes no difference: the nearest are heard first.
+fn take_talker_slot(heard: &mut Vec<(u32, Instant, f32)>, id: u32, far: f32, now: Instant) -> bool {
+    heard.retain(|(who, last, _)| *who != id && now.duration_since(*last).as_secs() < 1);
+    if heard.len() >= VOICE_TALKERS {
+        let Some(farthest) = (0..heard.len()).max_by(|&a, &b| heard[a].2.total_cmp(&heard[b].2)) else { return false };
+        if heard[farthest].2 <= far {
+            return false;
+        }
+        heard.remove(farthest);
+    }
+    heard.push((id, now, far));
+    true
+}
 
 #[derive(Default, Debug, PartialEq)]
 struct ObjectWindow {
@@ -658,7 +692,7 @@ impl Hub {
 
     /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
     /// ped they run).
-    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32) -> Vec<Outbox> {
+    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
         self.peers
@@ -666,7 +700,7 @@ impl Hub {
             .filter(|(id, p)| **id != but && p.zone == zone)
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
-                p.feed.pose(thing, d, now).then(|| p.out.clone())
+                p.feed.pose(thing, d, now).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
             })
             .collect()
     }
@@ -675,7 +709,7 @@ impl Hub {
     /// object they run): the others in their zone within [`RELEVANT`] (and
     /// those whose place isn't known yet), each as often as their feed has it.
     /// `changed`: it says more than a new place. `everyone`: however far.
-    fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<Outbox> {
+    fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
         let (street, vehicle) = match thing {
@@ -690,14 +724,16 @@ impl Hub {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
                 let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
-                (riding || everyone || (near && p.feed.state(thing, changed, now))).then(|| p.out.clone())
+                (riding || everyone || (near && p.feed.state(thing, changed, now)))
+                    .then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_STATE != 0))
             })
             .collect()
     }
 
-    /// Who gets a voice frame of player `id`: those in its zone within
-    /// [`VOICE_RANGE`], each hearing at most [`VOICE_TALKERS`], the nearest.
-    /// None for one who sends too fast or has not said where they are.
+    /// Who gets a voice frame of player `id`: those in its zone within its
+    /// range or on one of its voice channels, each hearing at most
+    /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
+    /// has not said where they are (nor does a listener who has not).
     fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, bool)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
@@ -711,23 +747,19 @@ impl Hub {
         if count > VOICE_PER_SECOND {
             return Vec::new();
         }
+        let channels = talker.voice_channels.clone();
         let mut out = Vec::new();
         for (other, p) in self.peers.iter_mut() {
             let Some(far) = p.pos.map(|q| dist(q, at)) else { continue };
-            if *other == id || p.zone != zone || !far.is_finite() || far > range {
+            // On a channel they hear however far, but still in the zone: the
+            // players a client knows of are those of its zone.
+            let on_channel = p.voice_channels.iter().any(|c| channels.contains(c));
+            if *other == id || p.zone != zone || !far.is_finite() || (far > range && !on_channel) {
                 continue;
             }
-            let heard = &mut p.voice_heard;
-            heard.retain(|(who, last, _)| *who != id && now.duration_since(*last).as_secs() < 1);
-            if heard.len() >= VOICE_TALKERS {
-                let Some(farthest) = (0..heard.len()).max_by(|&a, &b| heard[a].2.total_cmp(&heard[b].2)) else { continue };
-                if heard[farthest].2 <= far {
-                    continue;
-                }
-                heard.remove(farthest);
+            if take_talker_slot(&mut p.voice_heard, id, far, now) {
+                out.push((p.conn.clone(), p.voice_wideband));
             }
-            heard.push((id, now, far));
-            out.push((p.conn.clone(), p.voice_wideband));
         }
         out
     }
@@ -790,7 +822,7 @@ impl Hub {
 
     /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
     /// [`FAR_EVERY`] everyone in the zone.
-    fn hearing(&mut self, state: &PlayerState, id: u32) -> Vec<Outbox> {
+    fn hearing(&mut self, state: &PlayerState, id: u32) -> Vec<(Outbox, bool)> {
         let Some(p) = self.peers.get_mut(&id) else { return Vec::new() };
         let everyone = p.far_sent.is_none_or(|t| t.elapsed() >= FAR_EVERY);
         if everyone {
@@ -1167,7 +1199,30 @@ impl Handle {
             peer.voice_mode = 1;
             peer.voice_sent = None;
             peer.voice_heard.clear();
+            peer.voice_channels.clear();
         }
+    }
+
+    /// Puts player `id` on voice channel `channel`, whose members hear one
+    /// another in a zone, however far apart. Whether they are on it: false
+    /// for no player, no voice policy, or [`VOICE_CHANNELS`] already.
+    pub fn join_voice_channel(&self, id: u32, channel: u32) -> bool {
+        let mut h = hub(&self.hub);
+        if h.voice_policy.is_none() { return false }
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        if peer.voice_channels.contains(&channel) { return true }
+        if peer.voice_channels.len() >= VOICE_CHANNELS { return false }
+        peer.voice_channels.push(channel);
+        true
+    }
+
+    /// Takes player `id` off voice channel `channel`. Whether they were on it.
+    pub fn leave_voice_channel(&self, id: u32, channel: u32) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        let before = peer.voice_channels.len();
+        peer.voice_channels.retain(|c| *c != channel);
+        peer.voice_channels.len() != before
     }
 
     /// Players may select a mode, never supply their own distance.
@@ -1392,7 +1447,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let introduce = options.introduce.clone();
             let roles = admins.clone();
             let serving = serving.clone();
-            let waiting = door.wait();
+            let waiting = door.wait(incoming.remote_address());
             tokio::spawn(async move {
                 let _serving = serving;
                 let from = incoming.remote_address();
@@ -1678,11 +1733,77 @@ impl Allowance {
     }
 }
 
-// Audience selection updates the relay even when nobody listens.
-fn relay_to<T>(audience: Vec<T>, encode: impl FnOnce() -> Vec<u8>, send: impl Fn(T, bytes::Bytes)) {
+/// How many deaths one player's resources hear of: a burst, then a slow trickle.
+const DEATH_LIMIT: Limit = Limit { burst: 4.0, every: Duration::from_millis(500) };
+
+/// Which deaths and respawns of one player the resources are told of. Only a
+/// change of state is passed on, and a death only within [`DEATH_LIMIT`]. While
+/// the player stays connected, a respawn follows every death that was passed on
+/// and never anything else, so the resources never think a connected player is
+/// still dead.
+struct Deaths {
+    told: bool,
+    allowance: Allowance,
+}
+
+impl Deaths {
+    fn new() -> Self {
+        Deaths { told: false, allowance: Allowance::new(Some(DEATH_LIMIT)) }
+    }
+
+    /// Whether the resources hear of this death.
+    fn died(&mut self) -> bool {
+        if self.told || !self.allowance.take() {
+            return false;
+        }
+        self.told = true;
+        true
+    }
+
+    /// Whether the resources hear of this respawn.
+    fn respawned(&mut self) -> bool {
+        std::mem::take(&mut self.told)
+    }
+}
+
+#[test]
+fn deaths_told_in_pairs_and_within_the_limit() {
+    let mut d = Deaths::new();
+    // A normal death and respawn both arrive.
+    assert!(d.died());
+    assert!(d.respawned());
+    // A respawn of a death nobody was told of, and a repeated death, are no change.
+    assert!(!d.respawned());
+    assert!(d.died());
+    assert!(!d.died());
+    assert!(d.respawned());
+    assert!(!d.respawned());
+    // A flood of deaths and respawns: only the burst is told, and every death told gets its respawn.
+    let mut d = Deaths::new();
+    let (mut deaths, mut respawns) = (0, 0);
+    for _ in 0..1000 {
+        deaths += d.died() as u32;
+        respawns += d.respawned() as u32;
+    }
+    assert!((DEATH_LIMIT.burst as u32..=DEATH_LIMIT.burst as u32 + 1).contains(&deaths), "{deaths}");
+    assert_eq!(deaths, respawns);
+    // Out of allowance, a death is not told, so its respawn is not either.
+    let mut d = Deaths::new();
+    d.allowance.left = 0.0;
+    assert!(!d.died());
+    assert!(!d.respawned());
+}
+
+// Audience selection updates the relay even when nobody listens. Each peer is
+// marked if it takes compact states; both forms are made at most once.
+fn relay_to<T>(audience: Vec<(T, bool)>, encode: impl FnOnce() -> Vec<u8>, send: impl Fn(T, bytes::Bytes)) {
     if audience.is_empty() { return; }
     let bytes = bytes::Bytes::from(encode());
-    for peer in audience { send(peer, bytes.clone()); }
+    let compact = audience.iter().any(|(_, compact)| *compact)
+        .then(|| crate::compact_state::pack(&bytes)).flatten().map(bytes::Bytes::from);
+    for (peer, wants) in audience {
+        send(peer, if wants { compact.as_ref().unwrap_or(&bytes).clone() } else { bytes.clone() });
+    }
 }
 
 #[test]
@@ -1690,14 +1811,43 @@ fn relay_encodes_once_only_with_listeners() {
     use std::cell::Cell;
     let count = Cell::new(0);
     let encode = || { count.set(count.get() + 1); vec![42] };
-    relay_to(Vec::<u8>::new(), encode, |_, _| unreachable!());
+    relay_to(Vec::<(u8, bool)>::new(), encode, |_, _| unreachable!());
     assert_eq!(count.get(), 0);
     let sum = Cell::new(0);
-    relay_to(vec![1, 2], encode, |id, bytes| {
+    relay_to(vec![(1, false), (2, true)], encode, |id, bytes| {
+        // Not a state: compact peers get it as it is.
         assert_eq!(bytes.as_ref(), &[42]);
         sum.set(sum.get() + id);
     });
     assert_eq!((count.get(), sum.get()), (1, 3));
+    let state = Datagram::State { from: 3, state: PlayerState { model: 1, seat: crate::NO_SEAT, ..Default::default() } };
+    relay_to(vec![(false, false), (true, true)], || state.encode(), |compact, bytes| {
+        assert_eq!(bytes.len() < state.encode().len(), compact);
+        let legacy = crate::compact_state::unpack(&bytes).unwrap_or(bytes.to_vec());
+        assert_eq!(Datagram::decode(&legacy), Some(state));
+    });
+}
+
+#[test]
+fn a_listener_hears_the_nearest_talkers_whoever_they_are() {
+    let now = Instant::now();
+    let mut heard = Vec::new();
+    for id in 1..=VOICE_TALKERS as u32 {
+        assert!(take_talker_slot(&mut heard, id, id as f32, now), "talker {id} fits");
+    }
+    // A far talker (on a channel, say) does not displace anyone nearer.
+    assert!(!take_talker_slot(&mut heard, 99, 500.0, now));
+    assert_eq!(heard.len(), VOICE_TALKERS);
+    // A nearer one takes the place of the farthest.
+    assert!(take_talker_slot(&mut heard, 98, 0.5, now));
+    assert!(heard.iter().all(|(id, ..)| *id != VOICE_TALKERS as u32));
+    // The same talker's next frame keeps its one place.
+    assert!(take_talker_slot(&mut heard, 98, 0.6, now));
+    assert_eq!(heard.iter().filter(|(id, ..)| *id == 98).count(), 1);
+    // A talker silent for a second makes room.
+    let later = now + Duration::from_millis(1100);
+    assert!(take_talker_slot(&mut heard, 99, 500.0, later));
+    assert_eq!(heard.len(), 1);
 }
 
 fn send_to(shared: &Shared, to: u32, msg: ServerMsg) -> bool {
@@ -1992,32 +2142,60 @@ const JOIN_IN: Duration = Duration::from_secs(60);
 /// longest goes: a game is in after a second or two, so whoever says nothing
 /// makes way, and nobody can keep the door shut.
 const JOINING_MOST: usize = 256;
+/// The most joining at once from one address (an IPv6 network is one): one more, and the one from
+/// there that has been at it longest goes. This machine's own and private addresses are not
+/// counted ([`counted`]).
+const JOINING_PER_ADDRESS: usize = 16;
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
 /// Pings and answers passed on for one player. A game pings every player every
 /// few seconds: enough for some hundreds of them.
 const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) };
 
-/// Who has connected and not joined yet, the longest waiting first.
+/// Who has connected and not joined yet, the longest waiting first: each with the address it is
+/// counted under, if it is (none: this machine's own, or a private address).
+type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
+
 #[derive(Clone, Default)]
-struct Door(Arc<Mutex<VecDeque<Arc<tokio::sync::Notify>>>>);
+struct Door(Arc<Mutex<Places>>);
 
 impl Door {
-    fn line(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<tokio::sync::Notify>>> {
+    fn line(&self) -> std::sync::MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self) -> Waiting {
+    fn wait(&self, from: SocketAddr) -> Waiting {
         let go = Arc::new(tokio::sync::Notify::new());
+        let from = counted(from.ip()).then(|| crate::meet::one_address(from.ip()));
         let mut line = self.line();
-        line.push_back(go.clone());
+        let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
+        // One more from there: the one that has been at it longest makes way.
+        if from_there >= JOINING_PER_ADDRESS
+            && let Some(oldest) = line.iter().position(|(at, _)| *at == from)
+            && let Some((_, first)) = line.remove(oldest)
+        {
+            first.notify_one();
+        }
+        line.push_back((from, go.clone()));
         while line.len() > JOINING_MOST {
-            if let Some(first) = line.pop_front() {
+            if let Some((_, first)) = line.pop_front() {
                 first.notify_one();
             }
         }
         drop(line);
         Waiting { door: self.clone(), go, till: tokio::time::Instant::now() + JOIN_IN }
+    }
+}
+
+/// Whether a connection from `ip` takes a place it can be counted under at the door. Not counted:
+/// this machine's own (`127.0.0.1`, `::1`: a server's bots all join at once) and private addresses
+/// (in some Docker networks every player arrives from one gateway address, and after a restart more
+/// come back at once than the limit). The rest of the loopback range is counted: a tunnel may bring
+/// every player in from an address of their own there, and one address must not hold the door.
+fn counted(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4 != Ipv4Addr::LOCALHOST && !v4.is_private(),
+        IpAddr::V6(v6) => v6 != Ipv6Addr::LOCALHOST && (v6.segments()[0] & 0xfe00) != 0xfc00,
     }
 }
 
@@ -2041,7 +2219,55 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.door.line().retain(|w| !Arc::ptr_eq(w, &self.go));
+        self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+    }
+}
+
+/// One address has so many places at once: one more, and the one from there that has waited
+/// longest makes way. One IPv6 network is one address. This machine's own and private addresses
+/// are not counted; the rest of the loopback range is.
+#[test]
+fn the_door_holds_so_many_from_one_address() {
+    let there = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let door = Door::default();
+    let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
+    let from = |i: usize| door.wait(there(&format!("192.0.2.1:{}", 1000 + i)));
+    let first = from(0);
+    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(from).collect();
+    let other = door.wait(there("192.0.2.2:9"));
+    // One more from there: the oldest makes way, and nobody else does.
+    let latest = door.wait(there("192.0.2.1:9"));
+    assert!(!in_line(&first) && in_line(&latest), "the oldest from there");
+    assert!(held.iter().all(in_line) && in_line(&other), "the rest keep their places");
+    // An IPv4 address written as IPv6 is that address.
+    let mapped = door.wait(there("[::ffff:192.0.2.1]:9"));
+    assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
+    // One IPv6 network is one address; another is not.
+    let network = |i: usize| door.wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let first_net = network(0);
+    let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
+    let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
+    assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
+    assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
+    // The rest of the loopback range is counted: a tunnel may bring every player in from an address of their own there.
+    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| door.wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
+    let _one_more = door.wait(there("127.0.0.2:9"));
+    assert!(!in_line(&tunnel[0]), "the oldest from one loopback address makes way");
+    // This machine's own (a server's bots) and private addresses are not counted: after a restart, more come back at once than the limit.
+    for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5", "172.16.0.1:5", "172.31.9.9:5", "192.168.1.4:5", "[fd00::1]:5"] {
+        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| door.wait(there(at))).collect();
+        assert!(back.iter().all(in_line), "{at} is not counted");
+    }
+}
+
+/// What the door counts, address by address.
+#[test]
+fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
+    for free in ["127.0.0.1", "::1", "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1", "192.168.255.254", "fd00::1", "fd12:3456:789a::1", "::ffff:127.0.0.1", "::ffff:10.1.2.3"] {
+        assert!(!counted(free.parse().unwrap()), "{free} is not counted");
+    }
+    for yes in ["127.0.0.2", "127.255.255.255", "::2", "fe80::1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "169.254.1.1", "100.64.0.1", "8.8.8.8", "::ffff:127.0.0.2", "2001:db8::1"] {
+        assert!(counted(yes.parse().unwrap()), "{yes} is counted");
     }
 }
 
@@ -2234,11 +2460,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             radio_sent: None,
             voice_mode: 1,
             voice_wideband:false,
+            voice_channels: Vec::new(),
             voice_heard: Vec::new(),
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
             mod_bits: crate::world::accepted(mod_v1).unwrap_or(0),
+            build,
             mod_view: 1,
             on_foot: false,
             alive: false,
@@ -2345,6 +2573,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
+    let mut deaths = Deaths::new();
     // Each resource asked for on this connection: the hash of it, how often.
     let mut answered: std::collections::HashMap<String, (String, u8)> = Default::default();
     // When their game last moved, and when anything last came: the network side
@@ -2555,12 +2784,21 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
+                        // The resources hear of it without the hub's lock.
+                        // Only a real change of state, within the limit, goes on to them.
+                        let heard = h.scripts.clone().filter(|_| deaths.died());
+                        drop(h);
+                        if let Some(s) = heard { s.died(&me, killer, weapon); }
                     }
                     ClientMsg::Respawned => {
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
+                        // Only after a death they were told of.
+                        let heard = h.scripts.clone().filter(|_| deaths.respawned());
+                        drop(h);
+                        if let Some(s) = heard { s.respawned(&me); }
                     }
                     m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
                         let (said, _) = object_msg(&shared, id, m);
@@ -2595,6 +2833,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             bytes::Bytes::from(crate::proto::encode_voice(id, seq, prefix)));
                         for (c, wideband) in others {
                             let packet = if wideband { &out } else { legacy.as_ref().unwrap_or(&out) };
+                            #[cfg(test)]
+                            crowd_meter::note(None,packet);
                             let _ = c.send_datagram(packet.clone());
                         }
                     }
@@ -2606,8 +2846,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let Some(at) = h.peers.get(&id).and_then(|p| p.pos) else { continue };
                             h.pose_audience(Thing::Player(id), at, id)
                         };
-                        relay_to(others, || crate::proto::encode_pose(id, seq, pose),
-                            |o, out| o.send(Kind::Pose(Thing::Player(id)), out));
+                        if others.is_empty() { continue; }
+                        let original = bytes::Bytes::from(crate::proto::encode_pose(id, seq, pose));
+                        let compact = if others.iter().any(|(_, enabled)| *enabled) {
+                            crate::compact_pose::pack(&original)
+                        } else { None };
+                        for (o, enabled) in others {
+                            let packet = if enabled { compact.as_ref().unwrap_or(&original) } else { &original };
+                            o.send(Kind::Pose(Thing::Player(id)), packet.clone());
+                        }
                     }
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
@@ -2621,7 +2868,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 else { continue };
                             h.pose_audience(Thing::Object(oid), at, id)
                         };
-                        for o in others {
+                        for (o, _) in others {
                             o.send(Kind::Pose(Thing::Object(oid)), bytes.clone());
                         }
                     }
@@ -2734,11 +2981,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 }
                             }
                             // An old connection for the same player must not reset
-                            // the sequence filter of its live replacement.
+                            // the sequence filter of its live replacement. A
+                            // non-finite position or heading is refused for every
+                            // object: stored, it serializes to JSON null and makes
+                            // each later Welcome undecodable, so nobody could join.
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
+                                || !state.pos.iter().all(|v| v.is_finite()) || !state.heading.is_finite()
                                 || !h.objects.get(&oid).is_some_and(|o| o.owner == id
                                     && (!o.auto_place || initial_pose(o.pos, o.model, &state))
-                                    && (o.street.is_none() || (state.vehicle==o.model && state.pos.iter().all(|v|v.is_finite()) && state.heading.is_finite()))) {
+                                    && (o.street.is_none() || state.vehicle==o.model)) {
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;
@@ -3038,3 +3289,7 @@ fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
     assert_eq!(join_zone("replacement", held), 0);
     assert_eq!(join_zone("original", None), 0);
 }
+
+#[cfg(test)]
+#[path = "crowd_meter.rs"]
+pub(crate) mod crowd_meter;
