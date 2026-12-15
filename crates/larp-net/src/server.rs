@@ -2655,6 +2655,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             bytes::Bytes::from(crate::proto::encode_voice(id, seq, prefix)));
                         for (c, wideband) in others {
                             let packet = if wideband { &out } else { legacy.as_ref().unwrap_or(&out) };
+                            #[cfg(test)]
+                            crowd_meter::note(None,packet);
                             let _ = c.send_datagram(packet.clone());
                         }
                     }
@@ -3091,3 +3093,7 @@ fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
     assert_eq!(join_zone("replacement", held), 0);
     assert_eq!(join_zone("original", None), 0);
 }
+
+#[cfg(test)]
+#[path = "crowd_meter.rs"]
+pub(crate) mod crowd_meter;

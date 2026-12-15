@@ -1098,7 +1098,11 @@ async fn run(
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
             },
-            d = conn.read_datagram() => match d {
+            d = conn.read_datagram() => match {
+                #[cfg(test)]
+                if let Ok(b) = &d { crate::server::crowd_meter::note(Some(id), b); }
+                d
+            } {
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
