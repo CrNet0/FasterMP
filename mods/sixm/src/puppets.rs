@@ -152,6 +152,42 @@ fn a_player_is_made_within_one_distance_and_kept_to_a_farther_one() {
 const LEAD_MOST: Duration = Duration::from_millis(300);
 /// Farther off than this (m) a puppet on foot is put in place.
 const SNAP_ON_FOOT: f32 = 6.0;
+/// A player's copy on foot is kept within a metre of its place (`walk`), so
+/// one this far off for this long is caught on something its owner got past:
+/// a kerb, a rail, a doorway. It ran on the spot there until its owner was
+/// 10 to 13 m away (seen twice at the same two places, 2026-12-15).
+const CAUGHT_M: f32 = 2.5;
+const CAUGHT_FOR: Duration = Duration::from_millis(800);
+/// How long a copy is still held to its owner's place and facing after the
+/// game's own fight on it ended.
+const HOLD_AFTER_FIGHT: Duration = Duration::from_millis(1500);
+
+/// Whether a copy `flat` metres off has been caught long enough to be put in
+/// its place. `free` is false while something else explains the distance (a
+/// jump, a fall, a hit, a swing): the wait starts again after it.
+fn caught(since: &mut Option<Instant>, now: Instant, flat: f32, free: bool) -> bool {
+    if !free || flat <= CAUGHT_M {
+        *since = None;
+        return false;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= CAUGHT_FOR
+}
+
+#[test]
+fn a_copy_caught_on_something_is_put_in_place_after_a_wait() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut since = None;
+    assert!(!caught(&mut since, t, 4.0, true));
+    assert!(!caught(&mut since, t + ms(700), 9.0, true));
+    assert!(caught(&mut since, t + ms(800), 9.5, true));
+    // Catching up, or in the air, is not caught: the wait starts again.
+    assert!(!caught(&mut since, t + ms(900), 2.0, true));
+    assert!(!caught(&mut since, t + ms(1000), 6.0, true));
+    assert!(!caught(&mut since, t + ms(1700), 6.0, false));
+    assert!(!caught(&mut since, t + ms(1900), 6.0, true));
+    assert!(caught(&mut since, t + ms(2700), 6.0, true));
+}
 const PLAYER_FLOOR_MAX_XY: f32 = 1.0;
 const PLAYER_FLOOR_MAX_Z: f32 = 2.5;
 const PLAYER_FLOOR_RETRY: Duration = Duration::from_secs(2);
@@ -241,8 +277,51 @@ const IMPACT_HOLD: Duration = Duration::from_millis(1200);
 const REACT_RANGE: f32 = 8.0;
 /// Farther than this (m) from a puppet, damage we did it was a shot.
 const MELEE_RANGE: f32 = 6.0;
-/// The least time between two shots shown for a puppet that is firing.
+/// The least time between two shots shown for a puppet that is firing, where
+/// its states are not gone through one by one ([`due_shots`]).
 const SHOT_EVERY: Duration = Duration::from_millis(150);
+/// A shot this far (ms of its player's clock) behind what its copy shows is
+/// not shown any more: after a stall, the stretch missed is not fired off at once.
+const SHOT_STALE: u32 = 400;
+/// The most shots shown for one copy in one tick.
+const SHOTS_A_TICK: usize = 3;
+
+/// The shots of a player's states not looked at yet (`seen` is the count of
+/// the last one that was) that their copy has reached: every state up to
+/// time `upto` of the player's clock, the one the copy shows now. A state
+/// says `SHOOTING` once for the shots since the state before, so each one
+/// that says so is one shot, whatever the frame rate here: automatic fire
+/// keeps the pace its player fired at, to the 50 ms between two states.
+fn due_shots(seen: &mut Option<u32>, history: &VecDeque<(PlayerState, Instant)>, upto: u32) -> Vec<([f32; 3], u64, u32)> {
+    let Some((newest, _)) = history.back() else { return Vec::new() };
+    let newer = |a: u32, b: u32| (a.wrapping_sub(b) as i32) > 0;
+    let reached = |time: u32| (upto.wrapping_sub(time) as i32) >= 0;
+    // A player just met, or one that started counting again: from here on.
+    let last = match *seen {
+        Some(last) if !newer(last, newest.seq) => last,
+        _ => {
+            *seen = Some(newest.seq);
+            return Vec::new();
+        }
+    };
+    let mut shots = Vec::new();
+    let from = last;
+    let mut last = last;
+    for (s, _) in history.iter().filter(|(s, _)| newer(s.seq, from)) {
+        if !reached(s.time) {
+            break;
+        }
+        last = s.seq;
+        if s.flags & flags::SHOOTING != 0 && s.vehicle == 0 && s.aim != [0.0; 3] && upto.wrapping_sub(s.time) <= SHOT_STALE {
+            shots.push((s.aim, s.weapon, s.seq));
+        }
+    }
+    *seen = Some(last);
+    if shots.len() > SHOTS_A_TICK {
+        shots.drain(..shots.len() - SHOTS_A_TICK);
+    }
+    shots
+}
 /// The least time between two tries at giving a puppet its weapon.
 const ARM_EVERY: Duration = Duration::from_secs(1);
 /// How long one crouch task lasts; given again while its player stays down.
@@ -1178,6 +1257,10 @@ struct Puppet {
     sunk_since: Option<Instant>,
     player_floor_attempt: Option<(Instant, Vector3)>,
     move_refused_at: Option<Instant>,
+    /// Since when this copy has been metres off its place on foot ([`caught`]).
+    caught_since: Option<Instant>,
+    /// When the game last had this copy in a fight of its own.
+    fought_at: Option<Instant>,
     player_hard_floor_since: Option<Instant>,
     /// The last round trip to this player, for what is reported.
     last_rtt_ms: f32,
@@ -1202,6 +1285,11 @@ struct Puppet {
     aiming: Option<(Instant, Vector3, f32)>,
     /// When its last shot was shown, and its last crouch task given.
     shot_at: Option<Instant>,
+    /// The count of the last state of its player looked at for a shot.
+    shot_seen: Option<u32>,
+    /// This tick's shots of a player's copy, oldest first: where each was
+    /// aimed, the weapon, and the count of the state that said it.
+    shots: Vec<([f32; 3], u64, u32)>,
     /// Since when its ped has lain dead while its player lives.
     died_at: Option<Instant>,
     ducked_at: Option<Instant>,
@@ -1281,7 +1369,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -2595,6 +2683,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let before = p.ped.guid();
         let previous_block = p.bullet_block;
         if let Slot::Asked { since, .. } = p.ped && p.wanted.is_some() { p.asked.get_or_insert(since); }
+        p.shots = due_shots(&mut p.shot_seen, history, s.time);
         step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now));
         pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
         if p.ped.guid().is_some() { crate::low_fps::shown(); }
@@ -2660,6 +2749,9 @@ fn pvp_trace(m: &Mod, view: &View, id: u32, p: &Puppet, s: &PlayerState, newest:
     );
     if s.vehicle != 0 {
         text.push_str(" veh=1");
+    } else {
+        text.push(' ');
+        text.push_str(&p.walk.trace_text(m.tick_count()));
     }
     // The body's own movements: the newest that came, and whether they are on it.
     if let Some((count, _, came)) = view.poses.get(&id) {
@@ -3173,6 +3265,10 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // reaction on it; farther, it ignores them.
     // A nearby occupant must not react independently to a local threat.
     let near = near && !p.handback.guarding(now);
+    // Nor while the game has it in a fight of its own: with its events open
+    // it took the fight up again after every clear (23 clears in 12 s,
+    // 2026-12-15) and stood by our player while its owner walked away.
+    let near = near && p.fought_at.is_none();
     if near != p.events_open {
         world::block_events(m, ped, !near);
         p.events_open = near;
@@ -4170,10 +4266,16 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.weapon = s.weapon;
         }
     }
-    if s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3] && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY) {
-        if let EntityRef::Player(id) = entity && crate::pvplog::on() {
-            crate::pvplog::line("shot_play", &format!("id={id} seq={} tt={} since={} wpn={:x}", s.seq, s.time, p.shot_at.map_or(-1, |at| at.elapsed().as_millis() as i64), s.weapon & 0xffff_ffff));
+    if let EntityRef::Player(id) = entity {
+        // A player's copy: each state's shot once, as its copy reaches it.
+        for (aim, weapon, seq) in std::mem::take(&mut p.shots) {
+            if crate::pvplog::on() {
+                crate::pvplog::line("shot_play", &format!("id={id} seq={seq} tt={} since={} wpn={weapon:x}", s.time, p.shot_at.map_or(-1, |at| at.elapsed().as_millis() as i64)));
+            }
+            p.shot_at = Some(Instant::now());
+            world::shoot(m, ped, v3(aim), weapon);
         }
+    } else if s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3] && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY) {
         p.shot_at = Some(Instant::now());
         world::shoot(m, ped, v3(s.aim), s.weapon);
     }
@@ -4668,6 +4770,15 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         p.walk.forget();
         return;
     }
+    let free = player_replica && grounded && !swinging && sunk.abs() <= 0.75;
+    if caught(&mut p.caught_since, now, flat_error, free)
+        && try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target))
+    {
+        world::set_heading(m, ped, s.heading);
+        p.walk.reset(m, Some(ped));
+        p.caught_since = None;
+        return;
+    }
     if s.flags & flags::AIMING != 0 && s.aim != [0.0; 3] {
         let pace = if s.flags & flags::SPRINTING != 0 {
             3.0
@@ -4697,6 +4808,8 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
             }
             // The native is gone for this run: walk as before.
         } else {
+            // The aiming task walks it; where it stands is still its owner's.
+            p.walk.trim(m, ped, at, s);
             p.doing = "aiming";
             return;
         }
@@ -4705,7 +4818,20 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         world::end_tasks(m, ped);
         p.walk.reset(m, Some(ped));
     }
-    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now));
+    // Hit by our player, the game's AI fights back on the copy: it turns to
+    // us and circles while its owner stands or walks on (seen 2026-12-15, a
+    // copy 150 degrees off its owner for seconds). Its owner's place and
+    // facing win.
+    // It goes on for a few seconds after the game says the fight is over (it
+    // still circled and turned, 2026-12-15), so the hold outlasts it.
+    let watched = p.events_open || p.handback != Handback::Idle || p.fought_at.is_some();
+    if player_replica && watched && !reacting && world::in_combat(m, ped) {
+        p.fought_at = Some(now);
+    } else if p.fought_at.is_some_and(|at| now.saturating_duration_since(at) >= HOLD_AFTER_FIGHT) {
+        p.fought_at = None;
+    }
+    let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
+    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now), hold);
 }
 
 #[path = "puppet_facing.rs"]
@@ -6491,6 +6617,67 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// States 50 ms apart from count 10 and time 1000 on; `fired` are the
+    /// counts that say a shot left.
+    fn firing(counts: std::ops::Range<u32>, fired: &[u32]) -> VecDeque<(PlayerState, Instant)> {
+        let now = Instant::now();
+        counts.map(|seq| {
+            let shot = if fired.contains(&seq) { flags::SHOOTING } else { 0 };
+            (PlayerState { seq, time: 1000 + (seq - 10) * 50, flags: flags::AIMING | shot, aim: [2.0, 3.0, 4.0], weapon: 7, ..Default::default() }, now)
+        }).collect()
+    }
+
+    #[test]
+    fn every_firing_state_is_one_shot_however_the_frames_fall() {
+        // Automatic fire: a shot every other state, 100 ms apart, for a second.
+        let fired: Vec<u32> = (10..30).filter(|n| n % 2 == 0).collect();
+        let history = firing(10..30, &fired);
+        for step_ms in [7u32, 16, 20, 33, 90, 140] {
+            // The copy is first met one state before the burst.
+            let mut seen = Some(9);
+            let mut shown = Vec::new();
+            let mut upto = 990;
+            while upto < 2100 {
+                shown.extend(due_shots(&mut seen, &history, upto).into_iter().map(|(_, _, seq)| seq));
+                upto += step_ms;
+            }
+            assert_eq!(shown, fired, "frames {step_ms} ms apart");
+        }
+    }
+
+    #[test]
+    fn a_shot_waits_until_its_copy_reaches_it_and_is_never_shown_twice() {
+        let history = firing(10..14, &[12]);
+        let mut seen = Some(9);
+        // Count 12 is at time 1100.
+        assert!(due_shots(&mut seen, &history, 1099).is_empty());
+        assert_eq!(due_shots(&mut seen, &history, 1100).len(), 1);
+        assert!(due_shots(&mut seen, &history, 1100).is_empty());
+        assert!(due_shots(&mut seen, &history, 1300).is_empty());
+    }
+
+    #[test]
+    fn shots_from_before_we_met_a_player_or_after_a_stall_are_not_fired_off() {
+        let all: Vec<u32> = (10..30).collect();
+        let history = firing(10..30, &all);
+        // Just met: nothing of what came before.
+        let mut seen = None;
+        assert!(due_shots(&mut seen, &history, 3000).is_empty());
+        assert_eq!(seen, Some(29));
+        // A stall of a second: the newest few only, and none older than SHOT_STALE.
+        let mut seen = Some(9);
+        let shots = due_shots(&mut seen, &history, 1950);
+        assert_eq!(shots.iter().map(|s| s.2).collect::<Vec<_>>(), [27, 28, 29]);
+        // Their game started counting again: from there on, nothing old.
+        let mut seen = Some(500);
+        assert!(due_shots(&mut seen, &history, 3000).is_empty());
+        assert_eq!(seen, Some(29));
+        // In a car the aim is not a place to shoot at.
+        let mut car = firing(10..12, &[10, 11]);
+        for (s, _) in &mut car { s.vehicle = 1; }
+        assert!(due_shots(&mut Some(9), &car, 3000).is_empty());
+    }
 
     #[test]
     fn foot_tasks_require_consistent_sample_and_confirmed_exit() {
