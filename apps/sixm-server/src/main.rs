@@ -120,6 +120,9 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
+    #[arg(long)]
+    no_wanted: bool,
     /// Free roam traffic cap, from 0 to 1.
     #[arg(long, default_value = "0.6")]
     traffic: larp_net::proto::Density,
@@ -454,7 +457,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, !args.no_wanted, character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -885,6 +888,7 @@ fn serve(
     (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
     own_peds: bool,
     held: bool,
+    wanted: bool,
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
@@ -908,7 +912,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -1501,6 +1505,12 @@ fn bot(
         }
         Err(_) => if model != 0 { model } else { PEOPLE[0] },
     };
+    let shove_test = match std::env::var_os("BOT_SHOVE") {
+        None => false,
+        Some(val) if val == "1" && fight.hit.is_some() && fight.hit_every >= 3.0 => true,
+        Some(_) => return eprintln!("BOT_SHOVE=1 needs --hit ID and --hit-every >= 3 seconds"),
+    };
+    let mut shove_contact = 0u32;
     let mirror = std::env::var_os("BOT_MIRROR").is_some();
     if mirror && hat.is_some() { return eprintln!("Disable mirror for --hat"); }
     let mut reported=std::collections::BTreeMap::new();
@@ -1742,6 +1752,9 @@ fn bot(
                 // As a game does: the swing when it starts, the hit when it
                 // lands (SWING_LANDS later).
                 last_hit = Instant::now();
+                if shove_test && v.mod_bits & larp_net::world::SHOVE == 0 {
+                    return eprintln!("Shove test requires a server that negotiated SHOVE");
+                }
                 client.melee(Some(target));
                 swing_lands = Some((Instant::now() + SWING_LANDS, target));
             }
@@ -1768,7 +1781,18 @@ fn bot(
             {
                 swing_lands = None;
                 if dead_at.is_none() {
-                    client.impact(Impact::hit(target, ImpactKind::Melee, fight.damage, 0, [0.0; 3]));
+                    if shove_test {
+                        shove_contact = shove_contact.wrapping_add(1).max(1);
+                        if let Some((state, seen)) = v.states.get(&target)
+                            && seen.elapsed() < Duration::from_secs(1)
+                            && let Some(push) = bot_shove(v.mod_bits, target, shove_contact, state.pos)
+                        {
+                            client.impact(push);
+                            println!("{} queued test shove {shove_contact} to #{target}", stamp());
+                        }
+                    } else {
+                        client.impact(Impact::hit(target, ImpactKind::Melee, fight.damage, 0, [0.0; 3]));
+                    }
                 }
             }
             if fight.die_every > 0.0 {
@@ -2093,4 +2117,25 @@ mod path_tests {
         smooth_path(&mut kept, true);
         assert!(kept.iter().all(|p| p.state.velocity == [7.0, 0.0, 0.0]));
     }
+}
+
+fn bot_shove(bits: u32, target: u32, contact: u32, pos: [f32; 3]) -> Option<Impact> {
+    if bits & larp_net::world::SHOVE == 0 || contact == 0 { return None; }
+    let mut push = Impact::hit(target, ImpactKind::Push, 0, 0, pos);
+    push.shove_id = Some(contact);
+    push.impulse = [1., 0., 0.];
+    push.valid_shove().then_some(push)
+}
+
+#[test]
+fn bot_shove_needs_negotiation_and_never_deals_damage() {
+    use larp_net::world::{COMPACT_POSE, COMPACT_STATE, SHOVE};
+    let compact = COMPACT_POSE | COMPACT_STATE;
+    assert!(bot_shove(compact, 2, 1, [0.; 3]).is_none());
+    assert!(bot_shove(SHOVE, 2, 0, [0.; 3]).is_none());
+    assert!(bot_shove(SHOVE, 2, 1, [f32::NAN; 3]).is_none());
+    let push = bot_shove(compact | SHOVE, 2, 9, [1.; 3]).unwrap();
+    assert!(push.valid_shove() && !push.ragdoll);
+    assert_eq!(push.shove_id, Some(9));
+    assert_eq!(push.at, [1.; 3]);
 }
