@@ -482,6 +482,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_png_on_the_list_means_the_initials() {
+        // The listing names an icon the list hasn't got (not given yet,
+        // refused, expired) or serves something else: no picture, so the
+        // browser draws the initials, and nothing is kept to show later.
+        let good = png(8, 8, &[]);
+        let h = hash(&good);
+        let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 12\r\nConnection: close\r\n\r\nno such icon".to_vec();
+        let list = serve(vec![missing, ok(b"<html>a login page</html>")]);
+        let icons = Icons::default();
+        assert!(icons.get(&list, &h).is_none());
+        assert!(icons.cached(&h).is_none());
+        let other = hash(b"other");
+        assert!(icons.get(&list, &other).is_none());
+        assert!(icons.cached(&other).is_none());
+        // No icon at all: nothing is asked for.
+        assert!(icons.get(&list, "").is_none());
+    }
+
+    #[test]
     fn send_posts_the_png() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
