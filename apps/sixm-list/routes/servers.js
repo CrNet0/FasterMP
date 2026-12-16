@@ -4,6 +4,7 @@
 import * as store from "../lib/store.js";
 import { fromAddress } from "../lib/listing.js";
 import { readLimits } from "../lib/limits.js";
+import { shownIcon } from "../lib/icons.js";
 
 const occupancy = (s) => s.player_count ?? s.players.length;
 
@@ -30,7 +31,8 @@ export async function GET(request) {
     new URL(request.url, "http://list").searchParams.has("seed"));
   const { servers: rows, cacheable } = await store.display(probe);
   const servers = rows
-    .map(({ time, owner, ...s }) => s)
+    // A blocked icon is left out: games and the site show the initials.
+    .map(({ time, owner, ...s }) => shownIcon(s))
     .sort((a, b) => occupancy(b) - occupancy(a) || a.name.localeCompare(b.name));
   return new Response(JSON.stringify({ servers, store: store.kind }), {
     headers: {

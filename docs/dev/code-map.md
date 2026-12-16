@@ -20,6 +20,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `sixm-list/routes/`: Heartbeat, listing and sign-in HTTP handlers.
 - `sixm-list/lib/`: Listing logic and request limits.
 - `sixm-list/lib/store.js`: Storage backend implementations.
+- `sixm-list/lib/icons.js`, `sixm-list/routes/icon.js`: Server icons: checks, `/api/icon`, `blocked-icons.json`.
 - `sixm-list/test/`: Node API and backend tests.
 - `sixm-list/test/limits.test.js`: Limit tests.
 - `sixm-list/test/upstash.test.js`: Redis HTTP integration tests.
@@ -76,6 +77,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `larp-net/src/lib.rs`: Network exports, shared build and tests.
 - `larp-net/src/client.rs`: Connection tasks, state view and history.
 - `larp-net/src/meet.rs`: Introducer and connection coordination.
+- `larp-net/src/list.rs`, `larp-net/src/list/icon.rs`: The server list: heartbeats, the list, server icons.
 - `larp-net/src/proto.rs`: Message schema and datagram codecs.
 - `larp-net/src/server.rs`: Admission, zones, authority and relaying.
 - `larp-net/tests/`: Network simulations and timing tests.

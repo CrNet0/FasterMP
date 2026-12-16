@@ -102,7 +102,11 @@ who = "everyone"
 [list]
 # Set an optional name and description here.
 story = true      # listed twice: "(free roam)" and "(story mode)"
+icon = "icon.png" # optional: a square PNG, at most 256x256 and 16 KiB
 ```
+
+Without an icon the list shows the server's initials. The icon's rules are in
+[server.toml](../../docs/hosting/server-toml.md#server-icon).
 
 ### Fluxer sign-in
 

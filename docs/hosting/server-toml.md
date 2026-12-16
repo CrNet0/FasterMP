@@ -95,9 +95,21 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, shown for the server instead of its initials: square, at most 256×256 pixels and 16 KiB (64–128 pixels is plenty). Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
+
+### Server icon
+
+`list.icon` gives the server a picture on the list and in the F8 browser. It
+must be a still PNG, square, no more than 256×256 pixels and 16 KiB. Most image
+editors can export one; for a smaller file, use fewer colours. The server
+sends only the icon's hash with its heartbeat. When the list hasn't got the
+picture yet, it asks, and the server sends it once (`icon: sent to the list`
+in the log). Change the file and restart to change the icon. Maintainers can
+hide an icon on the public list, in which case the server shows its initials
+again. Older lists and games show the initials and ignore the setting.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't

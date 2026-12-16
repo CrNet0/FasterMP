@@ -271,15 +271,15 @@ export function clientAddress(request, trustedProxy = parseTrustedProxy("")) {
 }
 
 /**
- * Read a request body as UTF-8 up to `maxBytes` bytes.
+ * Read a request body as UTF-8 (or, with `raw`, as a Buffer) up to `maxBytes` bytes.
  * Returns null if the body exceeds `maxBytes`.
  */
-export async function readBoundedBody(request, maxBytes) {
+export async function readBoundedBody(request, maxBytes, { raw = false } = {}) {
   const cl = request.headers.get("content-length");
   if (cl !== null && POSITIVE_INT.test(cl.trim()) && Number(cl.trim()) > maxBytes) {
     return null;
   }
-  if (!request.body) return "";
+  if (!request.body) return raw ? Buffer.alloc(0) : "";
   const reader = request.body.getReader();
   const chunks = [];
   let total = 0;
@@ -297,5 +297,6 @@ export async function readBoundedBody(request, maxBytes) {
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks, total).toString("utf8");
+  const bytes = Buffer.concat(chunks, total);
+  return raw ? bytes : bytes.toString("utf8");
 }

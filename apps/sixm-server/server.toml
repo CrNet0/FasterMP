@@ -96,6 +96,9 @@ bold = false
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
+# A picture for the list instead of the initials: a square PNG in this
+# folder, at most 256x256 and 16 KiB (docs/hosting/server-toml.md).
+# icon = "icon.png"
 # true: listed twice, "(free roam)" and "(story mode)", each with its own
 # player count. Needs the chat resource, which keeps the two apart.
 story = false

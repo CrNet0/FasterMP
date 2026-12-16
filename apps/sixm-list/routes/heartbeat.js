@@ -5,6 +5,7 @@
 import * as store from "../lib/store.js";
 import { CLOCK_SLACK, KEEP_FOR, fromAddress, listingOf, signedBy } from "../lib/listing.js";
 import { readBoundedBody, readLimits } from "../lib/limits.js";
+import { iconBlocked } from "../lib/icons.js";
 
 const json = (status, body, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
@@ -74,5 +75,8 @@ export async function POST(request) {
     if (put.reason === "ip") return json(429, { error: `at most ${limits.maxServersPerIp} active servers per IP` });
     return json(503, { error: `server list is at capacity (${limits.maxServers} servers)` });
   }
-  return json(200, { ok: true, join: entry.join, keep_for: KEEP_FOR });
+  // A server whose icon the list hasn't got is asked for it (POST /api/icon).
+  // Older servers never read this, and send no icon to ask about.
+  const send = entry.icon && !iconBlocked(entry.icon) && !(await store.hasIcon(entry.icon));
+  return json(200, { ok: true, join: entry.join, keep_for: KEEP_FOR, ...(send ? { icon: "send" } : {}) });
 }

@@ -9,6 +9,7 @@
 import { readLimits, DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
 
 import { deploymentSeed, publicHints } from "./seed.js";
+import { ICON_KEEP_FOR } from "./icons.js";
 
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
@@ -17,6 +18,27 @@ const DEFAULT_PREFIX = "sixm:";
 
 const MAX_TRACKED_IPS = 65_536;
 const STALE_BUCKET_MS = 300_000;
+/** Icons an instance keeps in memory (16 KiB each at most: 8 MiB). */
+export const ICONS_KEPT = 512;
+/**
+ * How long an instance trusts that the database has an icon it gave it. Past
+ * this the server is asked for it again, which renews the database's copy
+ * (ICON_KEEP_FOR), so a server listed for weeks keeps its icon.
+ */
+export const ICON_KNOWN_MS = 24 * 3600_000;
+
+/** Icons by hash, the oldest dropped first past `most`. */
+function iconCache(most = ICONS_KEPT) {
+  const icons = new Map();
+  return {
+    get: (hash) => icons.get(hash) ?? null,
+    set(hash, entry) {
+      icons.delete(hash);
+      icons.set(hash, entry);
+      while (icons.size > most) icons.delete(icons.keys().next().value);
+    },
+  };
+}
 
 /**
  * Atomic per-IP token bucket in Redis (Lua 5.1).
@@ -328,6 +350,8 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
   const servers = new Map();
   // `${bucket}:${ip}` -> { tokenUnits, lastRefillMs }
   const buckets = new Map();
+  // hash -> { png, until (ms) }
+  const icons = iconCache();
 
   function purgeExpired(nowMs) {
     for (const [k, m] of servers) {
@@ -391,6 +415,20 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       }
       servers.delete(key);
       return { ok: true };
+    },
+
+    async hasIcon(hash) {
+      return (icons.get(hash)?.until ?? 0) > now();
+    },
+
+    async putIcon(hash, png) {
+      icons.set(hash, { png, until: now() + ICON_KEEP_FOR * 1000 });
+      return { ok: true };
+    },
+
+    async getIcon(hash) {
+      const m = icons.get(hash);
+      return m && m.until > now() ? m.png : null;
     },
 
     clearRecords() { servers.clear(); },
@@ -481,6 +519,7 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
   const ownerKey = (key) => `${ownerPrefix}${key}`;
   const ipSet = (ip) => `${ipPrefix}${ip}`;
   const rateKey = (bucket, ip) => `${prefix}rl:${bucket}:${ip}`;
+  const iconKey = (hash) => `${prefix}icon:${hash}`;
 
   async function redis(commands) {
     const r = await fetchImpl(`${baseUrl}/pipeline`, {
@@ -566,6 +605,21 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
         await redis([["EVAL", PRUNE_KEYS_LUA, "1", keysSet, entryPrefix, ...gone]]);
       }
       return values.filter(Boolean).map((v) => JSON.parse(v));
+    },
+
+    async hasIcon(hash) {
+      const [n] = await redis([["EXISTS", iconKey(hash)]]);
+      return Number(n) === 1;
+    },
+
+    async putIcon(hash, png) {
+      await redis([["SET", iconKey(hash), png.toString("base64"), "EX", String(ICON_KEEP_FOR)]]);
+      return { ok: true };
+    },
+
+    async getIcon(hash) {
+      const [v] = await redis([["GET", iconKey(hash)]]);
+      return v ? Buffer.from(v, "base64") : null;
     },
 
     async takeToken(bucket, ip, ratePerMin, burst) {
@@ -684,6 +738,23 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
   let next = 0;
   let pause = 0;
   let nextGoodbye = 0;
+  // Icons: hash -> { png, known (ms): until when the database surely has it }.
+  // One command to give one, one to read one this instance hasn't; the
+  // edge keeps what it served, so most reads never get here.
+  const icons = iconCache();
+
+  async function command(cmd) {
+    const r = await fetchImpl(url.replace(/\/+$/, ""), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(cmd),
+      signal: AbortSignal.timeout(SYNC_WAIT_MS),
+    });
+    if (!r.ok) throw new Error(`database: ${r.status}`);
+    const { result, error } = await r.json();
+    if (error) throw new Error(`database: ${error}`);
+    return result;
+  }
 
   // Serialize operations on this instance, including snapshot installation.
   // A mutation arriving during a copy must not be erased by its reply.
@@ -797,6 +868,44 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       return done;
     }),
     takeToken: (...args) => memory.takeToken(...args),
+    async hasIcon(hash) {
+      return (icons.get(hash)?.known ?? 0) > now();
+    },
+    async putIcon(hash, png) {
+      let known = now() + ICON_KNOWN_MS;
+      if (now() < pause) {
+        // Shown from here meanwhile; asked for again once the database is back.
+        known = pause;
+      } else {
+        try {
+          await command(["SET", `${prefix}icon:${hash}`, png.toString("base64"), "EX", String(ICON_KEEP_FOR)]);
+        } catch (e) {
+          pause = now() + SYNC_PAUSE_MS;
+          known = pause;
+          console.error(`the list goes on from memory: ${e?.message || e}`);
+        }
+      }
+      icons.set(hash, { png, known });
+      return { ok: true };
+    },
+    async getIcon(hash) {
+      const m = icons.get(hash);
+      if (m) return m.png;
+      if (now() < pause) return null;
+      try {
+        const v = await command(["GET", `${prefix}icon:${hash}`]);
+        if (typeof v !== "string") return null;
+        // Read, not given: the database's copy may be near its end, so the
+        // server is still asked for it (known 0), which renews it.
+        const png = Buffer.from(v, "base64");
+        icons.set(hash, { png, known: 0 });
+        return png;
+      } catch (e) {
+        pause = now() + SYNC_PAUSE_MS;
+        console.error(`the list goes on from memory: ${e?.message || e}`);
+        return null;
+      }
+    },
   };
 }
 
@@ -821,4 +930,10 @@ export const remove = (key, opts) => active.remove(key, opts);
 export const all = () => active.all();
 /** Consume one per-IP rate-limit token. */
 export const takeToken = (bucket, ip, ratePerMin, burst) => active.takeToken(bucket, ip, ratePerMin, burst);
+/** Whether the database surely has the icon `hash` (else the server is asked for it). */
+export const hasIcon = (hash) => active.hasIcon(hash);
+/** Keeps the icon `hash` (a checked PNG, as a Buffer). */
+export const putIcon = (hash, png) => active.putIcon(hash, png);
+/** The icon `hash` as a Buffer, or null. */
+export const getIcon = (hash) => active.getIcon(hash);
 export const display = async probe => active.display ? active.display(probe) : { servers: await active.all(), cacheable: true };

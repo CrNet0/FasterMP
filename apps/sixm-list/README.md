@@ -35,6 +35,7 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 - A server is listed at the address its heartbeats come from, unless it gives
   `--public host[:port]` (a tunnel's address, such as playit.gg's).
 - `GET /api/servers` returns the list (cached 5 s at the edge). The page reads it every 15 s.
+- A server may have an icon (`list.icon` in its `server.toml`): see [Server icons](#server-icons).
 - **Join** opens `sixm://join/<host:port>?fp=<fingerprint>`. With `sixm-server links install`
   done once (Windows, this user only), that runs `sixm-server open <link>`, which checks the link
   strictly and sends `mod sixm join <host:port> <fingerprint>` to the running game. **Copy** puts
@@ -49,6 +50,39 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
   2,000 globally (`MAX_SERVERS`); client IP is taken from Vercel's headers or the rightmost
   untrusted `X-Forwarded-For` hop (`TRUSTED_PROXY`); names up to 48 characters, descriptions up to
   300, 8 tags, 256 player names. All text a server sends is shown as text, never as markup.
+
+## Server icons
+
+A host can give a server a picture, shown instead of the initials tile: a still PNG, square, at
+most 256×256 and 16 KiB (`ICON_MOST`). A game hands an icon to the F8 page in a message of its own
+(at most 32 KiB, base64 included), hence the small cap.
+
+- **The heartbeat** names it by its SHA-256 (`icon`, 64 lower-case hex digits, in the signed
+  payload). A value that isn't a hash is dropped; the listing is still taken. When the instance
+  doesn't know that the database has the icon, the answer says `"icon": "send"`.
+- **`POST /api/icon`** (body: the PNG, `Content-Type: image/png`): the server gives it. The list
+  checks it again (`lib/icons.js`, the same rules as `larp_net::list::icon::check`), hashes it, and
+  takes it only if a listed server names that hash, so nobody can keep other pictures here (409
+  otherwise; the server tries again on its next heartbeat). Rate limited per IP like the list.
+- **`GET /api/icon?h=<sha256>`**: the PNG, `Cache-Control: public, max-age=31536000, immutable`
+  (the bytes never change for a hash), `nosniff`, a `sandbox` CSP. 404 for one the list hasn't got
+  (kept a minute at the edge), 400 for anything that isn't a hash.
+- **`/api/servers`** rows carry `icon` (the hash) when the server has one. Clients build the URL
+  from it and check that the bytes they get hash to it.
+- **Storage:** the same Upstash database, one key per icon (`sixm:icon:<hash>`, base64, kept
+  7 days from when it was last given). An instance keeps up to 512 in memory. Giving one is one
+  command; reading one this instance hasn't is one more, and the edge keeps what it served, so
+  most reads never reach the function. An instance trusts the database has an icon for a day,
+  then asks the server for it again, which renews it, so a server listed for weeks keeps it.
+  While the database is paused, icons are kept and served from the instance's memory.
+- **Hiding one:** put its hash in `blocked-icons.json` (`"icons": [...]`) and redeploy. Its
+  servers stay listed, without `icon`, so games and the site show their initials; `/api/icon`
+  answers 404 for it and refuses it as an upload. A deploy empties Vercel's edge, so the edge's
+  copy goes too. A game that fetched it already keeps it until it restarts. Taking the hash out
+  shows the icon again; the host does nothing.
+- **Older servers and games:** an older server sends no `icon` and never reads `"icon"` in the
+  answer. Older games ignore the field. An older list drops it from the listing, as it does any
+  field it doesn't know.
 
 ## Fluxer sign-in
 
