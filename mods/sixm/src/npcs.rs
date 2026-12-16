@@ -722,7 +722,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 if let Some(car) = made {
                     puppets::retire_car(m, car);
                 }
-                client.remove_object(*id);
+                // No copy here (not made yet, or waiting for a place): pass it
+                // on. Said as a cull, the server offers it to the next game,
+                // never to us again for 30 s, and removes it with nobody left.
+                // Older servers remove it, as before.
+                if HANDOVER.load(Ordering::Relaxed) { client.culled_object(*id) } else { client.remove_object(*id) }
             }
         }
     }
@@ -972,10 +976,10 @@ fn empty_moving(m: &Mod, car: Guid, player: Guid) -> bool {
     if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car)
         || world::vehicle_of(m, player) == Some(car) || crate::parked::protected_car(car)
         || !world::exists(m, car)
-        // Only a confirmed "not a mission car": an unanswered read is no proof.
+        // Only a confirmed "not a mission car", and a real speed: a read that
+        // failed (None, NaN) never makes a ghost.
         || !m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).is_some_and(|r| !r.bool())
-        // A speed that isn't a number never counts as moving.
-        || { let speed = world::speed(m, car); !speed.is_finite() || speed <= crate::ghost_cars::MOVING }
+        || !m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).is_some_and(|r| crate::ghost_cars::moving(r.float()))
     {
         return false;
     }
@@ -988,7 +992,11 @@ fn empty_moving(m: &Mod, car: Guid, player: Guid) -> bool {
 
 /// Takes away ghost cars near us (`crate::ghost_cars`), twice a second.
 fn take_ghosts(m: &Mod, player: Guid, here: Vector3) {
-    if !GHOSTS.load(Ordering::Relaxed) { return; }
+    if !GHOSTS.load(Ordering::Relaxed) {
+        // Off forgets what it saw: turned on again, every car starts at 0.
+        with(|s| { s.ghosts = Default::default(); s.ghosts_looked = None; });
+        return;
+    }
     let now = Instant::now();
     if with(|s| s.ghosts_looked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))) {
         return;

@@ -20,10 +20,20 @@ pub(crate) const FOR: Duration = Duration::from_secs(6);
 /// Faster than this is moving (m/s): a parked car nudged in a crash isn't.
 pub(crate) const MOVING: f32 = 2.0;
 
+/// Looks further apart than this (a pause, a load, ghosts off) start every
+/// car again: one look after a gap says nothing about the time between.
+pub(crate) const GAP: Duration = Duration::from_secs(2);
+
+/// A speed read (m/s) that counts as moving; NaN never does.
+pub(crate) fn moving(speed: f32) -> bool {
+    speed.is_finite() && speed > MOVING
+}
+
 /// Since when each car near us has been empty and moving.
 #[derive(Default)]
 pub(crate) struct Watch {
     since: HashMap<Guid, Instant>,
+    last: Option<Instant>,
 }
 
 impl Watch {
@@ -32,6 +42,10 @@ impl Watch {
     /// that stopped, got someone in or left the area starts again.
     pub(crate) fn look(&mut self, empty_moving: impl IntoIterator<Item = Guid>, now: Instant) -> Vec<Guid> {
         let seen: Vec<Guid> = empty_moving.into_iter().collect();
+        if self.last.is_none_or(|last| now.saturating_duration_since(last) > GAP) {
+            self.since.clear();
+        }
+        self.last = Some(now);
         self.since.retain(|g, _| seen.contains(g));
         let mut ghosts = Vec::new();
         for g in seen {
@@ -52,17 +66,37 @@ mod tests {
     use super::*;
     fn g(n: u64) -> Guid { Guid { low: n, high: 1 } }
 
+    /// Looks every second from `from` to `to` (s) with `cars`; what came out.
+    fn looks(w: &mut Watch, t: Instant, from: u64, to: u64, cars: &[Guid]) -> Vec<Guid> {
+        (from..=to).flat_map(|s| w.look(cars.iter().copied(), t + Duration::from_secs(s))).collect()
+    }
+
     #[test]
     fn only_six_seconds_in_a_row_make_a_ghost() {
         let mut w = Watch::default();
         let t = Instant::now();
-        assert!(w.look([g(1), g(2)], t).is_empty());
-        assert!(w.look([g(1), g(2)], t + Duration::from_secs(3)).is_empty());
-        // 2 stops (or gets a driver): it starts again when it moves empty again (at FOR).
-        assert!(w.look([g(1)], t + Duration::from_secs(4)).is_empty());
-        assert_eq!(w.look([g(1), g(2)], t + FOR), vec![g(1)]);
-        // Taken away once, not again.
-        assert!(w.look([g(2)], t + FOR + Duration::from_secs(1)).is_empty());
-        assert_eq!(w.look([g(2)], t + FOR + FOR), vec![g(2)]);
+        assert!(looks(&mut w, t, 0, 3, &[g(1), g(2)]).is_empty());
+        // 2 stops (or gets a driver): it starts again when it moves empty again (at 5).
+        assert!(looks(&mut w, t, 4, 4, &[g(1)]).is_empty());
+        assert!(looks(&mut w, t, 5, 5, &[g(1), g(2)]).is_empty());
+        assert_eq!(looks(&mut w, t, 6, 6, &[g(1), g(2)]), vec![g(1)]);
+        // Taken away once, not again; 2 at 5 + 6.
+        assert!(looks(&mut w, t, 7, 10, &[g(2)]).is_empty());
+        assert_eq!(looks(&mut w, t, 11, 11, &[g(2)]), vec![g(2)]);
+    }
+
+    #[test]
+    fn a_gap_between_looks_starts_every_car_again() {
+        let mut w = Watch::default();
+        let t = Instant::now();
+        assert!(looks(&mut w, t, 0, 3, &[g(1)]).is_empty());
+        // Nothing looked for 10 s (paused, or ghosts off): one look isn't 6 s.
+        assert!(looks(&mut w, t, 13, 18, &[g(1)]).is_empty());
+        assert_eq!(looks(&mut w, t, 19, 19, &[g(1)]), vec![g(1)]);
+    }
+
+    #[test]
+    fn a_failed_speed_read_is_not_moving() {
+        assert!(!moving(f32::NAN) && !moving(f32::INFINITY) && !moving(MOVING) && moving(MOVING + 0.1));
     }
 }
