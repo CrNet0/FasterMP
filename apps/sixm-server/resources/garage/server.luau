@@ -123,7 +123,7 @@ register_command("buy", function(src, args)
 	table.insert(list, {name=car.name, model=car.model, paid=car.price})
 	keep(src, list)
 	say(src, "The " .. car.name .. " is yours: /garage " .. car.name .. " brings it out.")
-end, {help="Buy a car: /buy <name>", usage="/buy <name>"})
+end, {help="Buy a car: /buy <name>", usage="/buy <name>", details={"name: a car from /dealer, paid from your wallet"}})
 
 register_command("sell", function(src, args)
 	if src <= 0 then return print("/sell is for players.") end
@@ -135,7 +135,7 @@ register_command("sell", function(src, args)
 	table.remove(list, i)
 	keep(src, list)
 	wallet("pay", src, math.floor((car.paid or 0) * SELL_BACK), "for your " .. car.name)
-end, {help="Sell one of your cars for half: /sell <name>", usage="/sell <name>"})
+end, {help="Sell one of your cars for half: /sell <name>", usage="/sell <name>", details={"name: one of your cars; half its price goes to your wallet"}})
 
 register_command("garage", function(src, args)
 	if src <= 0 then return print("/garage is for players.") end
