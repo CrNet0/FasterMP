@@ -395,6 +395,57 @@ fn take_talker_slot(heard: &mut Vec<(u32, Instant, f32)>, id: u32, far: f32, now
     true
 }
 
+/// Which part of a talker's voice frame a listener gets. Games send both parts in one frame
+/// (an 8 kHz prefix and Opus, [`crate::proto::voice_extension`]); the server splits it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VoiceForm {
+    /// The 8 kHz prefix: a game that did not say it decodes Opus.
+    Legacy,
+    /// Both, as sent: a wideband game from before [`crate::world::COMPACT_VOICE`].
+    Dual,
+    /// The Opus part only ([`crate::proto::compact_voice`]).
+    Compact,
+}
+
+impl VoiceForm {
+    fn of(wideband: bool, bits: u32) -> Self {
+        match (wideband, bits & crate::world::COMPACT_VOICE != 0) {
+            (false, _) => VoiceForm::Legacy,
+            (true, false) => VoiceForm::Dual,
+            (true, true) => VoiceForm::Compact,
+        }
+    }
+}
+
+/// A frame from a game, looked at once, in each [`VoiceForm`] (by its index). Only a whole
+/// dual frame is split; any other goes to everyone as it came, as before there were forms.
+fn voice_forms(frame: &[u8]) -> [&[u8]; 3] {
+    match crate::proto::voice_extension(frame) {
+        Some((prefix, _)) => [prefix, frame, &frame[crate::proto::LEGACY_VOICE_LEN..]],
+        None => [frame; 3],
+    }
+}
+
+#[test]
+fn each_listener_gets_the_voice_it_decodes() {
+    use crate::{proto::*, world::COMPACT_VOICE};
+    assert_eq!(VoiceForm::of(false, COMPACT_VOICE), VoiceForm::Legacy, "no Opus, whatever the bits");
+    assert_eq!(VoiceForm::of(true, 0), VoiceForm::Dual, "an older wideband game");
+    assert_eq!(VoiceForm::of(true, COMPACT_VOICE), VoiceForm::Compact);
+    let mut dual = vec![128; LEGACY_VOICE_LEN];
+    dual[0] = LEGACY_VOICE_MARKER;
+    dual.extend([OPUS_VOICE_MARKER, 50, 60]);
+    let [legacy, whole, compact] = voice_forms(&dual);
+    assert_eq!(legacy, &dual[..LEGACY_VOICE_LEN]);
+    assert_eq!(whole, &dual[..]);
+    assert_eq!(compact, &[OPUS_VOICE_MARKER, 50, 60]);
+    assert_eq!(compact_voice(compact), Some(&[50, 60][..]));
+    // An 8 kHz frame alone, or one this build does not know, is not split.
+    for frame in [&dual[..LEGACY_VOICE_LEN], &[1, 2, 3][..], &dual[..LEGACY_VOICE_LEN + 1]] {
+        assert_eq!(voice_forms(frame), [frame; 3]);
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct ObjectWindow {
     // All pairs are [ped, vehicle]. Fixed cardinality, no per-peer state.
@@ -789,7 +840,7 @@ impl Hub {
     /// range or on one of its voice channels, each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, Outbox, bool)> {
+    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -813,7 +864,7 @@ impl Hub {
                 continue;
             }
             if take_talker_slot(&mut p.voice_heard, id, far, now) {
-                out.push((p.conn.clone(), p.out.clone(), p.voice_wideband));
+                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits)));
             }
         }
         out
@@ -3098,13 +3149,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 }
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((_, seq, frame)) = crate::proto::decode_voice(&bytes) {
+                        // Only a server makes compact frames. One from a game is dropped:
+                        // an older listener could not tell it apart.
+                        if frame.first() == Some(&crate::proto::OPUS_VOICE_MARKER) { continue; }
                         let others = hub(&shared).listeners(id, Instant::now());
                         if others.is_empty() { continue; }
-                        let out = bytes::Bytes::from(crate::proto::encode_voice(id, seq, frame));
-                        let legacy = crate::proto::voice_extension(frame).map(|(prefix, _)|
-                            bytes::Bytes::from(crate::proto::encode_voice(id, seq, prefix)));
-                        for (c, outbox, wideband) in others {
-                            let packet = if wideband { &out } else { legacy.as_ref().unwrap_or(&out) };
+                        let forms = voice_forms(frame);
+                        let packets = [VoiceForm::Legacy, VoiceForm::Dual, VoiceForm::Compact].map(|f|
+                            others.iter().any(|o| o.2 == f).then(|| bytes::Bytes::from(crate::proto::encode_voice(id, seq, forms[f as usize]))));
+                        for (c, outbox, form) in others {
+                            let Some(packet) = &packets[form as usize] else { continue };
                             #[cfg(test)]
                             crowd_meter::note(None,packet);
                             outbox.direct(&c, Lane::Voice, packet.clone());
@@ -3375,11 +3429,11 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
+    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
     assert_eq!(welcome_bits(all, true), all);
     assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS));
+    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | COMPACT_VOICE));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true), None);

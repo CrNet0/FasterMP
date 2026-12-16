@@ -11,7 +11,10 @@ pub const COMPACT_STATE: u32 = 16;
 pub const CAR_LOOKS: u32 = 64;
 /// Wanted levels between occupants of an admitted shared vehicle.
 pub const SHARED_WANTED: u32 = 32;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS; // MAP stays off
+/// Voice without its 8 kHz fallback: a game that said it decodes Opus
+/// (`sixm:voice:wideband`) gets [`crate::proto::compact_voice`] frames.
+pub const COMPACT_VOICE: u32 = 128;
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | COMPACT_VOICE; // MAP stays off
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
     (bits != 0).then_some(bits)
@@ -19,14 +22,10 @@ fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
 pub fn offer() -> Option<u32> {
     negotiate(ENABLED, Some(ENABLED))
 }
-/// What a client offers: everything, or without [`CAR_LOOKS`] for a game that does not bring its cars to a script's looks.
-pub fn offer_for(car_looks: bool) -> Option<u32> {
-    let local = if car_looks {
-        ENABLED
-    } else {
-        ENABLED & !CAR_LOOKS
-    };
-    negotiate(local, Some(ENABLED))
+/// What a client offers: everything but the `withheld` bits, such as [`CAR_LOOKS`] for a game
+/// that does not bring its cars to a script's looks.
+pub fn offer_without(withheld: u32) -> Option<u32> {
+    negotiate(ENABLED & !withheld, Some(ENABLED))
 }
 pub fn accepted(peer: Option<u32>) -> Option<u32> {
     negotiate(ENABLED, peer)
@@ -88,7 +87,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | COMPACT_VOICE));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -118,8 +117,19 @@ mod tests {
         // A new client's offer to an old server: the old server keeps what it knows and its
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
-        assert_eq!(offer_for(true), offer());
-        assert_eq!(offer_for(false), Some(before | SHARED_WANTED | SHOVE));
+        assert_eq!(offer_without(0), offer());
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | COMPACT_VOICE));
+    }
+    #[test]
+    fn compact_voice_needs_both_sides() {
+        // A client from before the bit, and the answer of a server from before it.
+        let before = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS;
+        assert_eq!(accepted(Some(before)), Some(before), "an old client: the voice it gets today");
+        assert_eq!(negotiate(before, offer()).unwrap() & COMPACT_VOICE, 0, "an old server");
+        assert_eq!(accepted(offer()).unwrap() & COMPACT_VOICE, COMPACT_VOICE);
+        assert_eq!(accepted(Some(COMPACT_VOICE)), Some(COMPACT_VOICE), "a bit of its own");
+        assert_eq!(offer_without(COMPACT_VOICE).unwrap() & COMPACT_VOICE, 0);
+        assert_eq!(COMPACT_VOICE & (MAP | SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS), 0);
     }
     #[test]
     fn snapshot_checks() {
