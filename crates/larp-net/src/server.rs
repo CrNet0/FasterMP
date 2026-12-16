@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::feed::{Feed, Thing};
 use crate::identity;
-use crate::outbox::{GATHER, Kind, Outbox, Said, said};
+use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
 use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, write_msg};
 use crate::{Error, tls};
 
@@ -789,7 +789,7 @@ impl Hub {
     /// range or on one of its voice channels, each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, bool)> {
+    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, Outbox, bool)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -813,7 +813,7 @@ impl Hub {
                 continue;
             }
             if take_talker_slot(&mut p.voice_heard, id, far, now) {
-                out.push((p.conn.clone(), p.voice_wideband));
+                out.push((p.conn.clone(), p.out.clone(), p.voice_wideband));
             }
         }
         out
@@ -828,7 +828,7 @@ impl Hub {
         conn_id: usize,
         target: EntityRef,
         now: Instant,
-    ) -> Option<(EntityRef, u32, Vec<quinn::Connection>)> {
+    ) -> Option<(EntityRef, u32, Vec<(quinn::Connection, Outbox)>)> {
         let sender = self.peers.get_mut(&id)?;
         if sender.conn.stable_id() != conn_id {
             return None;
@@ -870,7 +870,7 @@ impl Hub {
                 let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
                 riding || near
             })
-            .map(|(_, p)| p.conn.clone())
+            .map(|(_, p)| (p.conn.clone(), p.out.clone()))
             .collect();
         Some((stamped, epoch, out))
     }
@@ -1776,11 +1776,13 @@ async fn keep(shared: Shared, log: Log) {
         }
         if world_sent.elapsed() >= WORLD_EVERY {
             let lines: Vec<String> = hub(&shared).peers.iter().map(|(id, p)| {
-                let l = p.conn.stats().path;
-                format!("#{id} {} ms (least {}), {:.1} % lost, up to {:.1} Mbit/s", l.rtt.as_millis(), l.min_rtt.as_millis(),
+                let stats = p.conn.stats();
+                let l = stats.path;
+                let (udp, kinds) = p.out.interval(stats.udp_tx.bytes);
+                format!("#{id} udp_tx_B={udp} app_B[player,object,pose,npc_pose,voice,radio,thing,echo]={kinds:?} {} ms (least {}), {:.1} % lost, up to {:.1} Mbit/s", l.rtt.as_millis(), l.min_rtt.as_millis(),
                     100.0 * l.lost_packets as f64 / l.sent_packets.max(1) as f64, l.cwnd as f64 * 8e-6 / l.rtt.as_secs_f64().max(0.001))
             }).collect();
-            if !lines.is_empty() { log(format!("lines: {}", lines.join("; "))); }
+            if !lines.is_empty() { log(format!("lines: interval_s={:.2} {}", world_sent.elapsed().as_secs_f64(), lines.join("; "))); }
             world_sent = Instant::now();
             let h = hub(&shared);
             h.tell_world(h.world_now());
@@ -3101,11 +3103,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let out = bytes::Bytes::from(crate::proto::encode_voice(id, seq, frame));
                         let legacy = crate::proto::voice_extension(frame).map(|(prefix, _)|
                             bytes::Bytes::from(crate::proto::encode_voice(id, seq, prefix)));
-                        for (c, wideband) in others {
+                        for (c, outbox, wideband) in others {
                             let packet = if wideband { &out } else { legacy.as_ref().unwrap_or(&out) };
                             #[cfg(test)]
                             crowd_meter::note(None,packet);
-                            let _ = c.send_datagram(packet.clone());
+                            outbox.direct(&c, Lane::Voice, packet.clone());
                         }
                     }
                 }
@@ -3157,14 +3159,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 EntityRef::Object(_) => crate::proto::encode_radio_owned(stamped, seq, radio, id, epoch),
                                 EntityRef::Player(_) => crate::proto::encode_radio(stamped, seq, radio),
                             });
-                            for c in others {
-                                let _ = c.send_datagram(out.clone());
+                            for (c, outbox) in others {
+                                outbox.direct(&c, Lane::Radio, out.clone());
                             }
                         }
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {
-                    Some(Datagram::Echo { .. }) => { let _ = conn.send_datagram(bytes); }
+                    Some(Datagram::Echo { .. }) => { let out = hub(&shared).peers.get(&id).filter(|p| p.conn.stable_id() == conn.stable_id()).map(|p| p.out.clone());
+                        if let Some(o) = out { o.direct(&conn, Lane::Echo, bytes); } }
                     Some(Datagram::State { mut state, .. }) => {
                         moved = Some(Instant::now());
                         let others = {
