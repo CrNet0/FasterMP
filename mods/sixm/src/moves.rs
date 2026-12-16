@@ -1,0 +1,78 @@
+//! Fighting and aiming as another character.
+//!
+//! After the player becomes another model (a police officer, say), the
+//! character can't punch, and the gun stops following the camera after about
+//! half a turn. The model brings its own brawling style, personality and
+//! interaction personality, and the story characters' values are what the
+//! player's moves need. The brawling style fixes punching (`skin` copies it
+//! from our own character), the personality fixes aiming, and the
+//! interaction personality fixes the first move.
+//!
+//! Ideas and numbers from SixMP's research notes (sixmp.online, "other models'
+//! moves", CC BY 4.0, title 1.0.2.1); no code from there. The writer below was
+//! checked in our own database.
+use larp_mod_api::script::ped;
+use larp_mod_api::{Guid, Mod};
+
+/// One story character's moves (hashes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Moves {
+    pub personality: u32,
+    pub brawl: u32,
+    /// `None` where only the personality is known to matter.
+    pub interaction: Option<u32>,
+}
+
+/// Lucia (player_story000_00).
+pub(crate) const LUCIA: Moves = Moves { personality: 0xD058_819F, brawl: 0x1F1B_EC15, interaction: Some(0x48C5_8E62) };
+/// Jason (player_story000_01).
+pub(crate) const JASON: Moves = Moves { personality: 0x072B_3FF4, brawl: 0x080B_4E9B, interaction: None };
+
+/// Jason's for a male, Lucia's for anyone else. Animals keep their own.
+pub(crate) fn pick(human: Option<bool>, male: Option<bool>) -> Option<Moves> {
+    match (human?, male) {
+        (false, _) => None,
+        (true, Some(true)) => Some(JASON),
+        (true, _) => Some(LUCIA),
+    }
+}
+
+fn of(m: &Mod, g: Guid) -> Option<Moves> {
+    pick(ped::is_ped_human(m, g), ped::is_ped_male(m, g))
+}
+
+/// The player's own ped. `_SET_PED_PERSONALITY` refuses players, so the
+/// personality goes through the writer it calls; the brawling style is
+/// `skin`'s.
+pub(crate) fn apply_player(m: &Mod, g: Guid) -> bool {
+    let Some(moves) = of(m, g) else { return false };
+    let personality = crate::outfit::set_player_personality(g, moves.personality).is_some();
+    if let Some(i) = moves.interaction {
+        ped::set_ped_interaction_personality(m, g, i as i32);
+    }
+    personality
+}
+
+/// Another player's copy: an ordinary ped here, so the natives take it.
+pub(crate) fn apply_copy(m: &Mod, g: Guid) -> bool {
+    let Some(moves) = of(m, g) else { return false };
+    ped::set_ped_personality(m, g, moves.personality as i32);
+    ped::set_ped_brawling_style(m, g, moves.brawl as i32);
+    if let Some(i) = moves.interaction {
+        ped::set_ped_interaction_personality(m, g, i as i32);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn men_get_jasons_women_and_unknown_get_lucias_animals_nothing() {
+        assert_eq!(pick(Some(true), Some(true)), Some(JASON));
+        assert_eq!(pick(Some(true), Some(false)), Some(LUCIA));
+        assert_eq!(pick(Some(true), None), Some(LUCIA));
+        assert_eq!(pick(Some(false), Some(true)), None);
+        assert_eq!(pick(None, Some(true)), None);
+    }
+}

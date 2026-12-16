@@ -3490,6 +3490,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     }
     let Some(base) = p.base else {
         world::make_fightable(m, ped);
+        // Another model punches and aims like the story character it stands
+        // for, as its player's game has it (`crate::moves`).
+        if !npc { crate::moves::apply_copy(m, ped); }
         p.liked = false;
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.

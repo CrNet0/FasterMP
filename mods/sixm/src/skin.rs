@@ -164,6 +164,11 @@ fn verify(human: Option<bool>, wanted: Option<i32>, initial: bool,
 
 fn apply_style(m: &Mod, g: Guid, wanted: Option<i32>, initial: bool) {
     let human = if game::player_ped(m) == Some(g) && living(m, g) { ped::is_ped_human(m, g) } else { None };
+    // Aiming and the first move need the personalities too: once a second,
+    // as a respawn can put the model's back. The writers skip a value already set.
+    if human == Some(true) && !crate::moves::apply_player(m, g) && initial {
+        crate::stats::event("ev=skin_moves failed".into());
+    }
     if let Some(ok) = verify(human, wanted, initial, || style(m, g), |v| ped::set_ped_brawling_style(m, g, v).is_some()) {
         crate::stats::event(if ok { "ev=skin_style ok" } else { "ev=skin_style failed" }.into());
     }
