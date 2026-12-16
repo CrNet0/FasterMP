@@ -1723,6 +1723,14 @@ pub(crate) fn tick_resources(m: &Mod) {
     resources::tick(m, client, client.map(Client::view), loopback);
 }
 
+/// The server's own Discord application, if it has one.
+pub fn discord() -> Option<u64> {
+    net()
+        .client
+        .as_ref()
+        .and_then(|c| c.with_view(|v| v.discord))
+}
+
 pub fn view() -> Option<larp_net::View> {
     net().client.as_ref().map(Client::view)
 }

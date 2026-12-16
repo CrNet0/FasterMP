@@ -402,7 +402,7 @@ fn main(m: Mod, provider: *const ()) {
         low_fps::part(frame, "drive", || drive::tick(&ticker));
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
-        if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
+        if discord::available() { discord::sample(net::joined(), story::active(&ticker), net::discord()); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         noclip::tick(&ticker);
         sky_cam::tick(&ticker);

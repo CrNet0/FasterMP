@@ -3067,6 +3067,23 @@ impl Runtime {
             let bits = crate::net::view().and_then(|v| v.console).unwrap_or(larp_net::proto::console::ALL);
             sixm_script::to_lua(lua, &larp_net::proto::ConsoleAccess::table(bits))
         })?;
+        // What the player's Discord shows while here, when the server has its
+        // own Discord application (`[discord] app`): words, or nil for ours.
+        vm.function("discord", "presence", |lua, words: Value| {
+            let words = match sixm_script::to_json(lua, Variadic::from_iter([words]))?.pop() {
+                Some(Json::Object(t)) => {
+                    Some(crate::discord::words(&t).map_err(mlua::Error::runtime)?)
+                }
+                Some(Json::Array(a)) if a.is_empty() => Some(serde_json::json!({})),
+                Some(Json::Null) | None => None,
+                Some(_) => {
+                    return Err(mlua::Error::runtime(
+                        "discord.presence: a table of words, or nil",
+                    ));
+                }
+            };
+            Ok(crate::discord::presence(crate::net::discord(), words))
+        })?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {
             vm.function("voice", "wideband", move |_, ()| {

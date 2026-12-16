@@ -25,27 +25,91 @@ struct State {
     on: bool,
     clear: bool,
     stop: bool,
+    /// The server's own Discord application while in a server that has one
+    /// (`[discord] app` in its server.toml); 0: ours.
+    app: u64,
+    /// What that server's scripts show (`discord.presence`), in place of our words.
+    custom: Option<Value>,
 }
 /// What is shown (the low 2 bits) and since when, in seconds since 1970: one
 /// value, so the two always belong together. 0: not known yet.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
-pub fn sample(joined: bool, story: bool) {
+/// The server application last sampled, so the state is locked only on a change.
+static SERVER: AtomicU64 = AtomicU64::new(0);
+/// `app`: the server's own Discord application, if it has one.
+pub fn sample(joined: bool, story: bool, app: Option<u64>) {
     let mode = if joined { 2 } else { u64::from(story) };
     let was = SHOWN.load(Ordering::Relaxed);
     if was == 0 || was & 3 != mode {
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
         SHOWN.store(now << 2 | mode, Ordering::Relaxed);
     }
+    let app = app.filter(|_| joined).unwrap_or(0);
+    if SERVER.swap(app, Ordering::Relaxed) != app {
+        serve(&mut state(), app);
+    }
 }
-/// Fixed words and how long, never which server.
-fn activity(shown: u64) -> Value {
+/// Under another application (a server's, or ours again): the words go, and
+/// the session starts again under it.
+fn serve(s: &mut State, app: u64) {
+    if s.app != app {
+        s.app = app;
+        s.custom = None;
+        s.clear = true;
+    }
+}
+/// A server script's words (`discord.presence`), for the server whose
+/// application is `app`; None: ours again. False, and nothing kept, for a
+/// server without one. Says nothing of whether the player shows them.
+pub fn presence(app: Option<u64>, words: Option<Value>) -> bool {
+    let Some(app) = app.filter(|_| available()) else {
+        return false;
+    };
+    let mut s = state();
+    serve(&mut s, app);
+    s.custom = words;
+    true
+}
+/// What a script may set, within Discord's limits: `details`, `state`,
+/// `large_text` and `small_text` of 2 to 128 characters, `large_image` and
+/// `small_image` (an art asset's key, or a URL) of 1 to 256.
+pub fn words(t: &serde_json::Map<String, Value>) -> Result<Value, String> {
+    let mut a = json!({});
+    for (key, v) in t {
+        let (assets, least, most) = match key.as_str() {
+            "details" | "state" => (false, 2, 128),
+            "large_text" | "small_text" => (true, 2, 128),
+            "large_image" | "small_image" => (true, 1, 256),
+            _ => return Err(format!("discord.presence: no field {key}")),
+        };
+        let Value::String(text) = v else {
+            return Err(format!("discord.presence: {key} is text"));
+        };
+        if !(least..=most).contains(&text.chars().count()) {
+            return Err(format!(
+                "discord.presence: {key} is {least} to {most} characters"
+            ));
+        }
+        let into = if assets { &mut a["assets"] } else { &mut a };
+        into[key] = v.clone();
+    }
+    Ok(a)
+}
+/// Fixed words and how long, never which server; or that server's own words.
+fn activity(shown: u64, custom: Option<&Value>) -> Value {
     let (mode, since) = (shown & 3, shown >> 2);
     let details = match mode {
         0 => "In the menus",
         1 => "Story mode",
         _ => "Playing online",
     };
-    if since == 0 { json!({"details":details}) } else { json!({"details":details,"timestamps":{"start":since}}) }
+    let mut a = custom
+        .cloned()
+        .unwrap_or_else(|| json!({"details":details}));
+    if since != 0 {
+        a["timestamps"] = json!({"start":since});
+    }
+    a
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
@@ -188,7 +252,9 @@ struct Pace {
     retry: u64,
 }
 fn session(p: &mut (impl Read + Write), state: &Mutex<State>, pace: &mut Pace) -> Option<()> {
-    send(p, 0, json!({"v":1,"client_id":APP}).to_string().as_bytes())?;
+    let app = state.lock().ok()?.app;
+    let id = if app == 0 { APP.to_owned() } else { app.to_string() };
+    send(p, 0, json!({"v":1,"client_id":id}).to_string().as_bytes())?;
     let mut ready = false;
     let mut ack = None;
     let mut last = Value::Null;
@@ -196,9 +262,9 @@ fn session(p: &mut (impl Read + Write), state: &Mutex<State>, pace: &mut Pace) -
     let mut got = 0;
     let mut deadline = Some(Instant::now() + Duration::from_secs(3));
     loop {
-        let exit = {
+        let (exit, custom) = {
             let s = state.lock().ok()?;
-            s.stop || !s.on || s.clear
+            (s.stop || !s.on || s.clear || s.app != app, s.custom.clone())
         };
         if exit {
             if !last.is_null() {
@@ -206,7 +272,7 @@ fn session(p: &mut (impl Read + Write), state: &Mutex<State>, pace: &mut Pace) -
             }
             return Some(());
         }
-        let activity = activity(SHOWN.load(Ordering::Relaxed));
+        let activity = activity(SHOWN.load(Ordering::Relaxed), custom.as_ref());
         let at = Instant::now();
         if ack.is_some_and(|d| at >= d) {
             return None;
@@ -425,8 +491,60 @@ mod tests {
     #[test]
     fn privacy() {
         assert!(!configured(""));
-        assert_eq!(activity(2), json!({"details":"Playing online"}));
-        assert_eq!(activity(7 << 2 | 1), json!({"details":"Story mode","timestamps":{"start":7}}));
+        assert_eq!(activity(2, None), json!({"details":"Playing online"}));
+        assert_eq!(activity(7 << 2 | 1, None), json!({"details":"Story mode","timestamps":{"start":7}}));
+    }
+    #[test]
+    fn a_servers_own_app_and_words() {
+        let mine = |t: Value| words(t.as_object().unwrap());
+        let shown =
+            mine(json!({"details":"SixBR","state":"A pé","large_image":"sixbr","small_text":"ok"}))
+                .unwrap();
+        let assets = json!({"large_image":"sixbr","small_text":"ok"});
+        assert_eq!(
+            shown,
+            json!({"details":"SixBR","state":"A pé","assets":assets})
+        );
+        assert_eq!(
+            activity(7 << 2 | 2, Some(&shown))["timestamps"],
+            json!({"start":7})
+        );
+        let long = "x".repeat(129);
+        for bad in [
+            json!({"state":"x"}),
+            json!({"details":long}),
+            json!({"large_image":""}),
+            json!({"state":3}),
+            json!({"party":"x"}),
+        ] {
+            assert!(mine(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(mine(json!({"large_image":"x".repeat(256),"details":"é".repeat(128)})).is_ok());
+        let s = enabled();
+        serve(&mut s.lock().unwrap(), 42);
+        assert!(s.lock().unwrap().clear, "a new app starts a new session");
+        // As `run` does before it opens one.
+        s.lock().unwrap().clear = false;
+        s.lock().unwrap().custom = Some(shown);
+        let mut p = Fake {
+            switch: Some(&s),
+            ..Default::default()
+        };
+        send(p.input.get_mut(), 1, READY).unwrap();
+        session(&mut p, &s, &mut Pace::default()).unwrap();
+        let sent = frames(&p.out);
+        assert_eq!(sent[0].1["client_id"], "42");
+        assert_eq!(sent[1].1["args"]["activity"]["state"], "A pé");
+        assert_eq!(
+            sent[2].1["args"]["activity"],
+            Value::Null,
+            "cleared when it ends"
+        );
+        // Leaving that server: its words go, and the next session is ours.
+        let mut s = s.lock().unwrap();
+        s.clear = false;
+        serve(&mut s, 0);
+        assert!(s.clear && s.custom.is_none() && s.app == 0);
     }
     /// A real pipe, served slowly: waiting for an answer is not the end.
     #[cfg(windows)]
