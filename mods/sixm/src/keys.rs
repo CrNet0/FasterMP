@@ -447,6 +447,12 @@ fn answers_to(p: &Profile, a: Action, under: Option<u32>) -> u32 {
 fn validate(p: &Profile) -> Result<(), String> {
     validate_on(p, under_escape())
 }
+/// The check for saved bindings as they load: without the layout. A pair that
+/// is one key on this layout only (Backtick and Backslash on a German one) is
+/// left to [`answers_to`]; failing here would throw away every binding.
+fn validate_saved(p: &Profile) -> Result<(), String> {
+    validate_on(p, None)
+}
 fn validate_on(p: &Profile, under: Option<u32>) -> Result<(), String> {
     for (i, (action, _, label, _, _)) in ACTIONS.iter().enumerate() {
         let b = p[i];
@@ -513,7 +519,7 @@ fn load_profile(dir: &Path) -> Profile {
             let Some(key) = code(value) else { continue };
             let mut trial = p;
             trial[a as usize].key = key;
-            if validate(&trial).is_ok() {
+            if validate_saved(&trial).is_ok() {
                 p = trial;
             }
         }
@@ -779,7 +785,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
         let mut trial = p;
         trial[Menu as usize].key = vk::F8;
         trial[Console as usize].key = vk::F9;
-        if validate(&trial).is_ok() {
+        if validate_saved(&trial).is_ok() {
             p = trial;
         }
     }
@@ -788,7 +794,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
         let mut trial = p;
         trial[PageUp as usize].pad = pad::LEFT_SHOULDER;
         trial[PageDown as usize].pad = pad::RIGHT_SHOULDER;
-        if validate(&trial).is_ok() {
+        if validate_saved(&trial).is_ok() {
             p = trial;
         }
     }
@@ -848,7 +854,8 @@ fn parse_rows(body: &Value) -> Result<Profile, String> {
             pad: read("pad")?,
         };
     }
-    validate(&p)?;
+    // Settings' own save checks with the layout too (`save`).
+    validate_saved(&p)?;
     Ok(p)
 }
 pub fn save_model(m: &Mod, body: &Value) -> Result<(), String> {
@@ -1025,6 +1032,41 @@ mod tests {
         let (q, moved) = assign_on(&d, Talk, false, 0xDC, de).unwrap();
         assert_eq!((q[Talk as usize].key, q[Roster as usize].key, moved), (0xDC, d[Talk as usize].key, vec![Roster]));
         assert!(validate_on(&q, de).is_ok());
+    }
+    #[test]
+    fn a_saved_profile_with_that_pair_loads_whole_on_a_german_layout() {
+        // Saved with Talk on Backslash and Roster on Backtick, plus a key of
+        // the player's own; then played on a German layout.
+        let de = Some(0xDC);
+        let rows = ACTIONS
+            .iter()
+            .map(|(a, id, _, key, pad)| {
+                let key = match a {
+                    Talk => 0xDC,
+                    Chat => b'U' as u32,
+                    _ => *key,
+                };
+                json!({"id":id,"key":key,"pad":pad})
+            })
+            .collect::<Vec<_>>();
+        let body = json!({"layout": LAYOUT, "rows": rows});
+        let p = parse_saved(body.clone()).unwrap();
+        assert!(validate_on(&p, de).is_err(), "the pair is one key there");
+        // Every key kept, not the defaults.
+        assert_eq!(
+            (p[Talk as usize].key, p[Chat as usize].key, p[Roster as usize].key),
+            (0xDC, b'U' as u32, BACKTICK)
+        );
+        // Only Talk answers to that key there.
+        assert_eq!((answers_to(&p, Talk, de), answers_to(&p, Roster, de)), (0xDC, 0));
+        // And from the file, the way the game loads it.
+        let dir = std::env::temp_dir().join(format!("sixm-keys-de-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bindings.json"), body.to_string()).unwrap();
+        let loaded = load_profile(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let keys = |p: &Profile| p.iter().map(|b| (b.key, b.pad)).collect::<Vec<_>>();
+        assert_eq!(keys(&loaded), keys(&p));
     }
 
     use super::*;
