@@ -103,17 +103,25 @@ if type(RegisterNUICallback) == "function" then
         if ok then update() end
     end)
 end
+local function level(v)
+    if type(v) == "number" and v >= 1 and v <= 9999 and v % 1 == 0 then return v end
+    return nil
+end
+-- All of them, asked for as this starts.
 net.on("roster:levels", function(list)
     local got = {}
     if type(list) == "table" then
         for _, e in list do
-            if type(e) == "table" and type(e.id) == "number" and type(e.level) == "number"
-                and e.level >= 1 and e.level <= 9999 and e.level % 1 == 0 then
-                got[e.id] = e.level
-            end
+            if type(e) == "table" and type(e.id) == "number" then got[e.id] = level(e.level) end
         end
     end
     levels = got
+    if open then update() end
+end)
+-- One player's, when it changes (none: no level now).
+net.on("roster:level", function(e)
+    if type(e) ~= "table" or type(e.id) ~= "number" then return end
+    levels[e.id] = level(e.level)
     if open then update() end
 end)
 on("resource_started", function() net.emit("roster:hello") end)
