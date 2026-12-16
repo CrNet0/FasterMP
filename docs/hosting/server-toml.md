@@ -59,7 +59,8 @@ The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
 story's scripts after startup. On the supported title build SixM also hides
-the game's map icon records and their blips while connected. The map keeps
+the game's map icon records and their blips while connected. This mode also
+blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
 hidden on the map and gameplay HUD. The stock phone and weapon wheel controls
 are blocked, and selected story notification feeds are hidden. Focus is disabled

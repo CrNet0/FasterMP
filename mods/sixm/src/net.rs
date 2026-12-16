@@ -738,6 +738,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::tp::disconnected(m);
     puppets::forget_far_bodies();
@@ -1177,8 +1178,8 @@ pub fn tick(m: &Mod) {
     if let Some(client) = n.client.as_ref() {
         let events = client.events();
         let view_now = client.view();
-        if empty_world(&view_now)
-            && crate::story::must_switch(m, false)
+        let empty_world = empty_world(&view_now);
+        if empty_world && crate::story::must_switch(m, false)
         {
             drop(n);
             leave_for_good(m);
@@ -1188,6 +1189,7 @@ pub fn tick(m: &Mod) {
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
         }
+        crate::story::suppress_shops(m, empty_world);
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1302,7 +1304,7 @@ pub fn tick(m: &Mod) {
             if let Event::Script { name, args } = &e
                 && name == "sixm:doors1"
             {
-                if empty_world(&view_now) {
+                if empty_world {
                     crate::door_probe::snapshot(m, args);
                 }
                 continue;
