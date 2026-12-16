@@ -97,5 +97,10 @@ assert(by('server').textContent==='SixM','Without a server name: SixM');
 post({type:'sixm-roster-start',id:8,total:1,server:"Tide's place"});part(8,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:8});
 assert(by('server').textContent==="Tide's place",'The server name in the header');
 assert(!by('members').querySelector('.avatar'),'No letter avatars');
+assert(by('members').querySelector('.level').hidden,'No level badge without a level');
+post({type:'sixm-roster-start',id:9,total:2});part(9,1,[{...fake[0],level:12},{...fake[1],level:2.5}]);post({type:'sixm-roster-commit',id:9});
+const badges=[...by('members').querySelectorAll('.level')];
+assert(!badges[0].hidden&&badges[0].textContent==='Lv 12'&&badges[0].title==='Level 12','The level badge');
+assert(badges[1].hidden,'A number that is no level shows no badge');
 `,'roster');
 }finally{fs.rmSync(tmp,{recursive:true,force:true});}
