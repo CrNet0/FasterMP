@@ -20,7 +20,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [DATAFILE](DATAFILE.md) | 14 | 4 | 0 | 0 |
 | [DECORATOR](DECORATOR.md) | 21 | 16 | 16 | 0 |
 | [DLC](DLC.md) | 12 | 1 | 0 | 0 |
-| [DRAW](DRAW.md) | 86 | 19 | 0 | 0 |
+| [DRAW](DRAW.md) | 86 | 19 | 1 | 0 |
 | [ENTITY](ENTITY.md) | 514 | 160 | 14 | 5 |
 | [EVENT](EVENT.md) | 43 | 14 | 0 | 0 |
 | [FIRE](FIRE.md) | 38 | 16 | 0 | 0 |
@@ -58,6 +58,6 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [VEHICLE](VEHICLE.md) | 622 | 151 | 24 | 4 |
 | [VOLUME](VOLUME.md) | 98 | 19 | 0 | 1 |
 | [WATER](WATER.md) | 10 | 3 | 0 | 0 |
-| [WEAPON](WEAPON.md) | 215 | 64 | 6 | 0 |
+| [WEAPON](WEAPON.md) | 215 | 64 | 8 | 0 |
 
 The ones checked in the running game, in one list: [TESTED.md](TESTED.md).

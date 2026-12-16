@@ -8,6 +8,7 @@ local SIDE_SERVER = SERVER == true
 local sixm_on, sixm_net, sixm_register = on, net, register_command
 local set_timeout, clear_timer, sixm_print = set_timeout, clear_timer, print
 local sixm_json, sixm_now, me_name = json, now, resource
+local sixm_provide = provide
 local sixm_execute, sixm_input, sixm_ui, sixm_files = execute, input, ui, files
 local raw_type = type
 local create, resume, status, yield, running =
@@ -19,7 +20,7 @@ for _, name in { "table", "math", "string", "os", "coroutine", "bit32", "utf8" }
 end
 host.string_methods(string)
 _G = host.env
-on, emit, net, register_command = nil, nil, nil, nil
+on, emit, net, register_command, provide, call = nil, nil, nil, nil, nil, nil
 
 function math.tointeger(v)
     v = tonumber(v)
@@ -388,10 +389,41 @@ local function chat_line(name, ...)
 end
 local CHAT = { ["chat:addMessage"] = true, chatMessage = true }
 
+-- The chat box's command suggestions this resource gave, so they can be
+-- taken back when it stops: the chat cannot tell which resource sent one.
+-- A resource has up to SUGGESTED_MOST at a time; past that its new ones are
+-- not passed on, as the chat box keeps no more than that either.
+local SUGGESTED_MOST = 256
+local suggestion_name = __chat_suggestion_name
+local suggested, suggested_count = {}, 0
+local function suggestion(name, a)
+    a = suggestion_name(a)
+    if a == nil then return false end
+    if name == "chat:removeSuggestion" then
+        if suggested[a] then
+            suggested[a] = nil
+            suggested_count -= 1
+        end
+    elseif not suggested[a] then
+        if suggested_count >= SUGGESTED_MOST then return false end
+        suggested[a] = true
+        suggested_count += 1
+    end
+    return true
+end
+
 local function dispatch(name, ...)
     run(name, source, ...)
     if CHAT[name] and not SIDE_SERVER then
         host.others("chat:add", chat_line(name, ...))
+    elseif (name == "chat:addSuggestion" or name == "chat:removeSuggestion") and not SIDE_SERVER then
+        if suggestion(name, (...)) then
+            host.others(name, cleaned(...))
+        else
+            -- The chat cap bounds only what chat consumes. The same
+            -- event is still delivered once to every other listener.
+            host.others_except("chat", name, cleaned(...))
+        end
     else
         host.others(name, cleaned(...))
     end
@@ -522,20 +554,39 @@ function PerformHttpRequest(_, cb)
     if cb then Citizen.SetTimeout(0, function() cb(0, nil, {}) end) end
 end
 
--- exports: this resource's own. Another resource's are not there yet.
+-- exports: this resource's own are also provided to the other resources of
+-- its side, which reach them with `exports[res]:name(...)`. A name sixm does
+-- not provide (too long, or past the most) stays this resource's own.
 local mine = {}
 local function own_export(name)
     return mine[name] or (table.find(host.exports, name) and host.env[name]) or nil
 end
+local function offer(name, f)
+    local ok, why = pcall(sixm_provide, name, f)
+    if not ok then host.report(`export {name} is for this resource only: {why}`) end
+end
+for _, name in host.exports do
+    offer(name, function(...)
+        local f = host.env[name]
+        if not f then error(`export {name} is not defined`, 2) end
+        return f(...)
+    end)
+end
 exports = setmetatable({}, {
-    __call = function(_, name, f) mine[name] = f end,
+    __call = function(_, name, f)
+        mine[name] = f
+        offer(name, f)
+    end,
     __index = function(_, res)
         return setmetatable({}, {
             __index = function(_, name)
                 return function(_, ...)
-                    local f = res == me_name and own_export(name)
-                    if not f then error(`no export {name} in resource {res} (sixm has no exports between resources yet)`, 2) end
-                    return f(...)
+                    if res == me_name then
+                        local f = own_export(name)
+                        if not f then error(`no export {name} in resource {res}`, 2) end
+                        return f(...)
+                    end
+                    return host.call(res, name, ...)
                 end
             end,
         })
@@ -596,6 +647,7 @@ sixm_on("resource_started", function(name)
     if not SIDE_SERVER then run("playerSpawned", source, {}) end
 end)
 sixm_on("resource_stopping", function()
+    for name in next, suggested do host.others("chat:removeSuggestion", name) end
     run("onResourceStop", source, me_name)
     run(if SIDE_SERVER then "onServerResourceStop" else "onClientResourceStop", source, me_name)
 end)

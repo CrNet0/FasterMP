@@ -1991,7 +1991,13 @@ pub mod object {
 pub mod pad {
     /// `void DISABLE_ALL_CONTROL_ACTIONS(int control)`
     pub const DISABLE_ALL_CONTROL_ACTIONS: u64 = 0xef835089d65467a5;
-    /// `void DISABLE_CONTROL_ACTION(int p0, int p1, bool p2)`
+    /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// `action` is a 32-bit INPUT_* hash, like game_prompt's INPUT_AIM 0xF84FA74F, not a small index. Takes
+    /// effect for one frame: call it every frame. Used by input.block with control 0. Not called in the
+    /// game yet: whether control 0 and each hash take effect is unchecked.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const DISABLE_CONTROL_ACTION: u64 = 0xf863094301664992;
     /// `void ENABLE_CONTROL_ACTION(int p0, int p1, Any p2)`
     pub const ENABLE_CONTROL_ACTION: u64 = 0xa29b3eaacaeddfda;
@@ -4315,6 +4321,10 @@ pub mod weapon {
     /// `int GET_PED_AMMO_TYPE_FROM_WEAPON(Entity p0, int p1)`
     pub const GET_PED_AMMO_TYPE_FROM_WEAPON: u64 = 0xcd94608b80152c74;
     /// `bool GET_PED_WEAPON_GUID_AT_ATTACH_POINT(Entity p0, Any p1, int p2, int p3)`
+    ///
+    /// Live 2026-12-16 on the own ped: (ped, &guid, place, 0) writes the item's guid, two words seen. The
+    /// drawn weapon was at place 0, a stowed rifle at 9; 2 and 3 held other items. GET_CURRENT_PED_WEAPON
+    /// takes the same places.
     pub const GET_PED_WEAPON_GUID_AT_ATTACH_POINT: u64 = 0xa71add9a96d61dde;
     /// `int GET_WEAPONTYPE_GROUP(int p0)`
     pub const GET_WEAPONTYPE_GROUP: u64 = 0xae6600da1235eb35;
@@ -4419,6 +4429,10 @@ pub mod weapon {
     /// `void _REMOVE_ALL_PED_AMMO(Entity p0)`
     pub const _REMOVE_ALL_PED_AMMO: u64 = 0x14344debe47c3f21;
     /// `int _REMOVE_WEAPON_FROM_PED_BY_GUID(Entity p0, Any p1, int p2)`
+    ///
+    /// Live 2026-12-16 on the own ped: (ped, &guid, 0) takes a drawn or a stowed weapon away;
+    /// HAS_PED_GOT_WEAPON then says no. Still found in the same tick, gone a second later. The int returned
+    /// (983040, 1310720) is not understood.
     pub const _REMOVE_WEAPON_FROM_PED_BY_GUID: u64 = 0x6e7eeb7aae3c48ea;
     /// `void _SET_AMMO_TYPE_FOR_PED_WEAPON(Entity p0, int p1, int p2)`
     pub const _SET_AMMO_TYPE_FOR_PED_WEAPON: u64 = 0xadc7cc1d3363bc6c;
@@ -4483,6 +4497,12 @@ pub mod draw {
     /// `void DISABLE_ALL_CONTROL_ACTIONS(int control)`
     pub const DISABLE_ALL_CONTROL_ACTIONS: u64 = 0xef835089d65467a5;
     /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// `action` is a 32-bit INPUT_* hash, like game_prompt's INPUT_AIM 0xF84FA74F, not a small index. Takes
+    /// effect for one frame: call it every frame. Used by input.block with control 0. Not called in the
+    /// game yet: whether control 0 and each hash take effect is unchecked.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const DISABLE_CONTROL_ACTION: u64 = 0xf863094301664992;
     /// `bool IS_CONTROL_JUST_PRESSED(int control, int action)`
     pub const IS_CONTROL_JUST_PRESSED: u64 = 0xe224b6d0a7fbe8ef;

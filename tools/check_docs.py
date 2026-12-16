@@ -83,7 +83,8 @@ def api_functions():
     vm = read("crates/sixm-script/src/lib.rs")
     for table, prefix in (("self.env", ""), ("net", "net."), ("json", "json.")):
         for name in re.findall(re.escape(table) + r'\.raw_set\(\s*"(\w+)"\s*,\s*lua\.create_function', vm):
-            names.add(prefix + name)
+            if not name.startswith("__"):  # internal helpers, e.g. __chat_suggestion_name
+                names.add(prefix + name)
     for pair in re.findall(r'for \(name, repeat\) in (\[[^\]]+\])', vm):
         names.update(strings(pair))
 
@@ -227,6 +228,7 @@ def main():
     guides = sorted((ROOT / "docs").rglob("*.md"))
     for name in ("README.md", "CONTRIBUTING.md", "NUI.md", "NUI-COMPOSITION.md",
                  "apps/sixm-server/HOSTING.md", "apps/sixm-server/resources/README.md",
+                 "apps/sixm-server/egg/README.md",
                  "mods/sixm/README.md", "mods/sixm/VOICE.md", "mods/sixm/REPLICATION.md",
                  "crates/larp-mod-api/README.md"):
         path = ROOT / name

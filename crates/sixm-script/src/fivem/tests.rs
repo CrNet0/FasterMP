@@ -31,7 +31,23 @@ type Said = Rc<RefCell<Vec<(String, Vec<Json>)>>>;
 
 /// A VM with FiveM's side on, its messages kept.
 fn vm(server: bool, info: &Info) -> (Vm, Said) {
-    let vm = Vm::new("radar", Limits { memory: 64 << 20, per_call: Duration::from_millis(500) }, |_| {}).unwrap();
+    vm_named("radar", server, info, None)
+}
+
+/// The same, a resource of another name, found by the others in `calls`.
+fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>) -> (Vm, Said) {
+    let vm = Vm::new(
+        name,
+        Limits {
+            memory: 64 << 20,
+            per_call: Duration::from_millis(500),
+        },
+        |_| {},
+    )
+    .unwrap();
+    if let Some(calls) = calls {
+        vm.join(calls);
+    }
     let said: Said = Default::default();
     let s = said.clone();
     if server {
@@ -69,6 +85,12 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
     let s = said.clone();
     vm.function("__fivem", "others", move |lua, (name, args): (String, Variadic<Value>)| {
         s.borrow_mut().push((format!("others {name}"), to_json(lua, args)?));
+        Ok(())
+    })
+    .unwrap();
+    let s = said.clone();
+    vm.function("__fivem", "others_except", move |lua, (except, name, args): (String, String, Variadic<Value>)| {
+        s.borrow_mut().push((format!("except {except} {name}"), to_json(lua, args)?));
         Ok(())
     })
     .unwrap();
@@ -341,6 +363,181 @@ fn a_caught_time_limit_gives_no_more_time() {
     let start = Instant::now();
     assert!(vm.load("t", "while true do pcall(function() while true do end end) end").is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// A FiveM resource of the server, running: its scripts loaded, then published.
+fn running(calls: &crate::Calls, name: &str, exports: &[&str], script: &str) -> Rc<Vm> {
+    let info = Info {
+        meta: Default::default(),
+        exports: exports.iter().map(|e| e.to_string()).collect(),
+    };
+    let (vm, _) = vm_named(name, true, &info, Some(calls));
+    vm.load_fivem("s.lua", script).unwrap();
+    let vm = Rc::new(vm);
+    calls.publish(&vm);
+    vm
+}
+
+#[test]
+fn exports_reach_the_other_resources_of_the_side() {
+    let calls = crate::Calls::default();
+    let garage = running(
+        &calls,
+        "garage",
+        &["Lock"],
+        r#"
+        function Lock(plate) return "locked " .. plate end
+        exports("count", function(n) return n + 1, "cars" end)
+        exports("fails", function() error("no room") end)
+        exports("two words", function() return 1 end)
+        "#,
+    );
+    let radar = running(
+        &calls,
+        "radar",
+        &[],
+        "exports('mine', function() return 'own' end) early = exports.radar:mine()",
+    );
+    // Its own, before anything else is published.
+    assert_eq!(radar.eval("return early").unwrap(), json!("own"));
+    // An export of another resource: set with `exports(name, fn)`, or declared in its manifest.
+    assert_eq!(
+        radar.eval("return { exports.garage:count(4) }").unwrap(),
+        json!([5, "cars"])
+    );
+    assert_eq!(
+        radar.eval("return exports.garage:Lock('ab')").unwrap(),
+        json!("locked ab")
+    );
+    assert_eq!(
+        radar
+            .eval("return exports['garage'].count(exports.garage, 1)")
+            .unwrap(),
+        json!(2)
+    );
+    // As in FiveM, what can't be answered is an error in the caller.
+    let e = radar.eval("return exports.ghost:count(1)").unwrap_err();
+    assert!(e.contains("ghost is not running"), "{e}");
+    let e = radar.eval("return exports.garage:nothing()").unwrap_err();
+    assert!(e.contains("garage provides no nothing"), "{e}");
+    let e = radar.eval("return exports.garage:fails()").unwrap_err();
+    assert!(e.contains("no room"), "{e}");
+    assert_eq!(
+        radar
+            .eval("return pcall(function() return exports.garage:fails() end)")
+            .unwrap(),
+        json!(false)
+    );
+    // A name the others can't be given stays the resource's own, and it is said.
+    assert_eq!(
+        garage.eval("return exports.garage['two words']()").unwrap(),
+        json!(1)
+    );
+    let said = garage.take_errors();
+    assert!(
+        said.iter()
+            .any(|e| e.contains("two words") && e.contains("this resource only")),
+        "{said:?}"
+    );
+    assert!(radar.eval("return exports.garage['two words']()").is_err());
+    // A stopped resource is not called.
+    calls.withdraw("garage");
+    assert!(
+        radar
+            .eval("return exports.garage:count(1)")
+            .unwrap_err()
+            .contains("garage is not running")
+    );
+    // The plain names are not in a FiveM resource's globals: it has `exports`.
+    assert_eq!(
+        radar.eval("return provide == nil and call == nil").unwrap(),
+        json!(true)
+    );
+}
+
+#[test]
+fn an_export_that_is_declared_but_not_defined_is_an_error_for_its_caller() {
+    let calls = crate::Calls::default();
+    let _garage = running(&calls, "garage", &["Lock"], "-- Lock is never defined");
+    let radar = running(&calls, "radar", &[], "");
+    let e = radar.eval("return exports.garage:Lock()").unwrap_err();
+    assert!(e.contains("Lock is not defined"), "{e}");
+}
+
+/// The chat suggestions a resource passed on, in order, of `said`.
+fn suggested(said: &Said, event: &str) -> Vec<Json> {
+    let name = format!("others {event}");
+    said.borrow().iter().filter(|(n, _)| *n == name).map(|(_, a)| a[0].clone()).collect()
+}
+
+#[test]
+fn chat_suggestions_are_passed_on_and_taken_back_when_the_resource_stops() {
+    let (vm, said) = vm(false, &Info::default());
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        TriggerEvent("chat:addSuggestion", "/heal", "revive", { { name = "id" } })
+        TriggerEvent("chat:addSuggestion", "heal", "again")
+        TriggerEvent("chat:addSuggestion", "/gone", "x")
+        TriggerEvent("chat:removeSuggestion", "/gone")
+        TriggerEvent("chat:removeSuggestion", "/never-added")
+        -- Unusable names still reach ordinary listeners, not chat.
+        TriggerEvent("chat:addSuggestion", "")
+        TriggerEvent("chat:addSuggestion", 5)
+        TriggerEvent("chat:addSuggestion", string.rep("x", 49))
+        "#,
+    )
+    .unwrap();
+    // Ordinary events preserve the args, and the same canonical name
+    // counts once for stopping even if the script used two spellings.
+    assert_eq!(suggested(&said, "chat:addSuggestion"), [json!("/heal"), json!("heal"), json!("/gone")]);
+    assert_eq!(suggested(&said, "chat:removeSuggestion"), [json!("/gone"), json!("/never-added")]);
+    let invalid = said.borrow().iter()
+        .filter(|(n, _)| n == "except chat chat:addSuggestion").count();
+    assert_eq!(invalid, 3);
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    let mut back = suggested(&said, "chat:removeSuggestion");
+    back.sort_by_key(|n| n.as_str().unwrap().to_owned());
+    assert_eq!(back, [json!("heal")], "what was removed before is not removed again");
+}
+
+#[test]
+fn a_resource_passes_on_no_more_than_256_chat_suggestions_at_a_time() {
+    let (vm, said) = vm(false, &Info::default());
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        for i = 1, 300 do TriggerEvent("chat:addSuggestion", "c" .. i, "x") end
+        -- Every frame for hours: the same ones again add nothing.
+        for _ = 1, 5 do for i = 1, 300 do TriggerEvent("chat:addSuggestion", "c" .. i, "x") end end
+        "#,
+    )
+    .unwrap();
+    let passed = suggested(&said, "chat:addSuggestion");
+    // 256 new ones, then each of the 256 again 5 times (few enough for a slow runner's 500 ms); none of the 44 over.
+    assert_eq!(passed.len(), 256 + 5 * 256);
+    assert!(!passed.contains(&json!("c257")));
+    assert!(said.borrow().iter().any(|(n, args)| n == "except chat chat:addSuggestion"
+        && args.first() == Some(&json!("c257"))));
+    // Taking one back frees a place.
+    vm.load_fivem("d.lua", r#"TriggerEvent("chat:removeSuggestion", "c1"); TriggerEvent("chat:addSuggestion", "c300", "x")"#).unwrap();
+    assert_eq!(suggested(&said, "chat:addSuggestion").last(), Some(&json!("c300")));
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    assert_eq!(suggested(&said, "chat:removeSuggestion").len(), 256, "all it had, and no more");
+}
+
+#[test]
+fn a_server_resource_keeps_no_chat_suggestions_for_the_games() {
+    // On the server the event only reaches the other server scripts, as any
+    // other event does; there is nothing on a player's game to take back.
+    let (vm, said) = vm(true, &Info::default());
+    vm.load_fivem("s.lua", r#"TriggerEvent("chat:addSuggestion", "/heal", "revive")"#).unwrap();
+    assert_eq!(suggested(&said, "chat:addSuggestion"), [json!("/heal")]);
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    assert!(suggested(&said, "chat:removeSuggestion").is_empty());
 }
 
 #[test]

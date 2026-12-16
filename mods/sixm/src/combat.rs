@@ -322,6 +322,11 @@ pub fn hold(m: &Mod, owner: &str, on: bool) -> bool {
     true
 }
 
+/// Whether any resource's `health.hold` keeps our player down now.
+pub fn held() -> bool {
+    combat().holds.any()
+}
+
 /// A resource stopped, failed to start, or unloaded: its hold goes.
 pub fn release_hold(owner: &str) {
     combat().holds.release(owner);
@@ -452,6 +457,7 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             c.hits_taken += 1;
             c.damage_taken += damage;
             drop(c);
+            crate::pvplog::line("hit_rx", &format!("from={from} kind={:?} dmg={damage} bone={} wpn={:x} rag={} sent={}", impact.kind, impact.bone, weapon & 0xffff_ffff, u8::from(impact.ragdoll), u8::from(dispatched)));
             trace(m, "received", "game", damage, impact.bone);
         }
         Event::Respawned(id) => puppets::life_changed(id, view.id),
@@ -483,6 +489,7 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             }
             drop(c);
             let reason = match done { Ok(reason) | Err(reason) => reason };
+            crate::pvplog::line("swing_rx", &format!("from={from} target={} ok={} how={reason}", target.map_or("none".to_owned(), |t| t.to_string()), u8::from(done.is_ok())));
             trace(m, "received", reason, 0, -1);
         }
         Event::World(w) => {
@@ -902,6 +909,7 @@ pub fn action(m: &Mod, client: &Client, observed: Option<Guid>, aimed: &mut Opti
     c.swings_thrown += 1;
     drop(c);
     client.melee(target);
+    crate::pvplog::line("swing_tx", &format!("target={} serial={serial} how=edge", target.map_or("none".to_owned(), |t| t.to_string())));
     trace(m, "throw", if target.is_some() { "peer" } else { "none" }, 0, -1);
     action
 }
@@ -914,6 +922,7 @@ pub fn confirm_throw(m: &Mod, client: &Client, player: Guid, action: Option<u64>
     c.swings_thrown += 1;
     drop(c);
     client.melee(Some(peer));
+    crate::pvplog::line("swing_tx", &format!("target={peer} serial={serial} how=contact"));
     trace(m, "throw", "peer", 0, -1);
 }
 
@@ -1170,6 +1179,7 @@ pub fn hits_given(m: &Mod, client: &Client, hits: &[Impact]) {
             }
         }
         client.impact(outgoing);
+        crate::pvplog::line("hit_tx", &format!("target={:?} kind={:?} dmg={} bone={} wpn={:x} rag={}", outgoing.target, outgoing.kind, outgoing.damage, outgoing.bone, outgoing.weapon & 0xffff_ffff, u8::from(outgoing.ragdoll)));
         if matches!(i.target, EntityRef::Player(_)) {
             trace(m, "sent", "peer", i.damage, i.bone);
         }
