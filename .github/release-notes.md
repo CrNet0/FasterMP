@@ -59,7 +59,7 @@ The first release as FasterMP, and the first a jailbroken PS5 can join. Cars and
 - `weapon.remove` and `take_weapon` don't take pistols yet.
 
 ## 💜 Thank you
-**bell-jo** (twelve pull requests: car tuning, handling, key locks, camera, radio, your own character, stream files, taking weapons, start zones), **Doodoocaca** (outfits, still cameras, placed people, `seat.leave`), **RoxiiCz** (frame time and data savings), **Xeltax** (PostgreSQL, `ammo.count`), **Andy-P4** (the player list), **highwild** (police and taxi cars, hidden map parts), **therym1br** (car looks), **ElPistoleroDev** (direct teleports), **FauxSwan227** (empty worlds), and **the PS5 port's author** (the port itself), with neokuze's ps5-rust. Thanks to the player whose crash report and dump led to the 62569d fix. Four fixes build on SixMP's research notes (CC BY 4.0).
+**bell-jo** (twelve pull requests: car tuning, handling, key locks, camera, radio, your own character, stream files, taking weapons, start zones), **Doodoocaca** (outfits, still cameras, placed people, `seat.leave`), **RoxiiCz** (frame time and data savings), **Xeltax** (PostgreSQL, `ammo.count`), **Andy-P4** (the player list), **highwild** (police and taxi cars, hidden map parts), **therym1br** (car looks), **ElPistoleroDev** (direct teleports), **FauxSwan227** (empty worlds), and **whaaaa**, for the PS5 port itself: without his work there would be no FasterMP on PS5, with neokuze's ps5-rust. Thanks to the player whose crash report and dump led to the 62569d fix. Four fixes build on SixMP's research notes (CC BY 4.0).
 
 <!-- github only -->
 
