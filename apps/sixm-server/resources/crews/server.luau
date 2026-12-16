@@ -210,7 +210,7 @@ register_command("c", function(src, args)
 	local text = string.sub(table.concat(args, " "), 1, 200)
 	if #text == 0 then return end
 	tell_crew(mine, player(src).name .. ": " .. text)
-end, {help="Talk to your crew: /c <text>", usage="/c <text>"})
+end, {help="Talk to your crew: /c <text>", usage="/c <text>", details={"text: goes to your crew-mates who are on"}})
 
 register_command("turf", function(src, args)
 	local tell = function(text) if src > 0 then say(src, text) else print(text) end end
