@@ -13,8 +13,21 @@ pub const CAR_LOOKS: u32 = 64;
 pub const SHARED_WANTED: u32 = 32;
 /// Voice without its 8 kHz fallback: a game that said it decodes Opus
 /// (`sixm:voice:wideband`) gets [`crate::proto::compact_voice`] frames.
-pub const COMPACT_VOICE: u32 = 128;
+pub const COMPACT_VOICE: u32 = 256;
 const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | COMPACT_VOICE; // MAP stays off
+/// Every feature, MAP too. A new one goes here as well.
+const FEATURES: [u32; 7] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, COMPACT_VOICE];
+// Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
+const _: () = {
+    let (mut i, mut all) = (0, 0);
+    while i < FEATURES.len() {
+        assert!(FEATURES[i].is_power_of_two(), "a feature is one bit");
+        assert!(all & FEATURES[i] == 0, "two features share a bit");
+        all |= FEATURES[i];
+        i += 1;
+    }
+    assert!(all == MAP | ENABLED, "a feature missing from FEATURES");
+};
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
     (bits != 0).then_some(bits)
