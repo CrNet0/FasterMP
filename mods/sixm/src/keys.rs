@@ -179,6 +179,64 @@ static ASKED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// several ticks, so the runner's reads between two ticks see it.
 const LIVE_MS: u64 = 250;
 
+/// Backtick, as SixM means it: the key under Esc, left of 1. Its code here is
+/// the US layout's (0xC0); other layouts give that key another code (a UK one
+/// 0xDF, and 0xC0 to its `'@` key by Enter), so it is looked up by its place.
+pub(crate) const BACKTICK: u32 = 0xC0;
+/// The key under Esc's place on every keyboard: its scan code.
+const UNDER_ESCAPE: u32 = 0x29;
+
+/// The code the key `k` has on the keyboard layout in use: Backtick's is the
+/// layout's code for the key under Esc, any other key's its own.
+pub(crate) fn on_layout(k: u32) -> u32 {
+    placed(k, under_escape())
+}
+fn placed(k: u32, under: Option<u32>) -> u32 {
+    if k == BACKTICK { under.unwrap_or(k) } else { k }
+}
+/// A key code read from the keyboard, as SixM names keys: the key under Esc
+/// is Backtick on any layout. None for a layout's own code 0xC0 when that
+/// is another key (a UK `'@`): it can't be bound, Backtick means the other.
+pub(crate) fn from_layout(k: u32) -> Option<u32> {
+    named(k, under_escape())
+}
+fn named(k: u32, under: Option<u32>) -> Option<u32> {
+    match under {
+        Some(u) if u == k => Some(BACKTICK),
+        Some(u) if k == BACKTICK && u != BACKTICK => None,
+        _ => Some(k),
+    }
+}
+/// The layout's code for the key under Esc, looked up at most once a
+/// second (the player can switch layouts while playing).
+fn under_escape() -> Option<u32> {
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    let kept = KEPT.load(Ordering::Relaxed);
+    let now = clock();
+    if kept != 0 && now.saturating_sub(kept >> 16) < 1000 {
+        return Some((kept & 0xFFFF) as u32).filter(|&k| k != 0);
+    }
+    let k = layout_code(UNDER_ESCAPE).unwrap_or(0);
+    KEPT.store(now << 16 | u64::from(k & 0xFFFF), Ordering::Relaxed);
+    (k != 0).then_some(k)
+}
+/// The code the layout of the window in front gives a scan code.
+#[cfg(windows)]
+fn layout_code(scan: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries; a null window gives thread 0, this thread's layout.
+    let k = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, GetKeyboardLayout(thread))
+    };
+    (k != 0).then_some(k)
+}
+#[cfg(not(windows))]
+fn layout_code(_: u32) -> Option<u32> {
+    None
+}
+
 fn clock() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     // From 1, so 0 can mean never.
@@ -524,7 +582,7 @@ pub fn pad_held(m: &Mod, a: Action) -> bool {
 }
 pub fn pressed(m: &Mod, a: Action) -> bool {
     let k = of(m, a);
-    (k != 0 && m.key_pressed(k) && !reserved(k, |key| m.key_down(key))) || pad_pressed(m, a)
+    (k != 0 && m.key_pressed(on_layout(k)) && !reserved(k, |key| m.key_down(key))) || pad_pressed(m, a)
 }
 /// Ignore repeats, UI dismissal, and keys already held on focus or join.
 pub fn hot_toggle(m: &Mod, allowed: bool) -> bool {
@@ -558,7 +616,7 @@ fn held(m: &Mod, action: Action, was: bool) -> bool {
 /// Whether a key or a mouse button is down: the host follows no mouse buttons
 /// (it begins at virtual key 8), so they are asked for from Windows.
 pub(crate) fn down(m: &Mod, k: u32) -> bool {
-    if k < 0x08 { mouse_down(k) } else { m.key_down(k) }
+    if k < 0x08 { mouse_down(k) } else { m.key_down(on_layout(k)) }
 }
 #[cfg(windows)]
 fn mouse_down(k: u32) -> bool {
@@ -610,7 +668,7 @@ pub fn types_nothing(m: &Mod, id: &str, pad: bool) -> bool {
 pub fn pressed_past_box(m: &Mod, id: &str) -> bool {
     index(id).is_some_and(|a| {
         let b = all(m)[a as usize];
-        let key_hit = || m.key_pressed(b.key) && !reserved(b.key, |key| m.key_down(key));
+        let key_hit = || m.key_pressed(on_layout(b.key)) && !reserved(b.key, |key| m.key_down(key));
         reaches(b.key, b.pad, key_hit, || pad_pressed(m, a))
     })
 }
@@ -899,6 +957,24 @@ pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backtick_is_the_key_under_escape_on_any_layout() {
+        // US: the key under Esc is 0xC0 itself.
+        assert_eq!(placed(BACKTICK, Some(0xC0)), 0xC0);
+        assert_eq!(named(0xC0, Some(0xC0)), Some(BACKTICK));
+        // UK: the key under Esc is 0xDF, and 0xC0 is the '@ key by Enter.
+        assert_eq!(placed(BACKTICK, Some(0xDF)), 0xDF);
+        assert_eq!(named(0xDF, Some(0xDF)), Some(BACKTICK));
+        assert_eq!(named(0xC0, Some(0xDF)), None);
+        // German: the ^ key under Esc is 0xDC.
+        assert_eq!(placed(BACKTICK, Some(0xDC)), 0xDC);
+        assert_eq!(named(0xDC, Some(0xDC)), Some(BACKTICK));
+        // No layout read: as before. Other keys keep their code.
+        assert_eq!(placed(BACKTICK, None), BACKTICK);
+        assert_eq!(named(0xC0, None), Some(BACKTICK));
+        assert_eq!((placed(vk::F3, Some(0xDF)), named(vk::F3, Some(0xDF))), (vk::F3, Some(vk::F3)));
+    }
+
     use super::*;
     #[test]
     fn recovery_wins_over_rebound_ride_but_plain_f8_still_works() {
