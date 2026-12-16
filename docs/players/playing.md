@@ -126,6 +126,12 @@ Esc/Tab Menu/View. A held direction takes over just that axis; release it
 or press both directions to return to the stick. With several pads the
 keys go to one only. SixM shortcuts still use the real controller.
 
+SixM reads Xbox-style pads, pads the runner hands over through SDL3, and
+the DualSense, DualShock 4 and Switch Pro by themselves over USB or
+Bluetooth, for runners that keep those to themselves (LarpCity without
+SDL3.dll, to drive the adaptive triggers and light bar). SixM only reads
+such a pad: the runner's rumble, triggers and light bar are untouched.
+
 [Default SixM bindings](../../mods/sixm/src/keys.rs), not the game's
 driving controls. On a controller, hold the indicated shoulder button
 and press the D-pad direction. A dash means no default.
@@ -140,6 +146,7 @@ and press the D-pad direction. A dash means no default.
 | `command_chat` | Start with a slash | / | — |
 | `roster` | Player list | Backtick | RB + Down |
 | `talk` | Hold to talk | N | — |
+| `radio` | Hold to talk on a radio channel (where a server has them) | — | — |
 | `up` | Move up | Up | D-pad Up |
 | `down` | Move down | Down | D-pad Down |
 | `left` | Move left | Left | D-pad Left |

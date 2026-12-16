@@ -367,7 +367,7 @@ pub struct NetObject {
     /// Older servers leave it 0; older clients ignore it.
     #[serde(default)]
     pub owner_epoch: u32,
-    /// Versioned full vehicle appearance (kit, preset, up to 64 fitted mod items).
+    /// Versioned full vehicle appearance (kit, preset, up to 256 fitted mod items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<VehicleLooks>,
 }
@@ -379,7 +379,12 @@ pub struct VehiclePaint {
 }
 
 /// Maximum fitted vehicle mod items carried in [`VehicleLooks::parts`].
-pub const MAX_VEHICLE_LOOKS_PARTS: usize = 64;
+pub const MAX_VEHICLE_LOOKS_PARTS: usize = 256;
+const LEGACY_PARTS: usize = 64;
+const LOOK_BODY: usize = 6400; // compact full-width JSON peaks at 6357
+fn parts_limit(bits: u32) -> usize {
+    if bits & crate::world::LARGE_LOOKS != 0 { MAX_VEHICLE_LOOKS_PARTS } else { LEGACY_PARTS }
+}
 
 /// Verified 1.0.2.1 vehicle mod slot hashes prioritized first during canonicalization
 /// so paint and livery are never truncated above [`MAX_VEHICLE_LOOKS_PARTS`].
@@ -430,7 +435,7 @@ pub fn order_vehicle_looks_parts(
     (all, complete)
 }
 
-/// Full versioned vehicle appearance: kit, preset, and up to 64 fitted
+/// Full versioned vehicle appearance: kit, preset, and up to 256 fitted
 /// `(slot_hash, item_hash)` mod items covering paint, liveries, lightbars,
 /// and body mods. Carried as an optional payload on [`NetObject`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,7 +446,7 @@ pub struct VehicleLooks {
     pub model: u64,
     pub kit: u32,
     pub preset: u32,
-    /// Installed `(slot_hash, item_hash)` pairs, canonicalized, up to 64.
+    /// Installed `(slot_hash, item_hash)` pairs, canonicalized, up to 256 (64 without LARGE_LOOKS).
     #[serde(default)]
     pub parts: Vec<(u32, u32)>,
     /// `true` when `parts` represents every fitted item (receiver may remove extras).
@@ -469,6 +474,15 @@ impl Default for VehicleLooks {
 }
 
 impl VehicleLooks {
+    // Only project canonical copies. Never shorten the server's authoritative revision.
+    pub(crate) fn for_peer(&mut self, bits: u32) {
+        let limit = parts_limit(bits);
+        if self.parts.len() > limit {
+            self.parts.truncate(limit);
+            self.parts_complete = false;
+        }
+    }
+
     /// Returns a canonically ordered, deduplicated, and capped copy.
     pub fn canonicalized(&self) -> Self {
         let (parts, complete) = order_vehicle_looks_parts(self.parts.iter().copied());
@@ -569,6 +583,40 @@ impl NetObject {
         }
         self.paint = Some(paint);
         true
+    }
+
+    // An old owner cannot report removals or changes in the unseen suffix.
+    pub(crate) fn cache_peer_looks(&mut self, owner: u32, looks: VehicleLooks, bits: u32) -> LooksCacheResult {
+        let limit = parts_limit(bits);
+        if self.owner != owner || looks.parts.len() > limit { return LooksCacheResult::Rejected; }
+        if let Some(old) = self.looks.as_ref().filter(|old| old.model == looks.model && old.parts.len() > limit) {
+            // Changing kits/presets can change what the entire fitted list means.
+            if looks.version <= old.version || looks.kit != old.kit || looks.preset != old.preset {
+                return LooksCacheResult::Rejected;
+            }
+            let mut merged = old.clone();
+            // These explicit values have no effect on part membership.
+            merged.extras_mask = looks.extras_mask.or(old.extras_mask);
+            merged.dirt_level = looks.dirt_level.or(old.dirt_level);
+            // Replace only an existing, unambiguous, visible paint/livery slot.
+            // An omitted pair never removes anything, irrespective of completeness.
+            let incoming = looks.canonicalized();
+            for slot in PRIORITY_VEHICLE_LOOK_SLOTS {
+                let mut old_slots = old.parts.iter().enumerate().filter(|(_, pair)| pair.0 == slot);
+                let Some((index, &(_, prior))) = old_slots.next() else { continue };
+                if index >= limit || old_slots.next().is_some() { continue; }
+                let mut new_slots = incoming.parts.iter().filter(|pair| pair.0 == slot);
+                let Some(&(_, item)) = new_slots.next() else { continue };
+                if item == prior || new_slots.next().is_some() || merged.parts.iter().any(|pair| pair.1 == item) {
+                    continue;
+                }
+                merged.parts[index].1 = item;
+            }
+            if merged == *old { return LooksCacheResult::Unchanged; }
+            merged.version = looks.version;
+            return self.cache_looks(owner, merged);
+        }
+        self.cache_looks(owner, looks)
     }
 
     /// Caches a versioned [`VehicleLooks`] baseline or revision from `owner`.
@@ -1309,6 +1357,10 @@ pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
 const VOICE: u8 = 5;
+/// A voice frame sent while the player holds their Radio key: tag 5's layout
+/// under its own tag, client to server only. The server relays it as tag 5.
+/// A server that does not know the tag drops it.
+const VOICE_RADIO: u8 = 8;
 pub const MAX_VOICE: usize = 400;
 pub const LEGACY_VOICE_LEN: usize = 161;
 pub const LEGACY_VOICE_MARKER: u8 = 0x61;
@@ -1322,6 +1374,14 @@ pub fn voice_extension(frame: &[u8]) -> Option<(&[u8], &[u8])> {
     (1..=MAX_OPUS_VOICE).contains(&opus.len()).then_some((&frame[..LEGACY_VOICE_LEN], opus))
 }
 
+/// The Opus packet of a compact voice frame: [`OPUS_VOICE_MARKER`] and the packet, without
+/// the 8 kHz prefix. Only a server sends one, to a game that agreed to
+/// [`crate::world::COMPACT_VOICE`]; it is the tail of a [`voice_extension`] frame.
+pub fn compact_voice(frame: &[u8]) -> Option<&[u8]> {
+    let opus = frame.strip_prefix(&[OPUS_VOICE_MARKER])?;
+    (1..=MAX_OPUS_VOICE).contains(&opus.len()).then_some(opus)
+}
+
 pub fn encode_voice(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     let mut b = vec![VOICE];
     b.extend_from_slice(&from.to_le_bytes());
@@ -1330,9 +1390,28 @@ pub fn encode_voice(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A frame of voice sent while the Radio key is held (see [`VOICE_RADIO`]).
+pub fn encode_voice_radio(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
+    let mut b = encode_voice(from, seq, frame);
+    b[0] = VOICE_RADIO;
+    b
+}
+
+/// `(radio, seq, frame)` of a voice datagram a client sent: `radio` if it was
+/// sent with the Radio key held. What [`decode_voice`] reads is never radio.
+pub fn decode_voice_marked(b: &[u8]) -> Option<(bool, u32, &[u8])> {
+    let radio = *b.first()? == VOICE_RADIO;
+    voice_tagged(b, if radio { VOICE_RADIO } else { VOICE })
+        .map(|(_, seq, frame)| (radio, seq, frame))
+}
+
 /// `(from, seq, frame)` of a voice datagram.
 pub fn decode_voice(b: &[u8]) -> Option<(u32, u32, &[u8])> {
-    if *b.first()? != VOICE || b.len() > 9 + MAX_VOICE {
+    voice_tagged(b, VOICE)
+}
+
+fn voice_tagged(b: &[u8], tag: u8) -> Option<(u32, u32, &[u8])> {
+    if *b.first()? != tag || b.len() > 9 + MAX_VOICE {
         return None;
     }
     let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
@@ -1548,14 +1627,61 @@ pub(crate) async fn write_msg_within<T: Serialize>(send: &mut quinn::SendStream,
 /// bytes for a length.) The channel ends after the stream's end or an error,
 /// which it gives as the last item.
 pub fn reader<T: for<'de> Deserialize<'de> + Send + 'static>(
-    mut recv: quinn::RecvStream,
+    recv: quinn::RecvStream,
+) -> tokio::sync::mpsc::UnboundedReceiver<Result<Option<T>, crate::Error>> {
+    filtered_reader(recv, |_, _| true)
+}
+
+fn within_looks_budget(msg: &ClientMsg, bytes: usize, bits: u32) -> bool {
+    match msg {
+        ClientMsg::VehicleLooks { looks, .. } => bytes <= LOOK_BODY && looks.parts.len() <= parts_limit(bits),
+        _ => true,
+    }
+}
+
+fn filtered_reader<T: for<'de> Deserialize<'de> + Send + 'static>(
+    mut recv: quinn::RecvStream, accept: impl Fn(&T, usize) -> bool + Send + 'static,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Result<Option<T>, crate::Error>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
-            let msg = read_msg::<T>(&mut recv).await;
+            let msg = match read_sized::<T>(&mut recv, MAX_MESSAGE).await {
+                Ok(Some((m, bytes))) if !accept(&m, bytes) => continue,
+                other => other.map(|m| m.map(|(value, _)| value)),
+            };
             let last = !matches!(msg, Ok(Some(_)));
             if tx.send(msg).is_err() || last {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// A reliable reader of a client's messages with bounded decoded read-ahead,
+/// dropping car looks beyond what was agreed (`bits`).
+pub(crate) fn bounded_client_reader(
+    recv: quinn::RecvStream,
+    bits: u32,
+    capacity: usize,
+) -> tokio::sync::mpsc::Receiver<Result<Option<ClientMsg>, crate::Error>> {
+    bounded_filtered_reader(recv, capacity, move |msg, bytes| within_looks_budget(msg, bytes, bits))
+}
+
+fn bounded_filtered_reader<T: for<'de> Deserialize<'de> + Send + 'static>(
+    mut recv: quinn::RecvStream,
+    capacity: usize,
+    accept: impl Fn(&T, usize) -> bool + Send + 'static,
+) -> tokio::sync::mpsc::Receiver<Result<Option<T>, crate::Error>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    tokio::spawn(async move {
+        loop {
+            let msg = match read_sized::<T>(&mut recv, MAX_MESSAGE).await {
+                Ok(Some((m, bytes))) if !accept(&m, bytes) => continue,
+                other => other.map(|m| m.map(|(value, _)| value)),
+            };
+            let last = !matches!(msg, Ok(Some(_)));
+            if tx.send(msg).await.is_err() || last {
                 break;
             }
         }
@@ -1570,6 +1696,13 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream
 
 /// [`read_msg`], of at most `most` bytes.
 pub async fn read_msg_within<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, most: usize) -> Result<Option<T>, crate::Error> {
+    Ok(read_sized::<T>(recv, most).await?.map(|(value, _)| value))
+}
+
+// Keep the actual frame length, including whitespace and ignored fields.
+async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, most: usize)
+    -> Result<Option<(T, usize)>, crate::Error>
+{
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -1582,7 +1715,7 @@ pub async fn read_msg_within<T: for<'de> Deserialize<'de>>(recv: &mut quinn::Rec
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await.map_err(|e| crate::Error::Io(e.to_string()))?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some((serde_json::from_slice(&body)?, len)))
 }
 
 #[cfg(test)]
@@ -1665,6 +1798,23 @@ mod tests {
     }
 
     #[test]
+    fn compact_voice_is_the_tail_of_a_dual_frame() {
+        let mut dual = vec![128; LEGACY_VOICE_LEN];
+        dual[0] = LEGACY_VOICE_MARKER;
+        dual.extend([OPUS_VOICE_MARKER, 50, 60]);
+        let (_, opus) = voice_extension(&dual).unwrap();
+        assert_eq!(compact_voice(&dual[LEGACY_VOICE_LEN..]), Some(opus));
+        assert_eq!(compact_voice(&dual), None, "a dual frame is not compact");
+        assert_eq!(voice_extension(&dual[LEGACY_VOICE_LEN..]), None, "nor the other way");
+        assert_eq!(compact_voice(&[OPUS_VOICE_MARKER]), None, "no packet");
+        let mut long = vec![OPUS_VOICE_MARKER; 2 + MAX_OPUS_VOICE];
+        assert_eq!(compact_voice(&long), None);
+        long.pop();
+        assert_eq!(compact_voice(&long).map(<[u8]>::len), Some(MAX_OPUS_VOICE));
+        assert_eq!(compact_voice(&[]), None);
+    }
+
+    #[test]
     fn radio_round_trips_and_old_decoders_drop_it() {
         let radio = VehicleRadio {
             flags: RADIO_ENABLED | RADIO_HAS_TRACK,
@@ -1692,6 +1842,30 @@ mod tests {
         let mut bad_kind = encode_radio(EntityRef::Player(1), 1, radio);
         bad_kind[1] = 2;
         assert!(decode_radio(&bad_kind).is_none());
+    }
+
+    #[test]
+    fn a_voice_frame_sent_with_the_radio_key_held_has_a_tag_of_its_own() {
+        let frame = [0x61, 128, 7];
+        let (plain, radio) = (encode_voice(0, 9, &frame), encode_voice_radio(0, 9, &frame));
+        // The same layout under another tag.
+        assert_eq!(plain[1..], radio[1..]);
+        assert_ne!(plain[0], radio[0]);
+        assert_eq!(decode_voice_marked(&plain), Some((false, 9, &frame[..])));
+        assert_eq!(decode_voice_marked(&radio), Some((true, 9, &frame[..])));
+        // What the server relays, and what a listener reads, is tag 5 whatever was sent: never the radio tag.
+        assert_eq!(decode_voice(&plain), Some((0, 9, &frame[..])));
+        assert!(decode_voice(&radio).is_none());
+        // A server before the tag drops it cleanly: no datagram decoder it has reads it.
+        assert!(Datagram::decode(&radio).is_none());
+        assert!(decode_pose(&radio).is_none());
+        assert!(decode_object_pose(&radio).is_none());
+        assert!(decode_radio(&radio).is_none());
+        // Bounded as a plain frame is, and truncation is rejected.
+        assert!(decode_voice_marked(&radio[..8]).is_none());
+        assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE + 1])).is_none());
+        assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE])).is_some());
+        assert!(decode_voice_marked(&[]).is_none());
     }
 
     #[test]
@@ -2513,10 +2687,30 @@ mod vehicle_paint_tests {
     }
 
     #[test]
+    fn full_look_wire_and_admission_limits() {
+        use crate::world::LARGE_LOOKS;
+        for (n, expected) in [(64, 1749), (128, 3285), (256, 6357), (512, 12501)] {
+            let u = u32::MAX;
+            let looks = VehicleLooks {
+                version: u, model: u64::MAX, kit: u, preset: u,
+                parts: (0..n).map(|i| (u - i, u - i)).collect(),
+                parts_complete: false, extras_mask: Some(u), dirt_level: Some(u8::MAX),
+            };
+            let msg = ClientMsg::VehicleLooks { object: u, looks };
+            let size = checked_body(&msg, MAX_MESSAGE).unwrap().len();
+            assert_eq!(size, expected);
+            assert_eq!(within_looks_budget(&msg, size, 0), n <= 64);
+            assert_eq!(within_looks_budget(&msg, size, LARGE_LOOKS), n <= 256);
+            assert_eq!(within_looks_budget(&msg, LOOK_BODY, LARGE_LOOKS), n <= 256);
+            assert!(!within_looks_budget(&msg, LOOK_BODY + 1, LARGE_LOOKS));
+        }
+    }
+
+    #[test]
     fn vehicle_looks_revisions_enforce_monotonicity_cap_and_handoff_retention() {
-        // Cap at 64 parts while preserving priority paint/livery slots and marking incomplete.
+        // Cap at the negotiated maximum while preserving priority paint/livery slots and marking incomplete.
         let mut raw = Vec::new();
-        for i in 1..=70u32 {
+        for i in 1..=270u32 {
             raw.push((0x5000 + i, 0x8000 + i));
         }
         raw.push((VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));

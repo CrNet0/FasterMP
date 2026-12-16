@@ -58,7 +58,11 @@ mod controller;
 #[cfg(windows)]
 mod pad_keys;
 mod pad_source;
+mod hid_pad;
+mod gameinput_hold;
 mod focus_release;
+mod launch;
+mod control_actions;
 mod menu;
 mod modeswitch;
 mod net;
@@ -149,6 +153,7 @@ mod game_input;
 mod startup;
 mod update;
 mod vehtrace;
+mod pvplog;
 mod street;
 mod spawn_trace;
 mod walk;
@@ -358,6 +363,10 @@ fn main(m: Mod, provider: *const ()) {
         if let Some(note) = sdl_pad::take_note() {
             ticker.log(&note);
         }
+        gameinput_hold::tick();
+        while let Some(note) = hid_pad::take_note().or_else(gameinput_hold::take_note) {
+            ticker.log(&note);
+        }
         story::tick(&ticker);
         protect_story(&ticker);
         if modeswitch::tick(&ticker) {
@@ -460,6 +469,7 @@ fn main(m: Mod, provider: *const ()) {
         net::away(&unloader);
         net::disconnect_and_clear(&unloader);
         puppets::finish_unload(&unloader);
+        pvplog::stop(&unloader);
         carinput::tick(&unloader);
         drive::tick(&unloader);
         // The DLL has no more ticks for retirement. As with remote replicas,
@@ -702,6 +712,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "killcam" => killer_cam::command(m, &w.collect::<Vec<_>>()),
         "fxtrace" => fx_trace::command(m, &w.collect::<Vec<_>>()),
         "fight" => combat::option(w.next(), w.next()),
+        "pvplog" => pvplog::command(&w.collect::<Vec<_>>()),
         "puppets" => match w.next() {
             Some("on") => {
                 puppets::set_on(m, true);

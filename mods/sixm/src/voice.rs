@@ -1,7 +1,7 @@
 //! Nearby push-to-talk voice on Windows. Device I/O stays off the game thread.
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use larp_mod_api::Mod;
-use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, voice_extension}};
+use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, compact_voice, voice_extension}};
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -202,10 +202,52 @@ const SPEECH: f32 = 0.60;
 const MAX_TX: usize = 60;
 const AUTO: u32 = 1;
 const PUSH: u32 = 2;
+/// The Radio key is held: frames go to the radio channels as well.
+const RADIO: u32 = 4;
+/// The bits of a capture stamp that say how the microphone is open; the epoch is above them.
+const MODE_BITS: u32 = 3;
+const EPOCH_MASK: u32 = u32::MAX >> MODE_BITS;
 
 fn want(key: bool, hot: bool, ui: bool, front: bool, enabled: bool) -> u32 {
     if !front || !enabled { return 0; }
     u32::from(hot) * AUTO | u32::from(key && !ui) * PUSH
+}
+
+/// What the Radio key adds to [`want`]: nothing, or [`PUSH`] and [`RADIO`]. It
+/// opens the microphone only while the key is held (`key`, which only
+/// `keys::radio_held` sets, from the key, mouse button or pad button the
+/// player bound), the window is in front, voice is on, no menu has the key
+/// (`ui`) and the server has said the player is on a radio channel (`armed`).
+/// No script function, event or setting is an input.
+fn radio_mode(key: bool, ui: bool, armed: bool, front: bool, enabled: bool) -> u32 {
+    if key && !ui && armed && front && enabled {
+        PUSH | RADIO
+    } else {
+        0
+    }
+}
+
+/// Whether the microphone starts a new epoch, so that frames taken under the
+/// old one are thrown away: when it closes, when hot mic or the Radio key
+/// changes (a frame is sent marked as radio only if it was taken with the key
+/// held), or when its lease ran out.
+fn new_epoch(mode: u32, was: u32, expired: bool) -> bool {
+    mode == 0 || (mode ^ was) & (AUTO | RADIO) != 0 || expired
+}
+
+fn capture_stamp(epoch: u32, mode: u32) -> u32 {
+    epoch << MODE_BITS | mode
+}
+fn epoch_of(stamp: u32) -> u32 {
+    stamp >> MODE_BITS
+}
+
+/// Set by the server's `sixm:voice:radio`: the player is on a radio channel,
+/// so the Radio key does something. Only arms it; the key still has to be held.
+static RADIO_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_radio_armed(on: bool) {
+    RADIO_ARMED.store(on, Ordering::Release);
 }
 
 #[derive(Default)]
@@ -510,10 +552,15 @@ fn legacy_pcm(frame: &[u8]) -> Pcm {
 struct Decoders(HashMap<u32, (OpusDecoder, Instant, Option<u32>)>);
 
 impl Decoders {
+    /// The audio of an 8 kHz frame, a dual one (8 kHz and Opus), or a compact one (Opus alone,
+    /// from a server that agreed to it). Opus that does not decode falls back to the 8 kHz part
+    /// when the frame has one, and is otherwise lost.
     fn frame(&mut self, id: u32, seq: u32, frame: &[u8], now: Instant) -> Option<Pcm> {
-        if frame.first() != Some(&MARKER) { return None; }
-        if frame.len() == WIRE { self.0.remove(&id); return Some(legacy_pcm(frame)); }
-        let (legacy, packet) = voice_extension(frame)?;
+        let (legacy, packet) = match frame.first() {
+            Some(&MARKER) if frame.len() == WIRE => { self.0.remove(&id); return Some(legacy_pcm(frame)); }
+            Some(&MARKER) => voice_extension(frame).map(|(legacy, packet)| (Some(legacy), packet))?,
+            _ => (None, compact_voice(frame)?),
+        };
         self.0.retain(|_, (_, last, _)| now.saturating_duration_since(*last) < Duration::from_millis(320));
         if !self.0.contains_key(&id) && self.0.len() < MAX_SPEAKERS && let Ok(codec) = OpusDecoder::new(RATE as i32, 1) {
             self.0.insert(id,(codec,now,None));
@@ -530,7 +577,7 @@ impl Decoders {
             }
             let _ = codec.reset_state();
         }
-        Some(legacy_pcm(legacy))
+        legacy.map(legacy_pcm)
     }
 }
 
@@ -752,8 +799,8 @@ impl Audio {
                     gate.load(Ordering::Acquire)
                 } else { 0 };
                 let wanted = permission != 0;
-                if permission >> 2 != epoch || (!wanted && attempted) {
-                    epoch = permission >> 2;
+                if epoch_of(permission) != epoch || (!wanted && attempted) {
+                    epoch = epoch_of(permission);
                     speech = SpeechGate::default();
                     capture_filter = CaptureFilter::default();
                     mic_level = VoiceLevel::default();
@@ -776,7 +823,7 @@ impl Audio {
                     ins.store(0, Ordering::Release);
                 }
                 for (stamp, at, frame) in captured.try_iter().take(8) {
-                    if wanted && stamp >> 2 == epoch && now.saturating_duration_since(at) <= HOLD {
+                    if wanted && epoch_of(stamp) == epoch && now.saturating_duration_since(at) <= HOLD {
                         let mut pcm = capture_filter.process(frame, NOISE_SUPPRESSION.load(Ordering::Relaxed), MIC_GAIN.load(Ordering::Relaxed), stamp & AUTO != 0);
                         mic_level.frame(&mut pcm);
                         speech.feed(at, pcm, capture_filter.speech, stamp, |time, samples| {
@@ -905,7 +952,21 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
     }
     let hot = HOT.load(Ordering::Acquire);
     let visible = indicator(front, hot, m);
-    let mode = want(key, visible, with_ui, front, ENABLED.load(Ordering::Acquire));
+    static RADIO_KEY: AtomicBool = AtomicBool::new(false);
+    let radio_key = crate::keys::radio_held(m, RADIO_KEY.load(Ordering::Relaxed));
+    RADIO_KEY.store(radio_key, Ordering::Relaxed);
+    static RADIO_WITH_UI: AtomicBool = AtomicBool::new(false);
+    let radio_with_ui = still_the_uis(radio_key, ui, RADIO_WITH_UI.load(Ordering::Relaxed));
+    RADIO_WITH_UI.store(radio_with_ui, Ordering::Relaxed);
+    let enabled = ENABLED.load(Ordering::Acquire);
+    let mode = want(key, visible, with_ui, front, enabled)
+        | radio_mode(
+            radio_key,
+            radio_with_ui,
+            RADIO_ARMED.load(Ordering::Acquire) && c.radio_voice(),
+            front,
+            enabled,
+        );
     let want = mode != 0;
     if let Some(d) = counts.as_deref_mut() {
         d.key += u32::from(key);
@@ -932,13 +993,20 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
     }
     a.warned = true;
     if let Ok(mut lease) = a.lease.lock() {
-        if mode == 0 || (mode ^ a.mode) & AUTO != 0 || lease.is_none_or(|until| now > until) {
-            a.epoch = (a.epoch + 1) & 0x3fff_ffff;
+        if new_epoch(mode, a.mode, lease.is_none_or(|until| now > until)) {
+            a.epoch = (a.epoch + 1) & EPOCH_MASK;
             a.last_tx = None;
         }
         a.mode = mode;
         *lease = want.then_some(now + HOLD);
-        a.capture.store(if want { a.epoch << 2 | mode } else { 0 }, Ordering::Release);
+        a.capture.store(
+            if want {
+                capture_stamp(a.epoch, mode)
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
     } else {
         a.capture.store(0, Ordering::Release);
         return 0;
@@ -952,7 +1020,12 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
                 d.tx += 1;
                 d.signal += u32::from(frame[1..WIRE].iter().any(|x| x.abs_diff(128) > 10));
             }
-            c.send_voice(SEQ.fetch_add(1, Ordering::Relaxed), frame);
+            // The epoch changes with the Radio key, so every frame of this one was taken as `a.mode` says.
+            if a.mode & RADIO != 0 {
+                c.send_voice_radio(SEQ.fetch_add(1, Ordering::Relaxed), frame);
+            } else {
+                c.send_voice(SEQ.fetch_add(1, Ordering::Relaxed), frame);
+            }
             *SENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         }
     }
@@ -1031,6 +1104,126 @@ mod tests {
             assert_eq!(mode & AUTO != 0, b(1) && b(3) && b(4));
             assert_eq!(mode & PUSH != 0, b(0) && !b(2) && b(3) && b(4));
         }
+    }
+
+    /// The hard rule: the microphone opens for the radio only while the
+    /// player holds the key they bound to it. `radio_mode` has no input that
+    /// is not the key, the window, the setting or the server's word that the
+    /// key is live (and the server's word alone can only arm it); nothing
+    /// else sets the bit, and `want` never does.
+    #[test]
+    fn the_radio_bit_comes_only_from_the_key_held() {
+        for bits in 0..32 {
+            let b = |n: i32| bits & (1 << n) != 0;
+            let (key, ui, armed, front, enabled) = (b(0), b(1), b(2), b(3), b(4));
+            let mode = radio_mode(key, ui, armed, front, enabled);
+            let open = key && !ui && armed && front && enabled;
+            assert_eq!(mode, if open { PUSH | RADIO } else { 0 }, "{bits:05b}");
+            if !key {
+                assert_eq!(
+                    mode & RADIO,
+                    0,
+                    "armed or not, in front or not: no key, no radio"
+                );
+            }
+            if !armed {
+                // A server that never said the player is on a radio channel (an old one, say): the key does nothing.
+                assert_eq!(mode, 0);
+            }
+            // Hot mic, the talk key and everything else `want` weighs cannot open the radio.
+            assert_eq!(want(b(0), b(1), b(2), b(3), b(4)) & !(AUTO | PUSH), 0);
+        }
+    }
+
+    #[test]
+    fn a_radio_key_held_over_a_menu_has_to_be_pressed_again() {
+        let (mut was, mut opened) = (false, Vec::new());
+        for (key, ui) in [
+            (true, false),
+            (true, true),
+            (true, false),
+            (true, false),
+            (false, false),
+            (true, false),
+        ] {
+            was = still_the_uis(key, ui, was);
+            opened.push(radio_mode(key, was, true, true, true) != 0);
+        }
+        assert_eq!(opened, [true, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_frame_is_never_marked_as_the_other_mode() {
+        // A new epoch, so frames taken before are thrown away, when the Radio key goes down or up
+        // (also with hot mic on, or the talk key held), and not when only the talk key does.
+        let (hot, push, radio) = (AUTO, PUSH, PUSH | RADIO);
+        for (was, mode) in [
+            (0, radio),
+            (push, radio),
+            (hot, hot | radio),
+            (radio, push),
+            (hot | radio, hot | push),
+            (radio, 0),
+        ] {
+            assert!(new_epoch(mode, was, false), "{was:03b} -> {mode:03b}");
+        }
+        for (was, mode) in [
+            (push, push),
+            (radio, radio),
+            (hot, hot | push),
+            (hot | push, hot),
+            (hot | radio, hot | radio),
+        ] {
+            assert!(!new_epoch(mode, was, false), "{was:03b} -> {mode:03b}");
+        }
+        assert!(new_epoch(push, push, true), "a lease that ran out");
+        // The epoch is what a captured frame carries, above the mode it was taken in.
+        for mode in [AUTO, PUSH, RADIO, AUTO | PUSH | RADIO] {
+            assert!(mode < 1 << MODE_BITS);
+            for epoch in [0, 1, 12345, EPOCH_MASK] {
+                let stamp = capture_stamp(epoch, mode);
+                assert_eq!(
+                    (epoch_of(stamp), stamp & (AUTO | PUSH | RADIO)),
+                    (epoch, mode)
+                );
+            }
+        }
+        // So a frame stamped before the key went down is not one of the epoch after.
+        assert_ne!(
+            epoch_of(capture_stamp(7, hot)),
+            epoch_of(capture_stamp(8, hot | radio))
+        );
+        assert_eq!(
+            capture_stamp(EPOCH_MASK, AUTO | PUSH | RADIO),
+            u32::MAX,
+            "the epoch fills the stamp above the mode"
+        );
+    }
+
+    #[test]
+    fn nothing_taken_before_the_radio_key_is_sent_as_radio() {
+        // Under hot mic the gate keeps up to 5 quiet frames to send ahead of speech. The key
+        // starts a new epoch, which starts a new gate; and in a radio epoch the gate holds nothing back.
+        let start = Instant::now();
+        let mut gate = SpeechGate::default();
+        let mut sent = Vec::new();
+        for i in 0..8 {
+            gate.feed(
+                start + Duration::from_millis(i * 20),
+                [0.5; SAMPLES],
+                0.05,
+                PUSH | RADIO | AUTO,
+                |at, _| sent.push(at),
+            );
+        }
+        assert_eq!(
+            sent,
+            (0..8)
+                .map(|i| start + Duration::from_millis(i * 20))
+                .collect::<Vec<_>>(),
+            "each frame goes when taken"
+        );
+        assert!(gate.pending.is_empty(), "none kept to send later");
     }
 
     #[test]
@@ -1217,6 +1410,40 @@ mod tests {
         assert!(decoded.iter().any(|x| x.abs()>0.05));
         assert!(decoder.0[&1].2 == Some(5));
     }
+
+    #[test]
+    fn compact_frames_decode_and_a_bad_one_is_only_lost() {
+        let mut codec=OpusEncoder::new(RATE as i32,1,Application::Voip).unwrap();
+        codec.bitrate_bps=24_000;
+        let pcm:Pcm=std::array::from_fn(|i| 0.1*(i as f32*0.23).sin());
+        let (mut dual, mut compact)=(Decoders::default(), Decoders::default());
+        let now=Instant::now();
+        for seq in 1..6 {
+            let frame=encode_frame(&pcm,Some(&mut codec));
+            // What a server sends a game that agreed to compact voice: the same Opus.
+            let tail=&frame[WIRE..];
+            assert!(tail.len() < 100 && compact_voice(tail).is_some());
+            assert_eq!(compact.frame(1,seq,tail,now), dual.frame(1,seq,&frame,now));
+        }
+        assert!(compact.frame(1,5,&[OPUS_VOICE_MARKER,1],now).is_none(), "a repeat");
+        // Opus that does not decode (code 3 with no frame count) has no 8 kHz part to fall back on.
+        assert!(compact.frame(1,6,&[OPUS_VOICE_MARKER,0x03],now).is_none());
+        assert!(compact.frame(2,1,&[OPUS_VOICE_MARKER,0x03],now).is_none(), "nor from a new talker");
+        let mut bad=vec![MARKER; WIRE];
+        bad.extend([OPUS_VOICE_MARKER,0x03]);
+        assert!(dual.frame(1,6,&bad,now).is_some(), "a dual frame still has its 8 kHz part");
+        // No decoder left for a ninth talker: a compact frame is lost, a dual one is heard.
+        for id in 10..10+MAX_SPEAKERS as u32 { let _ = compact.frame(id,1,&frame_of(&mut codec,&pcm)[WIRE..],now); }
+        assert_eq!(compact.0.len(), MAX_SPEAKERS);
+        assert!(compact.frame(99,1,&frame_of(&mut codec,&pcm)[WIRE..],now).is_none());
+        assert!(compact.frame(99,1,&frame_of(&mut codec,&pcm),now).is_some());
+        // Neither marker, nor a bare marker: nothing.
+        assert!(compact.frame(1,7,&[0x63,1,2],now).is_none());
+        assert!(compact.frame(1,7,&[OPUS_VOICE_MARKER],now).is_none());
+        assert!(compact.frame(1,7,&[],now).is_none());
+    }
+
+    fn frame_of(codec: &mut OpusEncoder, pcm: &Pcm) -> Vec<u8> { encode_frame(pcm, Some(codec)) }
 
     #[test]
     fn receiver_levels_quiet_remote_voice_before_playback() {

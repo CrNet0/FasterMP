@@ -13,6 +13,79 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn player_queue_budget_is_bounded_and_released() {
+    let (budget, _) = PlayerQueueBudget::new();
+    assert!(budget.reserve(0, usize::MAX).is_none());
+    let permits: Vec<_> = (0..15).map(|id| budget.reserve(id, PLAYER_SHARE).unwrap()).collect();
+    assert!(budget.reserve(17, FIRST_ITEM + 1).is_none());
+    let first: Vec<_> = (100..356).map(|id| budget.reserve(id, FIRST_ITEM).unwrap()).collect();
+    assert_eq!(budget.charges().total, PLAYER_QUEUE_BYTES);
+    assert!(budget.reserve(17, 1).is_none());
+    drop(first);
+    drop(permits);
+    assert_eq!(budget.charges().total, 0);
+    assert!(budget.charges().players.is_empty());
+    assert!(budget.reserve(17, 1).is_some());
+}
+
+#[test]
+fn one_players_full_queue_still_serves_another() {
+    let (player_queue, warnings) = PlayerQueueBudget::new();
+    let (tx, rx) = mpsc::channel();
+    let scripts = ToThread { tx, player_queue };
+    let name = "chat:message";
+    let args = vec![json!("hello")];
+    let charge = event_queue_bytes(name, &args);
+    let held = scripts.player_queue.reserve(1, PLAYER_SHARE - charge).unwrap();
+    scripts.event(1, name.into(), args.clone());
+    scripts.session_command(1, 1, "first".into());
+    scripts.session_command(1, 2, "reconnect".into());
+    scripts.event(2, name.into(), args);
+    scripts.session_command(2, 3, "normal".into());
+    assert_eq!(warnings.try_iter().collect::<Vec<_>>(), [1]);
+    assert!(matches!(rx.try_recv(), Ok(In::Event { from: 1, .. })));
+    assert!(matches!(rx.try_recv(), Ok(In::Event { from: 2, .. })));
+    assert!(matches!(rx.try_recv(), Ok(In::Command { from: 2, .. })));
+    assert!(rx.try_recv().is_err());
+    drop(held);
+    assert_eq!(scripts.player_queue.charges().total, 0);
+    drop(rx);
+    scripts.session_command(2, 3, "closed".into());
+    assert_eq!(scripts.player_queue.charges().total, 0);
+}
+
+#[test]
+fn retired_guest_work_stays_charged_until_dropped() {
+    let (budget, _) = PlayerQueueBudget::new();
+    let mut held = Vec::new();
+    for id in 0..7 {
+        budget.charges().guests.insert(id);
+        held.push(budget.reserve(id, PLAYER_SHARE).unwrap());
+        budget.charges().guests.remove(&id);
+    }
+    budget.charges().guests.insert(8);
+    held.push(budget.reserve(8, PLAYER_SHARE / 2).unwrap());
+    budget.charges().guests.insert(9);
+    assert!(budget.reserve(9, FIRST_ITEM + 1).is_none());
+    assert!(budget.reserve(9, 1).is_some());
+    assert!(budget.reserve(10, 1).is_some());
+    drop(held);
+    assert!(budget.reserve(9, 1).is_some());
+}
+
+#[test]
+fn unknown_event_logs_are_escaped_and_sampled() {
+    assert_eq!(log_event_name("forged\nline"), "\"forged\\nline\"");
+    let now = Instant::now();
+    let mut sample = UnknownEventLog::new(now);
+    for _ in 0..UNKNOWN_EVENT_LOG_BURST {
+        assert_eq!(sample.sample(now), (true, None));
+    }
+    assert_eq!(sample.sample(now), (false, None));
+    assert_eq!(sample.sample(now + UNKNOWN_EVENT_LOG_WINDOW), (true, Some(1)));
+}
+
 fn shipped() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
 }
@@ -49,7 +122,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.4: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.5: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -132,7 +205,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.4: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.5: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -209,7 +282,7 @@ fn another_resource_joins_players_to_voice_channels() {
 
     // A player's client cannot put itself on a channel: only scripts' `emit` reaches the handler.
     far.emit("voice:join", vec![json!(id(&far)), json!(1)]);
-    until("the event is dropped", || log.lock().unwrap().iter().any(|l| l.contains("sent event `voice:join`")));
+    until("the event is dropped", || log.lock().unwrap().iter().any(|l| l.contains("sent event \"voice:join\"")));
     talker.command("tune 1");
     heard_by_near(1);
     assert!(far.take_voice().is_empty(), "the client's own join did nothing");
@@ -237,6 +310,184 @@ fn another_resource_joins_players_to_voice_channels() {
     heard_by_near(5);
     assert!(far.take_voice().is_empty(), "the restart cleared the channel");
     drop((talker, far, near));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `voice:join` takes a third word: with none it is what it was ("talk"), a
+/// radio member's plain frames stay near and its radio frames reach the
+/// channel, a word that is not one joins no one, and the player is told when
+/// the Radio key is live. A player's client cannot join itself.
+#[test]
+fn voice_join_takes_a_word_for_how_they_are_on_the_channel() {
+    let root = std::env::temp_dir().join(format!("sixm-voice-words-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
+    std::fs::create_dir_all(root.join("radio")).unwrap();
+    for file in [
+        "resource.toml",
+        "server.luau",
+        "client.luau",
+        "ui/index.html",
+        "ui/voicemap.css",
+        "ui/voicemap.js",
+        "ui/voicelist.css",
+        "ui/voicelist.js",
+    ] {
+        std::fs::copy(
+            shipped().join("voice").join(file),
+            root.join("voice").join(file),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("radio/resource.toml"),
+        "server_scripts = [\"server.luau\"]\n",
+    )
+    .unwrap();
+    let script = "register_command(\"tune\", function(src, args) emit(\"voice:join\", src, tonumber(args[1]), args[2]) end)\n";
+    std::fs::write(root.join("radio/server.luau"), script).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_players: 8,
+        ..Default::default()
+    };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let host = Resources::start(&server, root.clone(), Admins::default(), |_| {});
+    let join = |name: &str, x: f32| {
+        let c = Client::connect(
+            &server.addr.to_string(),
+            name,
+            Identity::generate().unwrap(),
+        )
+        .unwrap();
+        until("joined", || c.view().id.is_some());
+        c.send_state(PlayerState {
+            seq: 1,
+            pos: [x, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        c
+    };
+    let (talker, far, near, beside) = (
+        join("talker", 0.0),
+        join("far", 100.0),
+        join("near", 5.0),
+        join("beside far", 105.0),
+    );
+    let handle = server.handle();
+    let id = |c: &Client| c.view().id.unwrap();
+    until("positions", || {
+        [&talker, &far, &near, &beside]
+            .iter()
+            .all(|c| handle.player(id(c)).is_some_and(|p| p.1.is_some()))
+    });
+    // Waits for `near`, always in range of the talker, to hear frame `seq`: the server has routed it by then.
+    let near_hears = |seq: u32| {
+        until("near hears", || {
+            near.take_voice().iter().any(|v| v.1 == seq)
+        })
+    };
+    // What the server has told `c` about its radio since the last call.
+    let told = |c: &Client| {
+        c.events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Script { name, args } if name == "sixm:voice:radio" => args[0].as_bool(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A player's client cannot put itself on a channel with a word, and a word that is not one joins no one.
+    far.emit(
+        "voice:join",
+        vec![json!(id(&far)), json!(1), json!("radio")],
+    );
+    far.command("tune 1 shout");
+    talker.command("tune 1 radio");
+    let mut said = Vec::new();
+    until("talker is told", || {
+        said.extend(told(&talker));
+        !said.is_empty()
+    });
+    assert_eq!(said, [true]);
+    talker.send_voice_radio(1, vec![0x61, 128]);
+    near_hears(1);
+    assert!(
+        far.take_voice().is_empty(),
+        "neither the client's own join nor an unknown word joined it"
+    );
+    assert!(told(&far).is_empty());
+
+    // On as a radio member: a radio frame reaches it, a plain frame from a radio member does not.
+    far.command("tune 1 radio");
+    let mut said = Vec::new();
+    until("far is told", || {
+        said.extend(told(&far));
+        !said.is_empty()
+    });
+    assert_eq!(said, [true]);
+    talker.send_voice(2, vec![0x61, 128]);
+    near_hears(2);
+    assert!(
+        far.take_voice().is_empty(),
+        "a plain frame from a radio member stays near"
+    );
+    until("far hears the radio frame", || {
+        talker.send_voice_radio(3, vec![0x61, 128]);
+        std::thread::sleep(Duration::from_millis(20));
+        !far.view().voice.is_empty()
+    });
+    far.take_voice();
+
+    // No word is what it was before there were words: a talk member's plain frames reach the channel.
+    talker.command("tune 1");
+    until("far hears a plain frame", || {
+        talker.send_voice(4, vec![0x61, 128]);
+        std::thread::sleep(Duration::from_millis(20));
+        !far.view().voice.is_empty()
+    });
+    // A listener hears and is not heard; its radio is not live.
+    far.command("tune 1 listen");
+    let mut said = Vec::new();
+    until("far is told it has none", || {
+        said.extend(told(&far));
+        !said.is_empty()
+    });
+    assert_eq!(said, [false]);
+    far.take_voice();
+    // The frame with the key held is dropped, a listener having no radio: beside hears the others.
+    far.send_voice(5, vec![0x61, 128]);
+    far.send_voice_radio(6, vec![0x61, 128]);
+    far.send_voice(7, vec![0x61, 128]);
+    let mut beside_heard = Vec::new();
+    until("beside hears", || {
+        beside_heard.extend(beside.take_voice().iter().map(|v| v.1));
+        beside_heard.contains(&7)
+    });
+    assert_eq!(beside_heard, [5, 7]);
+    assert!(
+        talker.take_voice().is_empty(),
+        "a listener reaches no one far"
+    );
+
+    // Stopping voice tells a radio member its key is not live.
+    far.command("tune 1 radio");
+    let mut said = Vec::new();
+    until("far is told again", || {
+        said.extend(told(&far));
+        !said.is_empty()
+    });
+    assert_eq!(said, [true]);
+    assert!(host.console("restart voice").contains("restarted"));
+    let mut said = Vec::new();
+    until("far is told it has none", || {
+        said.extend(told(&far));
+        !said.is_empty()
+    });
+    assert_eq!(said, [false]);
+    drop((talker, far, near, beside));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1655,7 +1906,7 @@ fn a_resource_sets_a_cars_looks_and_reads_them_back() {
             elseif how == "empty" then looks = {}
             elseif how == "many" then
                 looks.parts = {}
-                for i = 1, 65 do looks.parts[i] = { string.format("%x", i), string.format("%x", i) } end
+                for i = 1, 257 do looks.parts[i] = { string.format("%x", i), string.format("%x", i) } end
             end
             print("paint", set_car_looks(tonumber(args[1]), looks))
         end)
@@ -1832,6 +2083,146 @@ fn resources_hear_deaths_and_respawns() {
         assert_eq!(next("graves:back"), Some(json!({"id": ib, "name": "bob"})), "killer {who:?}");
     }
     drop((a, b, server));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Resources call each other's functions through the server: what a
+/// resource provides is reachable once it has started well, and not after it
+/// stops, restarts badly-or-well, or when its start failed.
+#[test]
+fn resources_call_each_other_while_they_run() {
+    let root = std::env::temp_dir().join(format!("sixm-calls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, manifest: &str, file: &str, script: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(manifest),
+            if manifest == "resource.toml" {
+                format!("server_scripts = [\"{file}\"]\n")
+            } else {
+                "fx_version 'cerulean'\ngame 'gta5'\nserver_scripts { 'g.lua' }".into()
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join(file), script).unwrap();
+    };
+    write(
+        "bank",
+        "resource.toml",
+        "s.luau",
+        "provide('balance', function(who) return 40, who end)\non('resource_stopping', function() print('stopping:', call('shop', 'peek')) end)",
+    );
+    write(
+        "garage",
+        "fxmanifest.lua",
+        "g.lua",
+        "exports('count', function(n) return n + 1 end)",
+    );
+    write(
+        "shop",
+        "resource.toml",
+        "s.luau",
+        r#"
+        local function ask(name, res, fn, arg)
+            register_command(name, function()
+                local a, b = call(res, fn, arg)
+                print(name .. ":", a, b)
+            end)
+        end
+        ask("ask", "bank", "balance", "ann")
+        ask("askgarage", "garage", "count", 4)
+        ask("asklate", "late", "hi")
+        -- What a stopping resource sees of itself from another: it is not there to be called.
+        provide("peek", function() local _, why = call("bank", "balance") return why or "answered" end)
+    "#,
+    );
+    write(
+        "late",
+        "resource.toml",
+        "s.luau",
+        "provide('hi', function() return 1 end)\nerror('not today')",
+    );
+    std::fs::write(
+        root.join("late/resource.toml"),
+        "autostart = false\nserver_scripts = [\"s.luau\"]\n",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_players: 4,
+        ..Default::default()
+    };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+        l.lock().unwrap().push(line)
+    });
+    let ask = |command: &str| -> String {
+        lines.lock().unwrap().clear();
+        r.console(command);
+        lines.lock().unwrap().join("\n")
+    };
+    // They start in name order: when the last has, all have.
+    until("the resources start", || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("shop ") && l.contains("started"))
+    });
+
+    // A native resource and a FiveM one are both reachable.
+    assert!(
+        ask("ask").contains("ask: 40 ann"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    assert!(
+        ask("askgarage").contains("askgarage: 5 nil"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    // A resource whose start failed was never reachable, though it provided before it failed.
+    assert!(r.console("start late").contains("late not started"));
+    assert!(
+        ask("asklate").contains("asklate: nil late is not running"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    // Stopped: not reachable. Started again: reachable.
+    assert!(
+        ask("stop bank").contains("stopping: bank is not running"),
+        "not called, not even while it stops: {:?}",
+        lines.lock().unwrap()
+    );
+    assert!(
+        ask("ask").contains("ask: nil bank is not running"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    r.console("start bank");
+    assert!(ask("ask").contains("ask: 40 ann"));
+    // A restart is the new code, at once.
+    std::fs::write(
+        root.join("bank/s.luau"),
+        "provide('balance', function(who) return 41, who end)",
+    )
+    .unwrap();
+    assert!(r.console("restart bank").contains("restarted"));
+    assert!(ask("ask").contains("ask: 41 ann"));
+    // A restart that fails leaves the one that runs.
+    std::fs::write(root.join("bank/s.luau"), "this is not a script").unwrap();
+    assert!(r.console("restart bank").contains("not started"));
+    assert!(
+        ask("ask").contains("ask: 41 ann"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    drop((r, server));
     let _ = std::fs::remove_dir_all(root);
 }
 
