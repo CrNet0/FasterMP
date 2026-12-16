@@ -175,10 +175,10 @@ fn run(n: usize, seconds: u32, spread: bool, talkers: usize, frames: &[Vec<u8>])
             |_| {},
         ))
         .unwrap();
+    // METER_DUAL_VOICE: games from before compact voice, sent each frame whole.
+    let connect = if std::env::var_os("METER_DUAL_VOICE").is_some() { Client::connect_without_compact_voice } else { Client::connect };
     let clients: Vec<_> = (0..n)
-        .map(|i| {
-            Client::connect(&server.addr.to_string(), &format!("meter{i}"), Identity::generate().unwrap()).unwrap()
-        })
+        .map(|i| connect(&server.addr.to_string(), &format!("meter{i}"), Identity::generate().unwrap()).unwrap())
         .collect();
     wait(|| {
         clients.iter().all(|c| {
@@ -463,9 +463,14 @@ fn crowd_meter() {
         }
         return;
     }
-    for (n, spread) in [(10, false), (20, false), (40, false), (30, true)] {
+    // METER_ONLY=10,20,30: those crowds packed together, and no spread case.
+    let only: Option<Vec<usize>> = std::env::var("METER_ONLY").ok()
+        .map(|s| s.split(',').map(|n| n.trim().parse().unwrap()).collect());
+    for (n, spread) in [(10, false), (20, false), (30, false), (40, false), (30, true)] {
+        if only.as_ref().is_some_and(|o| spread || !o.contains(&n)) { continue }
         for talkers in [0, 3, 8] {
-            run(n, seconds, spread, talkers, &frames);
+            // The target case ran first.
+            if (n, spread, talkers) != (30, false, 3) { run(n, seconds, spread, talkers, &frames); }
         }
     }
 }

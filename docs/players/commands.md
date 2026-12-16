@@ -133,6 +133,7 @@ commands you don't understand.
 | `boats` | none | Show boat diagnostics. |
 | `fight` | `falls on`, `falls off`, `react on`, `react off`, `pair on` or `pair off` | `falls`: whether a blow from another player can knock you over (on at first). The others are for tests: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
+| `pvplog` | `[on/off]` | For developers: a log of how other players' movement, shots and blows arrive and are shown on your screen, next to your own, for work on how fights look. `on` starts it and keeps it on over restarts; `off` stops it; without a word it says whether it is on. It writes `sixm-pvp-<time>.txt` in `%LOCALAPPDATA%\larp\logs` on your computer and sends nothing: positions, weapons and health of you and of the players your game is sent, by player number: no names and no chat. `python tools/pvplog.py <file>` sums one up. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
 | `outfit` | `[numeric-player-id]` | Inspect clothing data, not change clothes. |
@@ -230,9 +231,9 @@ admin) calls it off.
 
 1. `/race new airport` starts a race called airport (up to 24 letters, digits, - or _).
 2. `/race cp` where you stand sets the start line. Drive the route and `/race cp` at each checkpoint
-   (at least 20 m apart, up to 63). E does the same as `/race cp` (so does D-pad left on an Xbox pad;
-   SixM cannot read a PlayStation pad yet), so you can mark the route without stopping; a panel on the
-   right shows the race and its checkpoints so far.
+   (at least 20 m apart, up to 63). E does the same as `/race cp` (so does D-pad left on a controller),
+   so you can mark the route without stopping; a panel on the right shows the race and its checkpoints
+   so far.
    `/race undo` takes the last one back; `/race cp x y z` places one by coordinates.
 3. `/race car tulip` (or a model hash), `/race time 21:30` and `/race weather rain` set the car, time
    and weather. The defaults are the tulip, 12:00 and clear. Weathers: sunny, clear, clouds, overcast,

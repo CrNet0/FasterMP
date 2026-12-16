@@ -11,8 +11,8 @@
 //! seconds and, with `--walk`, sends a state 20 times a second walking a
 //! circle around `--at x,y,z`. With `--path <csv>` it plays a recorded path
 //! instead, over and over: what `mod sixm record <name>` writes in the
-//! game (lines `ms,x,y,z,heading,speed,flags,vehicle[,pitch,roll,seat[,vx,vy,vz]]`, ms
-//! since the start). `--seat N` plays a vehicle path from passenger seat N
+//! game (lines `ms,x,y,z,heading,speed,flags,vehicle[,pitch,roll,seat[,vx,vy,vz[,aimx,aimy,aimz,weapon]]]`, ms
+//! since the start; `tools/pvplog.py --path` writes one from a fight log, with the aim and the weapon). `--seat N` plays a vehicle path from passenger seat N
 //! (a second bot on the same path as a driver gives a car with a
 //! passenger); `--jump-every S` jumps every S seconds and `--crouch-every S`
 //! crouches for S seconds out of every 2S, to test those on one machine.
@@ -132,6 +132,9 @@ struct Args {
     /// Send a still player's poses and states 20 times a second, as before, not 4-5.
     #[arg(long)]
     no_idle_heartbeat: bool,
+    /// Send every wideband game each voice frame whole (8 kHz and Opus), as servers before compact voice did.
+    #[arg(long)]
+    no_compact_voice: bool,
     /// Free roam traffic cap, from 0 to 1.
     #[arg(long, default_value = "0.6")]
     traffic: larp_net::proto::Density,
@@ -527,7 +530,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_idle_heartbeat), character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -962,7 +965,7 @@ fn serve(
     (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
     own_peds: bool,
     held: bool,
-    (wanted, idle): (bool, bool),
+    (wanted, compact_voice, idle): (bool, bool, bool),
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
@@ -986,7 +989,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, idle, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -1500,6 +1503,9 @@ fn read_path(file: &str) -> Result<Vec<PathPoint>, String> {
             // Paths recorded before seats were: in a vehicle, the driver.
             seat: opt(10).map_or(if in_vehicle { -1 } else { larp_net::NO_SEAT }, |v| v as i8),
             velocity: [opt(11).unwrap_or(0.0), opt(12).unwrap_or(0.0), opt(13).unwrap_or(0.0)],
+            // What `tools/pvplog.py --path` adds: where they aimed, and the weapon.
+            aim: [opt(14).unwrap_or(0.0), opt(15).unwrap_or(0.0), opt(16).unwrap_or(0.0)],
+            weapon: f.get(17).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
             ..PlayerState::default()
         };
         recorded_velocity &= f.len() >= 14;

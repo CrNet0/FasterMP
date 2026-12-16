@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 
 use crate::feed::{Feed, Thing};
 use crate::identity;
-use crate::idle::{Go, Idle};
 use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
+use crate::idle::{Go, Idle};
 use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, write_msg};
 use crate::{Error, tls};
 
@@ -112,6 +112,10 @@ pub struct ServerOptions {
     /// ([`crate::idle`]; `idle_heartbeat` in server.toml, on by default).
     /// Off: every one goes, as before.
     pub idle: bool,
+    /// Opus-only voice for the games that agree to it (`compact_voice` in server.toml, on by
+    /// default). Off: the welcome leaves out [`crate::world::COMPACT_VOICE`], and every
+    /// wideband game gets each voice frame whole, as from a server from before it.
+    pub compact_voice: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -198,7 +202,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, idle: true, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
     }
 }
 
@@ -400,6 +404,57 @@ fn take_talker_slot(heard: &mut Vec<(u32, Instant, f32)>, id: u32, far: f32, now
     true
 }
 
+/// Which part of a talker's voice frame a listener gets. Games send both parts in one frame
+/// (an 8 kHz prefix and Opus, [`crate::proto::voice_extension`]); the server splits it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VoiceForm {
+    /// The 8 kHz prefix: a game that did not say it decodes Opus.
+    Legacy,
+    /// Both, as sent: a wideband game from before [`crate::world::COMPACT_VOICE`].
+    Dual,
+    /// The Opus part only ([`crate::proto::compact_voice`]).
+    Compact,
+}
+
+impl VoiceForm {
+    fn of(wideband: bool, bits: u32) -> Self {
+        match (wideband, bits & crate::world::COMPACT_VOICE != 0) {
+            (false, _) => VoiceForm::Legacy,
+            (true, false) => VoiceForm::Dual,
+            (true, true) => VoiceForm::Compact,
+        }
+    }
+}
+
+/// A frame from a game, looked at once, in each [`VoiceForm`] (by its index). Only a whole
+/// dual frame is split; any other goes to everyone as it came, as before there were forms.
+fn voice_forms(frame: &[u8]) -> [&[u8]; 3] {
+    match crate::proto::voice_extension(frame) {
+        Some((prefix, _)) => [prefix, frame, &frame[crate::proto::LEGACY_VOICE_LEN..]],
+        None => [frame; 3],
+    }
+}
+
+#[test]
+fn each_listener_gets_the_voice_it_decodes() {
+    use crate::{proto::*, world::COMPACT_VOICE};
+    assert_eq!(VoiceForm::of(false, COMPACT_VOICE), VoiceForm::Legacy, "no Opus, whatever the bits");
+    assert_eq!(VoiceForm::of(true, 0), VoiceForm::Dual, "an older wideband game");
+    assert_eq!(VoiceForm::of(true, COMPACT_VOICE), VoiceForm::Compact);
+    let mut dual = vec![128; LEGACY_VOICE_LEN];
+    dual[0] = LEGACY_VOICE_MARKER;
+    dual.extend([OPUS_VOICE_MARKER, 50, 60]);
+    let [legacy, whole, compact] = voice_forms(&dual);
+    assert_eq!(legacy, &dual[..LEGACY_VOICE_LEN]);
+    assert_eq!(whole, &dual[..]);
+    assert_eq!(compact, &[OPUS_VOICE_MARKER, 50, 60]);
+    assert_eq!(compact_voice(compact), Some(&[50, 60][..]));
+    // An 8 kHz frame alone, or one this build does not know, is not split.
+    for frame in [&dual[..LEGACY_VOICE_LEN], &[1, 2, 3][..], &dual[..LEGACY_VOICE_LEN + 1]] {
+        assert_eq!(voice_forms(frame), [frame; 3]);
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct ObjectWindow {
     // All pairs are [ped, vehicle]. Fixed cardinality, no per-peer state.
@@ -493,6 +548,8 @@ struct Hub {
     wanted: bool,
     /// [`ServerOptions::idle`].
     idle: bool,
+    /// [`ServerOptions::compact_voice`].
+    compact_voice: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -797,7 +854,7 @@ impl Hub {
     /// range or on one of its voice channels, each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, Outbox, bool)> {
+    fn listeners(&mut self, id: u32, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -821,7 +878,7 @@ impl Hub {
                 continue;
             }
             if take_talker_slot(&mut p.voice_heard, id, far, now) {
-                out.push((p.conn.clone(), p.out.clone(), p.voice_wideband));
+                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits)));
             }
         }
         out
@@ -1587,6 +1644,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         held: options.held,
         wanted: options.wanted,
         idle: options.idle,
+        compact_voice: options.compact_voice,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -2616,7 +2674,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
-        let bits = welcome_bits(mod_v1, h.wanted);
+        let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
@@ -2742,6 +2800,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             log(format!("Fluxer account accepted: {}", account.id));
         }
     }
+    let mut welcome = welcome;
+    let negotiated = match &welcome {
+        ServerMsg::Welcome { mod_v1, .. } => mod_v1.unwrap_or(0),
+        _ => unreachable!(),
+    };
+    project_looks(&mut welcome, negotiated);
     let sent = write_msg(&mut send, &welcome).await;
     drop(welcome);
     if let Err(e) = sent {
@@ -2771,7 +2835,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         if !notices.is_empty() || greeting.is_some() {
             if has_chat {
                 let until = tokio::time::Instant::now() + Duration::from_secs(2);
-                while let Ok(Some(msg)) = tokio::time::timeout_at(until, rx.recv()).await {
+                while let Ok(Some(mut msg)) = tokio::time::timeout_at(until, rx.recv()).await {
+                    project_looks(&mut msg, negotiated);
                     if write_update(&mut send, &msg).await.is_err() {
                         return;
                     }
@@ -2790,13 +2855,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 return;
             }
         }
-        while let Some(msg) = rx.recv().await {
+        while let Some(mut msg) = rx.recv().await {
+            project_looks(&mut msg, negotiated);
             if write_update(&mut send, &msg).await.is_err() {
                 break;
             }
         }
     });
-    let mut incoming = crate::proto::reader::<ClientMsg>(recv);
+    let mut incoming = crate::proto::client_reader(recv, negotiated);
     let mut allowance = Allowance::new(hub(&shared).event_limit);
     let mut last_shove: Option<std::time::Instant> = None;
     let mut impacts = Allowance::new(Some(IMPACT_LIMIT));
@@ -3053,7 +3119,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         // newer explicit set still waiting in the batch.
                         if h.script_looks.contains(&object) { continue; }
                         let Some(o) = h.objects.get_mut(&object) else { continue };
-                        if o.cache_looks(id, looks) != crate::proto::LooksCacheResult::Updated { continue; }
+                        if o.cache_peer_looks(id, looks, negotiated) != crate::proto::LooksCacheResult::Updated { continue; }
                         let update = ServerMsg::Object { object: o.clone() };
                         if visible {
                             h.tell_zone(zone, 0, &update);
@@ -3109,13 +3175,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 }
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((_, seq, frame)) = crate::proto::decode_voice(&bytes) {
+                        // Only a server makes compact frames. One from a game is dropped:
+                        // an older listener could not tell it apart.
+                        if frame.first() == Some(&crate::proto::OPUS_VOICE_MARKER) { continue; }
                         let others = hub(&shared).listeners(id, Instant::now());
                         if others.is_empty() { continue; }
-                        let out = bytes::Bytes::from(crate::proto::encode_voice(id, seq, frame));
-                        let legacy = crate::proto::voice_extension(frame).map(|(prefix, _)|
-                            bytes::Bytes::from(crate::proto::encode_voice(id, seq, prefix)));
-                        for (c, outbox, wideband) in others {
-                            let packet = if wideband { &out } else { legacy.as_ref().unwrap_or(&out) };
+                        let forms = voice_forms(frame);
+                        let packets = [VoiceForm::Legacy, VoiceForm::Dual, VoiceForm::Compact].map(|f|
+                            others.iter().any(|o| o.2 == f).then(|| bytes::Bytes::from(crate::proto::encode_voice(id, seq, forms[f as usize]))));
+                        for (c, outbox, form) in others {
+                            let Some(packet) = &packets[form as usize] else { continue };
                             #[cfg(test)]
                             crowd_meter::note(None,packet);
                             outbox.direct(&c, Lane::Voice, packet.clone());
@@ -3347,12 +3416,25 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+fn project_looks(msg: &mut ServerMsg, bits: u32) {
+    let project = |o: &mut NetObject| {
+        if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
+    };
+    match msg {
+        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(project),
+        ServerMsg::Object { object } => project(object),
+        _ => {}
+    }
+}
+
 /// The optional features this server takes up with a game that offered
 /// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
-/// then keeps the police away, as on a server from before them.
-fn welcome_bits(offered: Option<u32>, wanted: bool) -> Option<u32> {
+/// then keeps the police away, as on a server from before them. Without compact
+/// voice it leaves out COMPACT_VOICE: wideband games get each voice frame whole.
+fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
     let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
     (bits != 0).then_some(bits)
 }
 
@@ -3397,15 +3479,26 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
+    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
-    assert_eq!(welcome_bits(all, true), all);
-    assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS));
-    assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
-    assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
-    assert_eq!(welcome_bits(None, true), None);
+    assert_eq!(welcome_bits(all, true, true), all);
+    assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
+    assert_eq!(welcome_bits(None, true, true), None);
     assert!(ServerOptions::default().wanted, "on by default");
+}
+
+#[test]
+fn a_server_without_compact_voice_leaves_it_out() {
+    use crate::world::{COMPACT_VOICE, SHARED_WANTED, offer};
+    let all = offer();
+    assert_ne!(welcome_bits(all, true, true).unwrap() & COMPACT_VOICE, 0);
+    assert_eq!(welcome_bits(all, true, false), all.map(|b| b & !COMPACT_VOICE), "only that bit");
+    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(COMPACT_VOICE), true, false), None, "nothing left: as an old server");
+    assert!(ServerOptions::default().compact_voice, "on by default");
 }
 
 #[test]
@@ -3645,5 +3738,55 @@ mod car_looks_tests {
         let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
         assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
         assert_eq!(server.handle().car_looks(8), None);
+    }
+
+    #[test]
+    fn large_look_handover_keeps_full_revision_and_projects_only_old_peers() {
+        use crate::proto::{VehicleLooks, LooksCacheResult, VEHICLE_LOOKS_SLOT_LIVERY};
+        use crate::world::LARGE_LOOKS;
+        let bits = welcome_bits(Some(LARGE_LOOKS), false, true).unwrap();
+        let old = welcome_bits(None, false, true).unwrap_or(0);
+        let mut object: NetObject = serde_json::from_str(r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#).unwrap();
+        let mut look = VehicleLooks { version: 1, model: 77, parts: (1..256).map(|i| (i, i)).collect(), ..Default::default() };
+        look.parts.push((VEHICLE_LOOKS_SLOT_LIVERY, 500));
+        assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Updated);
+        object.assign_owner(3);
+        let full = look.canonicalized();
+        assert_eq!(object.looks.as_ref(), Some(&full));
+        let mut upload = full.clone();
+        upload.for_peer(old);
+        assert_eq!(upload.parts, full.parts[..64]);
+        assert_eq!(upload.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 500));
+        assert!(!upload.parts_complete);
+        let mut hello = ServerMsg::Welcome { id: 3, players: vec![], world: World::default(),
+            objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
+            mod_v1: None, vehicle_looks: Some(true), same_build: None };
+        project_looks(&mut hello, old);
+        let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
+        assert_eq!(objects[0].looks.as_ref(), Some(&upload));
+        for (mask, expected) in [(old, &upload), (bits, &full)] {
+            let mut update = ServerMsg::Object { object: object.clone() };
+            project_looks(&mut update, mask);
+            let ServerMsg::Object { object } = update else { panic!() };
+            assert_eq!(object.looks.as_ref(), Some(expected));
+        }
+        upload.version = 2;
+        assert_eq!(object.cache_peer_looks(3, upload.clone(), old), LooksCacheResult::Unchanged);
+        assert_eq!(object.looks.as_ref(), Some(&full));
+        upload.parts[0].1 = 501;
+        upload.parts.pop(); // legacy omission is not a removal
+        upload.dirt_level = Some(15);
+        assert_eq!(object.cache_peer_looks(3, upload.clone(), old), LooksCacheResult::Updated);
+        let merged = object.looks.as_ref().unwrap();
+        assert_eq!(merged.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 501));
+        assert_eq!(merged.parts[1..], full.parts[1..]);
+        assert!(merged.parts_complete);
+        assert_eq!(merged.dirt_level, Some(15));
+        upload.version = 3;
+        upload.preset = 23;
+        assert_eq!(object.cache_peer_looks(3, upload, old), LooksCacheResult::Rejected);
+        look.version = 3;
+        assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Rejected);
+        assert_eq!(object.cache_peer_looks(3, look, bits), LooksCacheResult::Updated);
     }
 }
