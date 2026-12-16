@@ -56,8 +56,8 @@ function draw(){
   part('total').textContent=model.rows.length;
   part('story-hint').hidden=!(model.mode==='story'&&model.rows.length===1&&model.rows[0].self);
   part('matches').textContent=query?found.length+' found':'';
-  // The server's name as the server list shows it; SixM where it isn't known.
-  part('server').textContent=model.server||'SixM';
+  // The server's name as the server list shows it; FasterMP where it isn't known.
+  part('server').textContent=model.server||'FasterMP';
   part('mode').textContent=model.mode==='story'?'Story Mode':model.mode==='free'?'Free Roam':'This session';
   // The key that opened the list closes it: the bound one, else the backtick.
   const key=typeof model.closeKey==='string'&&model.closeKey?model.closeKey:'`';
