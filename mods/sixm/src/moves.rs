@@ -28,12 +28,15 @@ pub(crate) const LUCIA: Moves = Moves { personality: 0xD058_819F, brawl: 0x1F1B_
 /// Jason (player_story000_01).
 pub(crate) const JASON: Moves = Moves { personality: 0x072B_3FF4, brawl: 0x080B_4E9B, interaction: None };
 
-/// Jason's for a male, Lucia's for anyone else. Animals keep their own.
+/// Jason's for a male, Lucia's for a female. Animals keep their own, and so
+/// does a ped whose sex can't be read: a guess could give the player and
+/// their copy different styles, and the player's own style is the fallback
+/// (`skin`). The player is asked again every second.
 pub(crate) fn pick(human: Option<bool>, male: Option<bool>) -> Option<Moves> {
-    match (human?, male) {
+    match (human?, male?) {
         (false, _) => None,
-        (true, Some(true)) => Some(JASON),
-        (true, _) => Some(LUCIA),
+        (true, true) => Some(JASON),
+        (true, false) => Some(LUCIA),
     }
 }
 
@@ -75,10 +78,11 @@ pub(crate) fn apply_copy(m: &Mod, g: Guid) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn men_get_jasons_women_and_unknown_get_lucias_animals_nothing() {
+    fn men_get_jasons_women_lucias_animals_and_unread_nothing() {
         assert_eq!(pick(Some(true), Some(true)), Some(JASON));
         assert_eq!(pick(Some(true), Some(false)), Some(LUCIA));
-        assert_eq!(pick(Some(true), None), Some(LUCIA));
+        // An unread sex is no guess: skin falls back to our own style.
+        assert_eq!(pick(Some(true), None), None);
         assert_eq!(pick(Some(false), Some(true)), None);
         assert_eq!(pick(None, Some(true)), None);
     }
