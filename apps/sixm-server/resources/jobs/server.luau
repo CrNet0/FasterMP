@@ -131,7 +131,7 @@ net.on("jobs:hello", function(src) mark(src); net.emit(src, "jobs:money", balanc
 register_command("money", function(src)
 	if src <= 0 then return print("Use /money in the game.") end
 	say(src, string.format("Wallet: $%d.", balance(src)))
-end, {help="Your wallet: /money"})
+end, {help="Your wallet: /money", usage="/money", details={"shows what your wallet holds: earn with /job taxi or /job delivery"}})
 
 register_command("job", function(src, args)
 	local tell = function(text) if src > 0 then say(src, text) else print(text) end end
