@@ -102,7 +102,7 @@ who = "everyone"
 [list]
 # Set an optional name and description here.
 story = true      # listed twice: "(free roam)" and "(story mode)"
-icon = "icon.png" # optional: a square PNG, at most 256x256 and 16 KiB
+icon = "icon.png" # optional: a square PNG, 128x128, at most 16 KiB
 ```
 
 Without an icon the list shows the server's initials. The icon's rules are in

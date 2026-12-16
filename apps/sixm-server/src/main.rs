@@ -173,7 +173,7 @@ struct Args {
     /// Tags, comma-separated (e.g. `fight,eu`).
     #[arg(long, default_value = "")]
     tags: String,
-    /// A PNG the list shows for it: square, at most 256×256 and 16 KiB.
+    /// A PNG the list shows for it: square, 128×128 recommended, at most 256×256 and 16 KiB.
     #[arg(long)]
     icon: Option<String>,
     /// Where players reach it, `host[:port]`, when not where its heartbeats come from (a tunnel).
