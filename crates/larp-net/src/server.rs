@@ -1652,6 +1652,19 @@ impl Handle {
         }
     }
 
+    /// Sends an event only to peers that negotiated the feature.
+    pub fn emit_for_feature(&self, to: Target, feature: u32, name: &str, args: Vec<serde_json::Value>) {
+        let message = ServerMsg::Event { name: name.to_owned(), args };
+        let h = hub(&self.hub);
+        for (&id, peer) in &h.peers {
+            if peer.mod_bits & feature == feature
+                && (matches!(to, Target::All) || matches!(to, Target::Player(target) if id == target))
+            {
+                let _ = peer.tx.send(message.clone());
+            }
+        }
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()

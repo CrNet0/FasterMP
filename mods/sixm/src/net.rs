@@ -750,6 +750,7 @@ fn clear_replicas(m: &Mod) {
     combat::reset();
     crate::things::stop();
     combat::disconnected(m);
+    crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
 }
@@ -1176,8 +1177,7 @@ pub fn tick(m: &Mod) {
     if let Some(client) = n.client.as_ref() {
         let events = client.events();
         let view_now = client.view();
-        if view_now.id.is_some()
-            && view_now.world_now().is_some_and(|world| world.empty_world)
+        if empty_world(&view_now)
             && crate::story::must_switch(m, false)
         {
             drop(n);
@@ -1298,6 +1298,14 @@ pub fn tick(m: &Mod) {
                 // but not with the player's reports off.
                 let id = args.first().and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default();
                 let _ = send_flight(m, &format!("bug{id}"), crate::recorder::current(), "bug");
+            }
+            if let Event::Script { name, args } = &e
+                && name == "sixm:doors1"
+            {
+                if empty_world(&view_now) {
+                    crate::door_probe::snapshot(m, args);
+                }
+                continue;
             }
             resources::queue(&e);
             // Pings go every few seconds on their own: `players` shows them.
@@ -1673,6 +1681,21 @@ pub fn destination() -> Option<(String, Option<String>)> {
 pub(crate) fn sample_clock() -> u32 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+pub(crate) fn empty_world(view: &larp_net::View) -> bool {
+    view.id.is_some()
+        && view.mod_bits & larp_net::world::EMPTY_WORLD != 0
+        && view.world_now().is_some_and(|world| world.empty_world)
+}
+
+pub(crate) fn tick_resources(m: &Mod) {
+    let network = net();
+    let loopback = network.server.as_deref()
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|address| address.ip().is_loopback());
+    let client = network.client.as_ref();
+    resources::tick(m, client, client.map(Client::view), loopback);
 }
 
 pub fn view() -> Option<larp_net::View> {

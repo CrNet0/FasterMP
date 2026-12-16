@@ -59,7 +59,19 @@ The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
 story's scripts after startup. On the supported title build SixM also hides
-the game's map icon records and their blips while connected. Older clients
+the game's map icon records and their blips while connected. The map keeps
+its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
+hidden on the map and gameplay HUD. The stock phone and weapon wheel controls
+are blocked, and selected story notification feeds are hidden. Focus is disabled
+and stamina is unlimited by default. Resources can set their own stamina drain.
+
+Loaded registered doors default to unlocked where the title exposes its door
+physics. An empty-world server resource can set a per-door lock with
+`SixM.SetDoorLocked`. Higher game script overrides still take priority.
+Place [sixm-ipl](../../resources/sixm-ipl/README.md) in your server's resources
+to choose which IPLs to remove.
+
+Older clients
 can still join under the server's build policy and use their usual map.
 
 The `--empty-world` flag takes precedence over `SIXM_EMPTY_WORLD` (`1`/`true` to

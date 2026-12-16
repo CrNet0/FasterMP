@@ -209,6 +209,9 @@ pub fn reset() {
 /// On disconnect, restore the title's AI melee damage, and the police
 /// come as before.
 pub fn disconnected(m: &Mod) {
+    crate::money_hud::clear();
+    crate::player_limits::clear(m);
+    crate::door_probe::disconnected(m);
     {
         let mut c = combat();
         c.empty_icons.restore();
@@ -663,7 +666,24 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
 
 /// Every tick while connected: deaths, respawns, the world.
 pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
+    let empty = crate::net::empty_world(view) && crate::story::free(m);
+    crate::door_probe::tick(m, empty);
+    let drain = if empty { crate::resources::stamina_drain() } else { 0.0 };
+    crate::money_hud::update(m, empty, drain == 0.0);
+    if empty {
+        // The title uses the same mapped controls for keyboard and gamepad.
+        const OPEN_WHEEL: u32 = 0xAC4B_D4F1;
+        const PHONE: u32 = 0x4CF8_71D0;
+        for action in [OPEN_WHEEL, PHONE] {
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).hash(action).bool(false));
+        }
+    } else {
+        crate::player_limits::clear(m);
+    }
     let player = game::player_ped(m)?;
+    if empty {
+        crate::player_limits::apply(m, player, drain);
+    }
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
     let death_location = (life == Some(true) && !dead()).then(|| {
@@ -1142,7 +1162,7 @@ pub(crate) fn apply_world(m: &Mod, view: &View) {
         world::no_ambient_this_frame(m);
     }
     let mut c = combat();
-    if w.empty_world && crate::story::free(m) {
+    if crate::net::empty_world(view) && crate::story::free(m) {
         let first = c.empty_icons_checked.is_none();
         if c.empty_icons_checked.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
             c.empty_icons_checked = Some(Instant::now());
