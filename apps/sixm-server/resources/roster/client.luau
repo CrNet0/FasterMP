@@ -118,10 +118,13 @@ net.on("roster:levels", function(list)
     levels = got
     if open then update() end
 end)
--- One player's, when it changes (none: no level now).
-net.on("roster:level", function(e)
-    if type(e) ~= "table" or type(e.id) ~= "number" then return end
-    levels[e.id] = level(e.level)
+-- Those that changed in a pass, all at once (none: no level now). One
+-- redraw for the lot.
+net.on("roster:changed", function(list)
+    if type(list) ~= "table" then return end
+    for _, e in list do
+        if type(e) == "table" and type(e.id) == "number" then levels[e.id] = level(e.level) end
+    end
     if open then update() end
 end)
 on("resource_started", function() net.emit("roster:hello") end)

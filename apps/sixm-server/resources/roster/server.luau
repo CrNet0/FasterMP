@@ -1,8 +1,8 @@
 -- Players' levels for the list, from the `online` game mode (its `level`).
 -- Nothing without it: a server not running `online` sends no levels, and the
--- list shows none. Only a change goes to everyone (`roster:level`, one
--- player); the whole table goes only to a game that asks as its list starts
--- (`roster:levels`).
+-- list shows none. Only changes go to everyone, a pass's in one message
+-- (`roster:changed`, a list of `{id, level}`); the whole table goes only to a
+-- game that asks as its list starts (`roster:levels`).
 local EVERY = 5000
 -- The highest level shown; past it a number is taken as a mistake.
 local TOP = 9999
@@ -25,16 +25,19 @@ end
 
 -- An interval, not a timeout set again at the end: it is set again before it
 -- runs, so an error or a slow `online` can't stop the updates.
+-- One message a pass however many changed: when `online` (re)starts, every
+-- level changes at once.
 set_interval(EVERY, function()
-    local here = {}
+    local here, changed = {}, {}
     for _, p in players() do
         here[p.id] = true
         local level = level_of(p.id)
         if levels[p.id] ~= level then
             levels[p.id] = level
-            net.emit(-1, "roster:level", {id=p.id, level=level})
+            table.insert(changed, {id=p.id, level=level})
         end
     end
+    if #changed > 0 then net.emit(-1, "roster:changed", changed) end
     -- Left: nothing to send, their row goes with them.
     for id in levels do
         if not here[id] then levels[id] = nil; gone[id] = true end
@@ -54,7 +57,7 @@ end)
 on("player_joined", function(p)
     if gone[p.id] then
         gone[p.id] = nil
-        net.emit(-1, "roster:level", {id=p.id})
+        net.emit(-1, "roster:changed", {{id=p.id}})
     end
 end)
 on("player_left", function(p)

@@ -32,13 +32,20 @@ fn the_player_list_gets_levels_from_online() {
         "server_scripts = [\"server.luau\"]\n",
     )
     .unwrap();
-    std::fs::write(online.join("server.luau"), r#"
+    std::fs::write(
+        online.join("server.luau"),
+        r#"
         local lv, stuck = {}, false
         -- Stuck: never returns, so the caller's pass runs out of time.
         provide("level", function(id) while stuck do end return lv[id], 0 end)
-        register_command("setlevel", function(_, args) lv[tonumber(args[1])] = tonumber(args[2]) end)
+        -- Pairs of id and level, all set at once.
+        register_command("setlevel", function(_, args)
+            for i = 1, #args, 2 do lv[tonumber(args[i])] = tonumber(args[i + 1]) end
+        end)
         register_command("stuck", function(_, args) stuck = args[1] == "on" end)
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let options = ServerOptions {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -94,22 +101,35 @@ fn the_player_list_gets_levels_from_online() {
     let (name, all) = got(&a);
     assert!(name == "roster:levels" && none(&all), "{name} {all}");
     quiet(&b);
+    // A pass's changes as one message, sorted by id here.
+    let changes = |v: serde_json::Value| {
+        let mut v = v.as_array().cloned().unwrap_or_default();
+        v.sort_by_key(|e| e["id"].as_u64());
+        json!(v)
+    };
+    let changed = |c: &Client| {
+        let (name, v) = got(c);
+        assert_eq!(name, "roster:changed", "{v}");
+        changes(v)
+    };
     // A change goes to everyone, and only that player's level.
     r.console(&format!("setlevel {ida} 12"));
     for c in [&a, &b] {
+        assert_eq!(changed(c), json!([{"id": ida, "level": 12}]));
+        quiet(c);
+    }
+    // Many at once (`online` starting): one message with all of them.
+    r.console(&format!("setlevel {ida} 40 {idb} 3"));
+    for c in [&a, &b] {
         assert_eq!(
-            got(c),
-            ("roster:level".into(), json!({"id": ida, "level": 12}))
+            changed(c),
+            json!([{"id": ida, "level": 40}, {"id": idb, "level": 3}])
         );
         quiet(c);
     }
-    r.console(&format!("setlevel {idb} 3"));
+    r.console(&format!("setlevel {ida} 12"));
     for c in [&a, &b] {
-        assert_eq!(
-            got(c),
-            ("roster:level".into(), json!({"id": idb, "level": 3}))
-        );
-        quiet(c);
+        let _ = changed(c);
     }
     // Asking again, a second later: all of them, still to that game only.
     std::thread::sleep(Duration::from_millis(1100));
@@ -130,16 +150,11 @@ fn the_player_list_gets_levels_from_online() {
     std::thread::sleep(Duration::from_millis(6000));
     r.console("stuck off");
     r.console(&format!("setlevel {ida} 13"));
-    assert_eq!(
-        got(&a),
-        ("roster:level".into(), json!({"id": ida, "level": 13})),
-        "{}",
-        log()
-    );
+    assert_eq!(changed(&a), json!([{"id": ida, "level": 13}]), "{}", log());
     // A number that is no level: that badge goes.
     r.console(&format!("setlevel {ida} 0.5"));
     let _ = got(&b);
-    assert_eq!(got(&a), ("roster:level".into(), json!({"id": ida})));
+    assert_eq!(changed(&a), json!([{"id": ida}]));
     a.close();
     b.close();
     drop((r, server));
