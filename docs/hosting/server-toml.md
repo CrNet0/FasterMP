@@ -32,6 +32,7 @@ without a file asks for visibility and name, then writes the setup.
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too. | `false` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
+| `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |

@@ -23,6 +23,9 @@
 //! plays states back on the sender's clock, so a still one stays still.
 //! What goes as a heartbeat is not thinned again by a player's feed
 //! ([`crate::feed`]): it goes to all who get that thing at any rate.
+//!
+//! A host can turn it off (`idle_heartbeat = false` in server.toml,
+//! [`crate::server::ServerOptions::idle`]): then everything goes, as before.
 use std::time::{Duration, Instant};
 
 use crate::outbox::said;
@@ -88,6 +91,8 @@ impl Clock {
 /// One player's poses and states, on their connection.
 #[derive(Default)]
 pub(crate) struct Idle {
+    /// Turned off by the host: everything goes.
+    off: bool,
     pose: Option<Vec<u8>>,
     pose_clock: Clock,
     state: Option<PlayerState>,
@@ -97,8 +102,16 @@ pub(crate) struct Idle {
 }
 
 impl Idle {
+    /// `on`: the host has it on ([`crate::server::ServerOptions::idle`]).
+    pub(crate) fn new(on: bool) -> Self {
+        Idle { off: !on, ..Default::default() }
+    }
+
     /// A pose datagram as it came (tag, sender, count, `SXR2` pose).
     pub(crate) fn pose(&mut self, datagram: &[u8], now: Instant) -> Go {
+        if self.off {
+            return Go::Changed;
+        }
         let layout = crate::compact_pose::layout(datagram, false);
         let stamp = layout.and_then(|l| stamp(datagram, l));
         let due = self.pose_clock.due(now, stamp);
@@ -117,6 +130,9 @@ impl Idle {
 
     /// A player's state as it will be passed on.
     pub(crate) fn state(&mut self, s: &PlayerState, now: Instant) -> Go {
+        if self.off {
+            return Go::Changed;
+        }
         let due = self.state_clock.due(now, Some(s.time));
         let go = match &self.state {
             Some(last) if said(last) != said(s) => {
@@ -327,6 +343,19 @@ mod tests {
             }
             assert!(turns[5] - sent.unwrap() <= TURN_STEP);
         }
+    }
+
+    #[test]
+    fn turned_off_everything_goes() {
+        let (mut idle, t) = (Idle::new(false), Instant::now());
+        for n in 0..20u32 {
+            let at = t + Duration::from_millis(u64::from(n) * 45);
+            assert_eq!(idle.pose(&pose(n * 45, n, &STILL, 0, None), at), Go::Changed);
+            assert_eq!(idle.state(&state(n * 45), at), Go::Changed);
+        }
+        let mut idle = Idle::new(true);
+        assert_eq!(idle.state(&state(0), t), Go::Changed);
+        assert_eq!(idle.state(&state(45), t + Duration::from_millis(45)), Go::Hold);
     }
 
     #[test]

@@ -108,6 +108,10 @@ pub struct ServerOptions {
     /// Off: the welcome leaves out [`crate::world::SHARED_WANTED`], and the
     /// games keep the police away as on a server from before it.
     pub wanted: bool,
+    /// A still player's poses and states go 4-5 times a second, not 20
+    /// ([`crate::idle`]; `idle_heartbeat` in server.toml, on by default).
+    /// Off: every one goes, as before.
+    pub idle: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -194,7 +198,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, idle: true, fluxer: None }
     }
 }
 
@@ -487,6 +491,8 @@ struct Hub {
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
+    /// [`ServerOptions::idle`].
+    idle: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -1580,6 +1586,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         held: options.held,
         wanted: options.wanted,
+        idle: options.idle,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -2810,7 +2817,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     // When their game last moved, and when anything last came: the network side
     // of a client runs on when its game hangs.
     let mut moved: Option<Instant> = None;
-    let mut idle = Idle::default();
+    let mut idle = Idle::new(hub(&shared).idle);
     let mut heard = Instant::now();
     let ended = loop {
         tokio::select! {

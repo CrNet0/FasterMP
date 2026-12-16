@@ -1101,6 +1101,33 @@ mod tests {
         (rt, server, addr)
     }
 
+    /// A still player's states reach another 4-5 times a second, or with
+    /// the host's `idle_heartbeat = false` each of them (crate::idle).
+    #[test]
+    fn a_still_player_is_thinned_unless_the_host_turns_it_off() {
+        for idle in [true, false] {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, idle, ..Default::default() };
+            let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+            let addr = server.addr.to_string();
+            let join = |n| Client::connect(&addr, n, Identity::generate().unwrap()).unwrap();
+            let (still, watcher) = (join("still"), join("watcher"));
+            let id = id_of(&still);
+            wait_for(&watcher, |v| v.players.len() == 2);
+            for n in 1..=20u32 {
+                still.send_state(PlayerState { seq: n, time: n * 50, health: 200, seat: NO_SEAT, ..Default::default() });
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let got = watcher.view().history.get(&id).map_or(0, |h| h.len());
+            if idle {
+                assert!((3..=6).contains(&got), "{got} of 20 with the heartbeat on");
+            } else {
+                assert!(got >= 18, "{got} of 20 with the heartbeat off");
+            }
+        }
+    }
+
     /// Events until one matches `what` (or 10 s).
     fn event(c: &Client, what: impl Fn(&Event) -> bool) -> Option<Event> {
         let until = Instant::now() + Duration::from_secs(10);
