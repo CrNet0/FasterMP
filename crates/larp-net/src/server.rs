@@ -107,6 +107,10 @@ pub struct ServerOptions {
     /// Off: the welcome leaves out [`crate::world::SHARED_WANTED`], and the
     /// games keep the police away as on a server from before it.
     pub wanted: bool,
+    /// Opus-only voice for the games that agree to it (`compact_voice` in server.toml, on by
+    /// default). Off: the welcome leaves out [`crate::world::COMPACT_VOICE`], and every
+    /// wideband game gets each voice frame whole, as from a server from before it.
+    pub compact_voice: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -193,7 +197,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, fluxer: None }
     }
 }
 
@@ -537,6 +541,8 @@ struct Hub {
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
+    /// [`ServerOptions::compact_voice`].
+    compact_voice: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -1628,6 +1634,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         held: options.held,
         wanted: options.wanted,
+        compact_voice: options.compact_voice,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -2657,7 +2664,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
-        let bits = welcome_bits(mod_v1, h.wanted);
+        let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
@@ -3381,10 +3388,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
 
 /// The optional features this server takes up with a game that offered
 /// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
-/// then keeps the police away, as on a server from before them.
-fn welcome_bits(offered: Option<u32>, wanted: bool) -> Option<u32> {
+/// then keeps the police away, as on a server from before them. Without compact
+/// voice it leaves out COMPACT_VOICE: wideband games get each voice frame whole.
+fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
     let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
     (bits != 0).then_some(bits)
 }
 
@@ -3431,13 +3440,24 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
-    assert_eq!(welcome_bits(all, true), all);
-    assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | COMPACT_VOICE));
-    assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
-    assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
-    assert_eq!(welcome_bits(None, true), None);
+    assert_eq!(welcome_bits(all, true, true), all);
+    assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | COMPACT_VOICE));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
+    assert_eq!(welcome_bits(None, true, true), None);
     assert!(ServerOptions::default().wanted, "on by default");
+}
+
+#[test]
+fn a_server_without_compact_voice_leaves_it_out() {
+    use crate::world::{COMPACT_VOICE, SHARED_WANTED, offer};
+    let all = offer();
+    assert_ne!(welcome_bits(all, true, true).unwrap() & COMPACT_VOICE, 0);
+    assert_eq!(welcome_bits(all, true, false), all.map(|b| b & !COMPACT_VOICE), "only that bit");
+    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(COMPACT_VOICE), true, false), None, "nothing left: as an old server");
+    assert!(ServerOptions::default().compact_voice, "on by default");
 }
 
 #[test]

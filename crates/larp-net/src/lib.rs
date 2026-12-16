@@ -679,6 +679,35 @@ mod tests {
         drop(server);
     }
 
+    /// A server with compact voice off sends a wideband game each frame whole, as before it.
+    #[test]
+    fn a_server_without_compact_voice_sends_frames_whole() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, compact_voice: false, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let addr = server.addr.to_string();
+        let join = |name: &str, x: f32| {
+            let c = Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+            assert!(wait_for(&c, |v| v.id.is_some()).id.is_some(), "{name} got in");
+            c.send_state(PlayerState { seq: 1, pos: [x, 0.0, 0.0], ..PlayerState::default() });
+            c
+        };
+        let (a, near) = (join("a", 0.0), join("near", 10.0));
+        wait_for(&a, |v| v.states.len() == 1);
+        assert_eq!(near.view().mod_bits & world::COMPACT_VOICE, 0, "not agreed");
+        assert_ne!(near.view().mod_bits & world::COMPACT_POSE, 0, "the rest is");
+        server.handle().set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        near.emit("sixm:voice:wideband", Vec::new());
+        std::thread::sleep(Duration::from_millis(200));
+        let mut dual = vec![128; proto::LEGACY_VOICE_LEN];
+        dual[0] = proto::LEGACY_VOICE_MARKER;
+        dual.extend([proto::OPUS_VOICE_MARKER, 50, 60]);
+        a.send_voice(1, dual.clone());
+        let heard = wait_for(&near, |v| !v.voice.is_empty());
+        assert_eq!(&heard.voice[0].2[..], dual.as_slice());
+        drop(server);
+    }
+
     /// The weapon a player holds is the one their last state said: none
     /// before the first state, none for 0 (none known), gone with the player.
     #[test]
