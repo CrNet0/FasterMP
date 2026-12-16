@@ -1176,6 +1176,18 @@ pub fn tick(m: &Mod) {
     if let Some(client) = n.client.as_ref() {
         let events = client.events();
         let view_now = client.view();
+        if view_now.id.is_some()
+            && view_now.world_now().is_some_and(|world| world.empty_world)
+            && crate::story::must_switch(m, false)
+        {
+            drop(n);
+            leave_for_good(m);
+            let hint = "This server requires Free Roam. Switch to Online and rejoin.";
+            crate::menu::refused(hint);
+            crate::ui::notify(m, hint, 8000);
+            console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
+            return;
+        }
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
