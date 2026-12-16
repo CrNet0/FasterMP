@@ -55,6 +55,10 @@ scripts; running client scripts get the next chance, then the server.
 | `/race` | `[join, leave, list or status]`; admins also `new, edit, cp, undo, car, time, weather, save, delete, start, end` | Join a car race, or define one. See [races](#races). |
 | `/weapon` | `[kind or name]` | List kinds, list a kind (`/weapon tools`) or choose by name or unique fragment (`/weapon fishing-rod`). All of them are in F3 under Weapons. Admins by default. Alive, on foot, in free roam. Wait three seconds between requests. |
 | `/car` | `[model]` | Request a shared car. Default `tulip` or use a nonzero hex model hash (up to 16 digits). One per player; wait three seconds between requests (admins don't wait). |
+| `/dealer` | `[category]`; admins also `add/remove/list` | Car prices, or the cars in a category. |
+| `/buy` | `<name>` | Buy a car with your wallet (at a dealer, if the server has any). |
+| `/sell` | `<name>` | Sell one of your cars back for half its price. |
+| `/garage` | `[name or save]` | Your cars; a name brings it out; `save` keeps the looks of the garage car you sit in. |
 | `/fix` | none | Repair the car you drive. Stop first. Admins only, unless the host opens it to everyone. |
 | `/flip` | none | Turn your overturned car upright. Same rule as `/fix`; nobody may stand right beside it. |
 | `/dv` | none | Remove your `/car` vehicle. |
