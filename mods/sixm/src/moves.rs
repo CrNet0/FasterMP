@@ -4,9 +4,9 @@
 //! character can't punch, and the gun stops following the camera after about
 //! half a turn. The model brings its own brawling style, personality and
 //! interaction personality, and the story characters' values are what the
-//! player's moves need. The brawling style fixes punching (`skin` copies it
-//! from our own character), the personality fixes aiming, and the
-//! interaction personality fixes the first move.
+//! player's moves need. The brawling style fixes punching (Jason's for a male
+//! model, Lucia's otherwise, the same in every game), the personality fixes
+//! aiming, and the interaction personality fixes the first move.
 //!
 //! Ideas and numbers from SixMP's research notes (sixmp.online, "other models'
 //! moves", CC BY 4.0, title 1.0.2.1); no code from there. The writer below was
@@ -41,9 +41,16 @@ fn of(m: &Mod, g: Guid) -> Option<Moves> {
     pick(ped::is_ped_human(m, g), ped::is_ped_male(m, g))
 }
 
+/// The brawling style a human ped of this model gets, on both sides: the
+/// player's own (`skin`) and their copy in other games (`apply_copy`), so the
+/// two never differ.
+pub(crate) fn brawl(m: &Mod, g: Guid) -> Option<i32> {
+    of(m, g).map(|moves| moves.brawl as i32)
+}
+
 /// The player's own ped. `_SET_PED_PERSONALITY` refuses players, so the
 /// personality goes through the writer it calls; the brawling style is
-/// `skin`'s.
+/// `skin`'s ([`brawl`]).
 pub(crate) fn apply_player(m: &Mod, g: Guid) -> bool {
     let Some(moves) = of(m, g) else { return false };
     let personality = crate::outfit::set_player_personality(g, moves.personality).is_some();

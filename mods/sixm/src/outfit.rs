@@ -42,10 +42,14 @@ const PERSONALITY_SLOT: usize = 0xBB_8540;
 /// Writes a personality hash for an entity id; `_SET_PED_PERSONALITY` calls it
 /// for anyone but a player.
 const PERSONALITY_WRITE: usize = 0xB4_B170;
-/// Each function's first bytes, so a different or patched title is left alone.
-const FIRST_BYTES: [(usize, [u8; 8]); 6] = [
+/// The personality functions' first bytes, checked on their own: a build
+/// where they differ loses only the player's personality, not the rest here.
+const PERSONALITY_BYTES: [(usize, [u8; 8]); 2] = [
     (PERSONALITY_SLOT, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d]),
     (PERSONALITY_WRITE, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xcf]),
+];
+/// Each function's first bytes, so a different or patched title is left alone.
+const FIRST_BYTES: [(usize, [u8; 8]); 4] = [
     (PED_OBJECT, [0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x86, 0x8f]),
     (INVENTORY, [0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0x00, 0x00]),
     (DESCRIBE, [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28]),
@@ -189,16 +193,32 @@ unsafe fn call(base: usize, rva: usize, a: [u64; 6]) -> u64 {
 /// entity has a personality slot and would write through a null one, so its
 /// own lookup goes first. An unknown hash is ignored by the writer.
 pub(crate) fn set_player_personality(ped: Guid, hash: u32) -> Option<()> {
-    let b = base()?;
-    let object = ped_object(b, ped)?;
-    let id = read::<u32>(object.checked_add(0x9C)?)?;
-    // SAFETY: both are checked functions of this build (FIRST_BYTES), taking an
-    // entity id and a hash, called under the native lock.
+    static CHECKED: OnceLock<Option<usize>> = OnceLock::new();
+    let b = (*CHECKED.get_or_init(|| {
+        let b = base()?;
+        PERSONALITY_BYTES.iter().all(|(rva, bytes)| read::<[u8; 8]>(b + rva) == Some(*bytes)).then_some(b)
+    }))?;
+    // SAFETY: checked functions of this build (FIRST_BYTES, PERSONALITY_BYTES):
+    // the ped lookup by guid, and the slot lookup and writer by entity id. All
+    // three under one hold of the native lock, so the ped can't go between.
     unsafe {
-        if call(b, PERSONALITY_SLOT, [u64::from(id), 0, 0, 0, 0, 0]) == 0 { return None; }
-        call(b, PERSONALITY_WRITE, [u64::from(id), u64::from(hash), 0, 0, 0, 0]);
+        let lock: extern "system" fn(usize) = std::mem::transmute(b + LOCK);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(b + UNLOCK);
+        let find: extern "system" fn(*const Guid) -> usize = std::mem::transmute(b + PED_OBJECT);
+        let slot: extern "system" fn(u32) -> usize = std::mem::transmute(b + PERSONALITY_SLOT);
+        let write: extern "system" fn(u32, u32) = std::mem::transmute(b + PERSONALITY_WRITE);
+        lock(b + NATIVE_LOCK);
+        let done = (|| {
+            let object = find(&raw const ped);
+            read::<[u8; 160]>(object)?;
+            let id = read::<u32>(object.checked_add(0x9C)?)?;
+            if slot(id) == 0 { return None; }
+            write(id, hash);
+            Some(())
+        })();
+        unlock(b + NATIVE_LOCK);
+        done
     }
-    Some(())
 }
 
 fn ped_object(base: usize, ped: Guid) -> Option<usize> {

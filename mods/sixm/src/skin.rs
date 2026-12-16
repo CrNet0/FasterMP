@@ -169,6 +169,9 @@ fn apply_style(m: &Mod, g: Guid, wanted: Option<i32>, initial: bool) {
     if human == Some(true) && !crate::moves::apply_player(m, g) && initial {
         crate::stats::event("ev=skin_moves failed".into());
     }
+    // The story character's style for this model's sex, the one the copy in
+    // other games gets too; our own character's if that can't be read.
+    let wanted = if human == Some(true) { crate::moves::brawl(m, g).or(wanted) } else { wanted };
     if let Some(ok) = verify(human, wanted, initial, || style(m, g), |v| ped::set_ped_brawling_style(m, g, v).is_some()) {
         crate::stats::event(if ok { "ev=skin_style ok" } else { "ev=skin_style failed" }.into());
     }
