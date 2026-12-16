@@ -6,8 +6,10 @@
 --   bounty  the player with the most kills lately is marked on the map;
 --           whoever takes them down is named. Only when enough are on.
 --
+-- Off until an admin turns it on (/event on): it comes with every server.
+--
 -- /event                       what is on, and when the next one comes
--- admins: /event now [race|meet|bounty], /event every <minutes>,
+-- admins: /event on|off, /event now [race|meet|bounty], /event every <minutes>,
 --         /event spot add <name> | remove <name> | list
 
 local LEAD = 300              -- s between the announcement and a race or meet
@@ -19,6 +21,7 @@ local BOUNTY_PLAYERS = 3      -- players on, at least
 local MAX_SPOTS = 20
 
 local every = store.get("every") or 20      -- minutes between events
+local enabled = store.get("enabled") == true -- events by themselves
 local spots = store.get("spots") or {}
 local turn = 0                               -- which kind comes next
 local current = nil                          -- {kind, name, x, y, z, ends, target?}
@@ -156,7 +159,7 @@ local function step()
 			next_at = t + every * 60
 		end
 	elseif t >= next_at then
-		if start() then show(-1) end
+		if enabled and start() then show(-1) end
 		next_at = t + every * 60
 	end
 	set_timeout(5000, step)
@@ -170,9 +173,16 @@ register_command("event", function(src, args)
 	local verb = args[1] and string.lower(args[1])
 	if verb == nil then
 		if current then tell(current.label .. ": it's marked on your map.") else tell("No event right now.") end
+		if not enabled then return tell("Events don't start by themselves on this server.") end
 		return tell(string.format("Next event in about %d minutes.", math.max(0, math.ceil((next_at - now()) / 60))))
 	end
 	if not admin(src) then return tell("Admin access required.") end
+	if verb == "on" or verb == "off" then
+		enabled = verb == "on"
+		store.set("enabled", enabled)
+		next_at = now() + 120
+		return tell(if enabled then string.format("Events are on: one every %d minutes, the first in 2.", every) else "Events are off: only /event now starts one.")
+	end
 	if verb == "now" then
 		if current then return tell("An event is on: " .. current.label .. ".") end
 		local kind = args[2] and string.lower(args[2])
@@ -219,8 +229,8 @@ register_command("event", function(src, args)
 			return tell("No meet spot called " .. tostring(name) .. ".")
 		end
 	end
-	tell("Usage: /event | admins: /event now [race|meet|bounty], /event every <minutes>, /event spot add|remove|list")
+	tell("Usage: /event | admins: /event on|off, /event now [race|meet|bounty], /event every <minutes>, /event spot add|remove|list")
 end, {help="Events: races, car meets and bounties every few minutes: /event", usage="/event [now|every|spot]",
-	details={"no value: what is on and when the next comes", "admins: now [race|meet|bounty] starts one",
+	details={"no value: what is on and when the next comes", "admins: on|off (off by default)", "admins: now [race|meet|bounty] starts one",
 		"admins: every <minutes> (5-240)", "admins: spot add <name> (where you stand), spot remove <name>, spot list"},
-	complete={{"now", "every", "spot"}}})
+	complete={{"on", "off", "now", "every", "spot"}}})
