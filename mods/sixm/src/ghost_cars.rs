@@ -29,6 +29,29 @@ pub(crate) fn moving(speed: f32) -> bool {
     speed.is_finite() && speed > MOVING
 }
 
+/// What the game said about one car near us; `None` where a read failed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reads {
+    pub mission: Option<bool>,
+    /// m/s.
+    pub speed: Option<f32>,
+    /// Each seat, the driver's first: empty or not. `None` for all of them
+    /// when the seat count couldn't be read.
+    pub seats: Option<Vec<Option<bool>>>,
+    /// The driver's seat read as free.
+    pub driver_free: Option<bool>,
+}
+
+/// A car that counts as empty and moving: only on reads that all answered,
+/// confirming it isn't a mission car, moves, and has nobody in any seat (the
+/// driver's read both ways).
+pub(crate) fn eligible(r: &Reads) -> bool {
+    r.mission == Some(false)
+        && r.speed.is_some_and(moving)
+        && r.seats.as_ref().is_some_and(|seats| !seats.is_empty() && seats.iter().all(|&empty| empty == Some(true)))
+        && r.driver_free == Some(true)
+}
+
 /// Since when each car near us has been empty and moving.
 #[derive(Default)]
 pub(crate) struct Watch {
@@ -93,6 +116,40 @@ mod tests {
         // Nothing looked for 10 s (paused, or ghosts off): one look isn't 6 s.
         assert!(looks(&mut w, t, 13, 18, &[g(1)]).is_empty());
         assert_eq!(looks(&mut w, t, 19, 19, &[g(1)]), vec![g(1)]);
+    }
+
+    fn empty() -> Reads {
+        Reads { mission: Some(false), speed: Some(8.0), seats: Some(vec![Some(true); 4]), driver_free: Some(true) }
+    }
+
+    #[test]
+    fn only_a_fully_read_empty_moving_car_is_eligible() {
+        assert!(eligible(&empty()));
+        let not = |change: fn(&mut Reads)| { let mut r = empty(); change(&mut r); !eligible(&r) };
+        assert!(not(|r| r.mission = None));
+        assert!(not(|r| r.mission = Some(true)));
+        assert!(not(|r| r.speed = None));
+        assert!(not(|r| r.speed = Some(f32::NAN)));
+        assert!(not(|r| r.speed = Some(1.0)));
+        assert!(not(|r| r.seats = None));
+        assert!(not(|r| r.seats = Some(vec![])));
+        assert!(not(|r| r.seats = Some(vec![Some(true), None, Some(true)])));
+        assert!(not(|r| r.seats = Some(vec![Some(false), Some(true)])));
+        assert!(not(|r| r.seats = Some(vec![Some(true), Some(false)])));
+        assert!(not(|r| r.driver_free = None));
+        assert!(not(|r| r.driver_free = Some(false)));
+    }
+
+    #[test]
+    fn a_rejected_look_breaks_the_streak() {
+        let mut w = Watch::default();
+        let t = Instant::now();
+        assert!(looks(&mut w, t, 0, 4, &[g(1)]).is_empty());
+        // At 5 a read failed (or someone got in): not in the look.
+        assert!(looks(&mut w, t, 5, 5, &[]).is_empty());
+        // 6 s from the start, but the streak began again at 6.
+        assert!(looks(&mut w, t, 6, 11, &[g(1)]).is_empty());
+        assert_eq!(looks(&mut w, t, 12, 12, &[g(1)]), vec![g(1)]);
     }
 
     #[test]
