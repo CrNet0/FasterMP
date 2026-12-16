@@ -61,6 +61,13 @@ scripts; running client scripts get the next chance, then the server.
 | `/passive` | `[on/off]` | You can't hurt players and they can't hurt you. Goes on after 10 s; refused within 60 s of hitting a player. Off at once. |
 | `/safezone` | `add <metres> <name>`, `remove <name>` or `list` | **Admin:** zones around where you stand where no player can hurt another, marked on everyone's map. |
 | `/pvp` | `[on/off]` | **Admin:** whether players can hurt each other on this server. |
+| `/event` | admins also `on/off`, `now [race/meet/bounty]`, `every <minutes>`, `spot add/remove/list` | What event is on and when the next comes: races, car meets and bounties, marked on the map. Off until an admin turns them on. |
+| `/job` | `taxi`, `delivery` or `quit`; admins also `point add/remove/list` | A run between two job points, marked on the map, paid into your wallet by distance. |
+| `/money` | | Your wallet. |
+| `/dealer` | `[category]`; admins also `add/remove/list` | Car prices, or the cars in a category. |
+| `/buy` | `<name>` | Buy a car with your wallet (at a dealer, if the server has any). |
+| `/sell` | `<name>` | Sell one of your cars back for half its price. |
+| `/garage` | `[name or save]` | Your cars; a name brings it out; `save` keeps the looks of the garage car you sit in. |
 | `/fix` | none | Repair the car you drive. Stop first. Admins only, unless the host opens it to everyone. |
 | `/flip` | none | Turn your overturned car upright. Same rule as `/fix`; nobody may stand right beside it. |
 | `/dv` | none | Remove your `/car` vehicle. |
