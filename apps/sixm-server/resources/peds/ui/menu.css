@@ -5,7 +5,7 @@ body{margin:0;background:transparent;color:var(--fg);font:.84375rem/1.4 "Inter",
 p,h1{margin:0}
 .panel:focus{outline:0}
 /* Below the FPS counter and the join/leave notices, not on top of them. */
-.panel{width:min(20rem,calc(100vw - 1.5rem));margin:var(--top) 1.25rem 1.25rem;max-height:calc(100vh - var(--top) - 1.25rem);display:flex;flex-direction:column;background:#09090bf2;border:1px solid var(--border);border-radius:12px;box-shadow:0 10px 30px #00000080;overflow:hidden;animation:appear .12s ease-out}
+.panel{width:min(20rem,calc(50vw - 2rem));margin:var(--top) 1.25rem 1.25rem auto;max-height:calc(100vh - var(--top) - 1.25rem);display:flex;flex-direction:column;background:#09090bf2;border:1px solid var(--border);border-radius:12px;box-shadow:0 10px 30px #00000080;overflow:hidden;animation:appear .12s ease-out}
 @keyframes appear{from{opacity:0;transform:scale(.98)}}
 header{display:flex;align-items:flex-start;gap:.375rem;padding:.75rem .625rem .75rem 1rem;border-bottom:1px solid var(--border)}
 header:has(#back:not([hidden])){padding-left:.625rem}
@@ -65,6 +65,23 @@ kbd:last-of-type{margin-right:.125rem}
 kbd.pad{padding:0;border-radius:999px}
 @media(min-width:1600px){:root{font-size:clamp(16px,.95vw,36px)}}
 @media(prefers-reduced-motion:reduce){.panel{animation:none}.kind-toggle .side,.kind-toggle .side::after{transition:none}}
-.panel[data-large=yes]{font-size:1rem;width:min(24rem,calc(100vw - 1.5rem))}
+.panel[data-large=yes]{font-size:1rem;width:min(24rem,calc(50vw - 2rem))}
 .panel[data-large=yes] h1{font-size:1.125rem}
 .panel[data-large=yes] :is(.side,small,footer,#description,#status,#eyebrow,output){font-size:.875rem}
+
+/* Match chat.css: below the chat viewport instead of beside it. */
+@media(max-width:640px){
+  :root{--top:60vh}
+  .panel,.panel[data-large=yes]{width:calc(100vw - 2.5rem)}
+}
+/* In a short viewport, let the entire menu scroll. Fixed chrome must
+   not consume all the space before the user reaches the first row. */
+@media(max-height:540px){
+  :root{--top:22vh}
+  .panel{overflow-y:auto;overscroll-behavior:contain}
+  .panel>*{flex:none}
+  #rows{overflow:visible}
+}
+@media(max-height:540px) and (max-width:640px){
+  :root{--top:60vh}
+}

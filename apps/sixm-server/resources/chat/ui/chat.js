@@ -107,6 +107,7 @@ window.addEventListener('message',({data:d})=>{
 line.oninput=e=>{recall=null;resetTab();if(!composing&&!e.isComposing){checkLength();suggestions();}};
 form.onsubmit=e=>{e.preventDefault();void action('send');};
 $('send').onclick=()=>void action('send');
+$('close').onclick=()=>void action('close');
 window.addEventListener('keydown',e=>{
   if(!state?.open||e.isComposing||e.keyCode===229)return;
   // Do not rely on WebView's implicit form submission. Consume repeats too
