@@ -53,6 +53,7 @@ mod player_limits;
 mod damage;
 mod discord;
 mod paint_factory;
+mod car_handling_read;
 mod vehicle_lights;
 mod vehicle_looks;
 mod vehicle_paint;
@@ -415,7 +416,7 @@ fn main(m: Mod, provider: *const ()) {
         }
         // The server's name for the resources, before their tick: it holds
         // the network.
-        browse::note_current(&ticker);
+        browse::note_current();
         // The server's resources (they take the network's events net's
         // tick queued, and the typed text), then the console (F9).
         timed(&ticker, "resources", || net::tick_resources(&ticker));

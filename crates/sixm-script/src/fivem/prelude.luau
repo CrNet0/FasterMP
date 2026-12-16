@@ -712,7 +712,7 @@ else
     function IsNuiFocused() return false end
 end
 
--- Notices: GTA V builds them from parts; sixm shows the text.
+-- Notices: FiveM builds them from parts; sixm shows the text.
 local note, last_note, last_at = "", "", -10
 local function plain(text) return (text:gsub("~[%w_]-~", "")) end
 local function show_note(ms)
@@ -801,7 +801,8 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector" } do
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+        "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
         host.env[name] = function(...)

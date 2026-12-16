@@ -94,10 +94,15 @@ show(6,[fake[0],fake[2]],true);
 assert(by('members').children.length===2&&document.activeElement===by('members'),'The focus stays in the list when its player leaves');
 post({type:'sixm-roster-start',id:7,total:1,closeKey:'F6'});part(7,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:7});
 assert(by('close-key').textContent==='F6','The close hint shows the bound key');
-assert(by('server').textContent==='SixM','Without a server name: SixM');
+assert(by('server').textContent==='FasterMP','Without a server name: FasterMP');
 post({type:'sixm-roster-start',id:8,total:1,server:"Tide's place"});part(8,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:8});
 assert(by('server').textContent==="Tide's place",'The server name in the header');
 assert(!by('members').querySelector('.avatar'),'No letter avatars');
+assert(by('members').querySelector('.level').hidden,'No level badge without a level');
+post({type:'sixm-roster-start',id:9,total:2});part(9,1,[{...fake[0],level:12},{...fake[1],level:2.5}]);post({type:'sixm-roster-commit',id:9});
+const badges=[...by('members').querySelectorAll('.level')];
+assert(!badges[0].hidden&&badges[0].textContent==='Lv 12'&&badges[0].title==='Level 12','The level badge');
+assert(badges[1].hidden,'A number that is no level shows no badge');
 `,'roster');
 // A server keeps a host's edited files one by one: the new script with a
 // page from before #server and #close-key, and a script that wires #close
@@ -109,6 +114,6 @@ post({type:'sixm-roster-start',id:1,total:2,mode:'free',latency:25});
 post({type:'sixm-roster-part',id:1,first:1,rows:one});post({type:'sixm-roster-commit',id:1});
 assert(!by('roster').hidden&&by('members').children.length===2,'The list shows');
 `;
-check(page,shown,'roster-old-page',{[page]:read(page).replace(/<span id="server">SixM<\/span>/,'SixM').replace(/<kbd id="close-key"[^>]*>.<\/kbd>/,'<kbd>`</kbd>')});
+check(page,shown,'roster-old-page',{[page]:read(page).replace(/<span id="server">FasterMP<\/span>/,'SixM').replace(/<kbd id="close-key"[^>]*>.<\/kbd>/,'<kbd>`</kbd>')});
 check(page,shown,'roster-old-script',{[script]:"document.getElementById('close').addEventListener('click',()=>{});\n"+read(script)});
 }finally{fs.rmSync(tmp,{recursive:true,force:true});}

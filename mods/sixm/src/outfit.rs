@@ -16,6 +16,8 @@ mod variants;
 mod hat;
 #[path = "barber.rs"]
 mod barber;
+#[path = "outfit_strip.rs"]
+mod strip;
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 pub(crate) use own::{Look, MOST_ITEMS};
@@ -314,6 +316,35 @@ fn enqueue_put_on(
         .enqueue(ped, model, item, keyed)
 }
 
+/// The people scripts on this game placed (`peds.place`) that are being
+/// dressed: the queue's commit-time check for their items.
+static PLACED: LazyLock<Mutex<std::collections::HashSet<Guid>>> = LazyLock::new(Default::default);
+
+/// These are the placed people being dressed now; any other's items are
+/// dropped at commit time.
+pub(crate) fn set_placed(peds: std::collections::HashSet<Guid>) {
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = peds;
+}
+
+/// Queues an item for `dress`: a placed person's go in as such, other
+/// players' copies' as the network's.
+fn enqueue_dressing(
+    placed: bool,
+    ped: Guid,
+    model: u64,
+    item: u32,
+    keyed: Option<(u32, u32)>,
+) -> queue::EnqueueResult {
+    if !placed {
+        return enqueue_put_on(ped, model, item, keyed);
+    }
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .enqueue_placed(ped, model, item, keyed)
+}
+
 /// Whether a queued apply still belongs to the look `items`/`variants`: its
 /// item is still wanted, and a colour key it carries is the one now wanted
 /// (the base key when none is).
@@ -366,6 +397,10 @@ impl queue::MetaPedOps for GameMetaPedOps<'_> {
 
     fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool {
         crate::puppets::is_active_ped_puppet(ped, expected_model)
+    }
+
+    fn is_placed(&mut self, ped: Guid) -> bool {
+        PLACED.lock().unwrap_or_else(|e| e.into_inner()).contains(&ped)
     }
 
     fn is_ped_live(&mut self, ped: Guid) -> bool {
@@ -443,6 +478,14 @@ impl own::Game for OwnGame<'_> {
         Some(own::Look { items, variants })
     }
 
+    fn read_drawn(&mut self, ped: Guid) -> Option<own::Look> {
+        // What the look others get is read from: each drawn piece the game
+        // confirms is worn, with its colour.
+        let records = variants::ordinary_records(ped, None)?;
+        let (items, variants) = confirmed_render(records, |item| wearing(self.m, ped, item))?;
+        Some(own::Look { items, variants })
+    }
+
     fn is_clothing(&mut self, ped: Guid, model: u64, item: u32) -> Option<bool> {
         variants::known_wearable(ped, model, item)
     }
@@ -464,6 +507,10 @@ impl own::Game for OwnGame<'_> {
             n::_REMOVE_CLOTHING_ITEM_FROM_PED,
             &Args::new().guid(ped).hash(item),
         );
+    }
+
+    fn strip(&mut self, ped: Guid) -> Result<usize, String> {
+        strip::strip(ped)
     }
 
     fn enqueue(
@@ -512,12 +559,12 @@ fn own_state() -> std::sync::MutexGuard<'static, own::Own> {
 }
 
 /// `skin.outfit(look)` from the script of `owner`: put these clothes on the
-/// player. Whether the build can do it is checked here, the rest in `own`.
-pub(crate) fn script_ask(m: &Mod, owner: &str, look: own::Look) -> Result<(), String> {
+/// player (with `replace`, after taking the rest off). Whether the build can do it is checked here, the rest in `own`.
+pub(crate) fn script_ask(m: &Mod, owner: &str, look: own::Look, replace: bool) -> Result<(), String> {
     if base().is_none() {
         return Err("clothes cannot be changed on this game build".into());
     }
-    own_state().ask(&mut OwnGame { m }, owner, look)
+    own_state().ask_as(&mut OwnGame { m }, owner, look, replace)
 }
 
 /// `skin.outfit()`: what the player wears now.
@@ -526,6 +573,13 @@ pub(crate) fn script_read(m: &Mod) -> Result<own::Look, String> {
         return Err("clothes cannot be read on this game build".into());
     }
     own_state().read(&mut OwnGame { m })
+}
+
+/// Takes the clothes and accessories off a ped this game made (a placed
+/// person), never its body, face or hair: how many categories came off, or why
+/// none did.
+pub(crate) fn strip_ped(ped: Guid) -> Result<usize, String> {
+    strip::strip(ped)
 }
 
 /// `skin.outfit_done()`: items on, and items asked for.
@@ -601,6 +655,8 @@ pub struct Dressed {
     variant_verified: usize,
     variant_attempts: Vec<(u32,u8)>,
     hat: hat::Replica,
+    /// A person a script placed, not another player's copy.
+    placed: bool,
 }
 
 impl Dressed {
@@ -608,6 +664,12 @@ impl Dressed {
     pub fn count(&self) -> usize {
         self.verified
     }
+}
+
+/// Dresses a person a script placed in `items`, as [`dress`] does a copy.
+pub(crate) fn dress_placed(m: &Mod, dressed: &mut Dressed, ped: Guid, model: u64, items: &[u32], variants: &[(u32, u32)]) {
+    dressed.placed = true;
+    dress(m, dressed, ped, model, items, variants);
 }
 
 /// Dresses `ped` in `items`, and takes off what it was given before that
@@ -620,7 +682,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
-        *dressed = Dressed { ped: Some(ped), ready: Some(now + Duration::from_secs(1)), ..Default::default() };
+        *dressed = Dressed { ped: Some(ped), ready: Some(now + Duration::from_secs(1)), placed: dressed.placed, ..Default::default() };
         dressed.hat.bare = bare;
     }
     let same = dressed.items == items && dressed.variants == variants;
@@ -662,7 +724,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                         dressed.variant_attempts.retain(|&(i,_)| i != item);
                     } else if current.is_some() && has_variant_attempt(&dressed.variant_attempts, item) {
                         if let Some(ctx) = variant_context(ped, item, v) {
-                            match enqueue_put_on(ped, model, item, Some((ctx, v))) {
+                            match enqueue_dressing(dressed.placed, ped, model, item, Some((ctx, v))) {
                                 queue::EnqueueResult::Queued => {
                                     reserve_variant_attempt(&mut dressed.variant_attempts, item);
                                     variant_put += 1;
@@ -689,7 +751,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
                 let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
                     .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
-                match enqueue_put_on(ped, model, item, keyed.or(context_default)) {
+                match enqueue_dressing(dressed.placed, ped, model, item, keyed.or(context_default)) {
                     queue::EnqueueResult::Queued => {
                         put += 1;
                         if keyed.is_some() { variant_put += 1; }
@@ -1202,6 +1264,7 @@ mod tests {
     impl queue::MetaPedOps for Wears {
         fn is_local_player(&mut self, _: Guid) -> bool { false }
         fn is_active_puppet(&mut self, _: Guid, model: u64) -> bool { model == self.0 }
+        fn is_placed(&mut self, _: Guid) -> bool { false }
         fn is_ped_live(&mut self, _: Guid) -> bool { true }
         fn is_dead(&mut self, _: Guid) -> bool { false }
         fn model_changing(&mut self) -> bool { false }
