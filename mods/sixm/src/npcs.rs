@@ -976,15 +976,26 @@ fn empty_moving(m: &Mod, car: Guid, player: Guid) -> bool {
     {
         return false;
     }
-    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-        .and_then(|r| world::capped_passengers(r.int()))
-        .map(|passengers| (-1..passengers).map(|seat| world::seat_occupant(m, car, seat).map(|who| who.is_none())).collect());
-    crate::ghost_cars::eligible(&crate::ghost_cars::Reads {
-        mission: m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).map(|r| r.bool()),
-        speed: m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).map(|r| r.float()),
-        seats,
-        driver_free: m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|r| r.bool()),
-    })
+    // Read in order, cheapest first, and stop at the first read that rules
+    // the car out: most cars near us are parked, and cost two calls, as
+    // before. What was read goes to the pure check all the same.
+    use crate::ghost_cars::{Reads, eligible};
+    let mut r = Reads { mission: None, speed: None, seats: None, driver_free: None };
+    r.mission = m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).map(|v| v.bool());
+    if r.mission != Some(false) { return false; }
+    r.speed = m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).map(|v| v.float());
+    if !r.speed.is_some_and(crate::ghost_cars::moving) { return false; }
+    let Some(passengers) = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
+        .and_then(|v| world::capped_passengers(v.int())) else { return false };
+    let mut seats = Vec::new();
+    for seat in -1..passengers {
+        let empty = world::seat_occupant(m, car, seat).map(|who| who.is_none());
+        seats.push(empty);
+        if empty != Some(true) { return false; }
+    }
+    r.seats = Some(seats);
+    r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+    eligible(&r)
 }
 
 /// What we do with an NPC the server handed to us.
