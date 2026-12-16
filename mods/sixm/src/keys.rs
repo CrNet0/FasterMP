@@ -426,7 +426,28 @@ fn pad_label(bits: u32) -> String {
 fn clash(a: Action, b: Action) -> bool {
     modal(a) == modal(b) || [a, b].iter().any(|x| matches!(x, Menu | Console))
 }
+/// Whether two key codes are one key on the layout whose key under Esc is
+/// `under`: Backtick and that layout's own code for it are (Backslash, 0xDC,
+/// on a German one).
+fn same_key(a: u32, b: u32, under: Option<u32>) -> bool {
+    placed(a, under) == placed(b, under)
+}
+/// The key `a` answers to now: none for a Backtick binding while another
+/// action that can't share a key is bound to the layout's own code for the
+/// key under Esc. That one was chosen for this key, and both firing on one
+/// press is worse than either; Settings won't save the pair again.
+fn answers_to(p: &Profile, a: Action, under: Option<u32>) -> u32 {
+    let k = p[a as usize].key;
+    let taken = |u: u32| ACTIONS.iter().any(|&(o, ..)| o != a && clash(a, o) && p[o as usize].key == u);
+    match under {
+        Some(u) if k == BACKTICK && u != BACKTICK && taken(u) => 0,
+        _ => k,
+    }
+}
 fn validate(p: &Profile) -> Result<(), String> {
+    validate_on(p, under_escape())
+}
+fn validate_on(p: &Profile, under: Option<u32>) -> Result<(), String> {
     for (i, (action, _, label, _, _)) in ACTIONS.iter().enumerate() {
         let b = p[i];
         if !(key_ok(b.key) || matches!(action, Talk | Radio) && hold_key(b.key)) || !pad_ok(b.pad) {
@@ -458,7 +479,7 @@ fn validate(p: &Profile) -> Result<(), String> {
             if !clash(*action, *other) {
                 continue;
             }
-            if b.key != 0 && p[j].key == b.key {
+            if b.key != 0 && p[j].key != 0 && same_key(p[j].key, b.key, under) {
                 return Err(format!(
                     "{} is assigned to {other_label} and {label}.",
                     name_of(b.key)
@@ -537,7 +558,7 @@ pub fn name(m: &Mod, a: Action) -> String {
     name_of(of(m, a))
 }
 pub fn of(m: &Mod, a: Action) -> u32 {
-    all(m)[a as usize].key
+    answers_to(&all(m), a, under_escape())
 }
 fn pad_bits(m: &Mod, a: Action) -> u32 {
     all(m)[a as usize].pad
@@ -591,8 +612,8 @@ pub fn hot_toggle(m: &Mod, allowed: bool) -> bool {
         READY.store(false, Ordering::Relaxed);
         return false;
     }
-    let b = all(m)[HotMic as usize];
-    let held = b.key != 0 && down(m, b.key) || pad_held(m, HotMic);
+    let key = of(m, HotMic);
+    let held = key != 0 && down(m, key) || pad_held(m, HotMic);
     let edge = pressed(m, HotMic);
     READY.swap(!held, Ordering::Relaxed) && edge
 }
@@ -609,7 +630,8 @@ pub fn radio_held(m: &Mod, was: bool) -> bool {
 }
 fn held(m: &Mod, action: Action, was: bool) -> bool {
     let b = all(m)[action as usize];
-    let key = b.key != 0 && down(m, b.key);
+    let k = of(m, action);
+    let key = k != 0 && down(m, k);
     key || b.pad != 0
         && crate::pad_source::sample(m).is_some_and(|p| pad_matches(p.buttons, b.pad) || was && p.buttons & b.pad == b.pad)
 }
@@ -667,9 +689,9 @@ pub fn types_nothing(m: &Mod, id: &str, pad: bool) -> bool {
 /// on F3 and A only the first.
 pub fn pressed_past_box(m: &Mod, id: &str) -> bool {
     index(id).is_some_and(|a| {
-        let b = all(m)[a as usize];
-        let key_hit = || m.key_pressed(on_layout(b.key)) && !reserved(b.key, |key| m.key_down(key));
-        reaches(b.key, b.pad, key_hit, || pad_pressed(m, a))
+        let (k, b) = (of(m, a), all(m)[a as usize]);
+        let key_hit = || m.key_pressed(on_layout(k)) && !reserved(k, |key| m.key_down(key));
+        reaches(k, b.pad, key_hit, || pad_pressed(m, a))
     })
 }
 fn reaches(key: u32, pad: u32, key_hit: impl Fn() -> bool, pad_hit: impl Fn() -> bool) -> bool {
@@ -835,6 +857,10 @@ pub fn save_model(m: &Mod, body: &Value) -> Result<(), String> {
 /// `p` with `a`'s key (or its button) changed to `to`. What had it before gets
 /// `a`'s old one, or none where it can't take that.
 fn assign(p: &Profile, a: Action, pad: bool, to: u32) -> Result<(Profile, Vec<Action>), String> {
+    assign_on(p, a, pad, to, under_escape())
+}
+fn assign_on(p: &Profile, a: Action, pad: bool, to: u32, under: Option<u32>) -> Result<(Profile, Vec<Action>), String> {
+    let validate = |p: &Profile| validate_on(p, under);
     fn slot(b: &mut Binding, pad: bool) -> &mut u32 {
         if pad { &mut b.pad } else { &mut b.key }
     }
@@ -844,7 +870,9 @@ fn assign(p: &Profile, a: Action, pad: bool, to: u32) -> Result<(Profile, Vec<Ac
     // The choice by itself has to be a good one before anything gives way.
     let mut moved = Vec::new();
     for &(other, ..) in &ACTIONS {
-        if to != 0 && other != a && clash(a, other) && *slot(&mut next[other as usize], pad) == to {
+        let had = *slot(&mut next[other as usize], pad);
+        let same = if pad { had == to } else { had != 0 && same_key(had, to, under) };
+        if to != 0 && other != a && clash(a, other) && same {
             *slot(&mut next[other as usize], pad) = 0;
             moved.push(other);
         }
@@ -973,6 +1001,30 @@ mod tests {
         assert_eq!(placed(BACKTICK, None), BACKTICK);
         assert_eq!(named(0xC0, None), Some(BACKTICK));
         assert_eq!((placed(vk::F3, Some(0xDF)), named(vk::F3, Some(0xDF))), (vk::F3, Some(vk::F3)));
+    }
+
+    #[test]
+    fn backslash_bound_on_a_german_layout_is_not_backtick_too() {
+        // German: the key under Esc (^) is 0xDC, Backslash's code. Roster is
+        // on Backtick by default; Talk was bound to that key before.
+        let de = Some(0xDC);
+        let mut p = defaults();
+        assert_eq!(p[Roster as usize].key, BACKTICK);
+        p[Talk as usize].key = 0xDC;
+        // One key for both: Settings won't save it there, and elsewhere it
+        // is two keys as before.
+        assert!(validate_on(&p, de).is_err());
+        assert!(validate_on(&p, Some(0xC0)).is_ok());
+        assert!(validate_on(&p, None).is_ok());
+        // Saved like that already: only Talk, the one bound to the key itself.
+        assert_eq!((answers_to(&p, Roster, de), answers_to(&p, Talk, de)), (0, 0xDC));
+        assert_eq!(answers_to(&p, Roster, Some(0xC0)), BACKTICK);
+        // Binding Talk to that key there takes it from Roster, which gets
+        // Talk's old key, as any clash in Settings does.
+        let d = defaults();
+        let (q, moved) = assign_on(&d, Talk, false, 0xDC, de).unwrap();
+        assert_eq!((q[Talk as usize].key, q[Roster as usize].key, moved), (0xDC, d[Talk as usize].key, vec![Roster]));
+        assert!(validate_on(&q, de).is_ok());
     }
 
     use super::*;
