@@ -57,9 +57,9 @@ pub const VOICE_EFFECTS: u32 = 1 << 25;
 /// Bits that work not yet on main has taken, so no feature here takes one too: two builds
 /// that read one bit two ways agree to a feature only one of them has. A pull request that
 /// takes a bit adds it here; the one that lands it on main moves it to its feature.
-/// `1 << 20` stream models (branch feat/stream-models), `1 << 24` grapple renewal (#634)
-/// and wanted levels (#504), `1 << 30` law tags (#505).
-const CLAIMED: u32 = 1 << 20 | 1 << 24 | 1 << 30;
+/// `1 << 20` stream models (branch feat/stream-models), `1 << 24` wanted levels (#504),
+/// `1 << 26` grapple renewal (#634), `1 << 30` law tags (#505).
+const CLAIMED: u32 = 1 << 20 | 1 << 24 | 1 << 26 | 1 << 30;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -282,6 +282,23 @@ mod tests {
             assert_eq!(bits & voice, voice);
             assert_eq!(negotiate(other, offer()).unwrap() & (VOICE_EFFECTS | bit), 0);
         }
+    }
+    /// Grapple renewal (#634) on `1 << 26`: a game with it and without voice effects, on a
+    /// server with voice effects, is agreed exactly what a game from before voice effects is
+    /// (`Client::connect_without_voice_effects`), so it hears every frame plain. The same holds
+    /// the other way round, and a game with both gets voice effects.
+    #[test]
+    fn a_grapple_renewal_game_hears_plain_voice() {
+        let renew = 1 << 26;
+        let voice = COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | GRAPPLE;
+        let grapple_only = (ENABLED & !VOICE_EFFECTS) | renew;
+        assert_eq!(accepted(Some(grapple_only)), offer_without(VOICE_EFFECTS), "client with renewal, server with effects");
+        let bits = negotiate(grapple_only, offer()).unwrap();
+        assert_eq!(bits & (VOICE_EFFECTS | renew), 0, "server with renewal, client with effects");
+        assert_eq!(bits & voice, voice);
+        let both = ENABLED | renew;
+        assert_eq!(accepted(Some(both)), offer());
+        assert_eq!(negotiate(both, offer()), offer());
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
