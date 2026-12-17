@@ -3069,7 +3069,9 @@ impl Runtime {
         })?;
         // What the player's Discord shows while here, when the server has its
         // own Discord application (`[discord] app`): words, or nil for ours.
-        vm.function("discord", "presence", |lua, words: Value| {
+        // The view the tick handed over: never NET, which the tick holds.
+        let shared = self.shared.clone();
+        vm.function("discord", "presence", move |lua, words: Value| {
             let words = match sixm_script::to_json(lua, Variadic::from_iter([words]))?.pop() {
                 Some(Json::Object(t)) => {
                     Some(crate::discord::words(&t).map_err(mlua::Error::runtime)?)
@@ -3082,7 +3084,8 @@ impl Runtime {
                     ));
                 }
             };
-            Ok(crate::discord::presence(crate::net::discord(), words))
+            let app = shared.borrow().view.as_ref().and_then(|v| v.discord);
+            Ok(crate::discord::presence(app, words))
         })?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {

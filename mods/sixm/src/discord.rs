@@ -12,6 +12,9 @@ const LIMIT: usize = 16 * 1024;
 const SHORT: Duration = Duration::from_millis(250);
 const GAP: Duration = Duration::from_secs(15);
 const PREF: &str = "discord.txt";
+/// Whether a server with its own application may show it and its scripts'
+/// words: off unless the player turned it on.
+const SERVERS: &str = "discord-servers.txt";
 fn configured(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
@@ -30,6 +33,12 @@ struct State {
     app: u64,
     /// What that server's scripts show (`discord.presence`), in place of our words.
     custom: Option<Value>,
+    /// The player let servers show their own application and words.
+    servers: bool,
+}
+/// The application shown: the server's only if the player allowed it.
+fn shown_app(s: &State) -> u64 {
+    if s.servers { s.app } else { 0 }
 }
 /// What is shown (the low 2 bits) and since when, in seconds since 1970: one
 /// value, so the two always belong together. 0: not known yet.
@@ -120,6 +129,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 pub fn preferences() -> Option<bool> {
     available().then(|| state().on)
 }
+pub fn server_preferences() -> Option<bool> {
+    available().then(|| state().servers)
+}
 /// On for a player who never chose; off for "off", and for a choice that
 /// cannot be read.
 fn wanted(pref: std::io::Result<String>) -> bool {
@@ -133,7 +145,8 @@ pub fn start(m: &Mod) {
         return;
     }
     let on = wanted(std::fs::read_to_string(m.data_dir().join(PREF)));
-    *state() = State { on, ..Default::default() };
+    let servers = std::fs::read_to_string(m.data_dir().join(SERVERS)).is_ok_and(|p| p.trim() == "on");
+    *state() = State { on, servers, ..Default::default() };
     let worker = thread::Builder::new().name("sixm-presence".into()).spawn(|| run(&STATE, pipe)).ok();
     *WORKER.lock().unwrap() = worker;
     m.on_unload(|| {
@@ -175,6 +188,22 @@ pub fn save(m: &Mod, on: bool) -> Result<String, String> {
         return Err("Saved. Restart SixM to try Discord again.".into());
     }
     Ok(if on { "Discord sharing on." } else { "Discord sharing off." }.into())
+}
+pub fn save_servers(m: &Mod, on: bool) -> Result<String, String> {
+    let pref = if on { "on" } else { "off" };
+    let saved = std::fs::create_dir_all(m.data_dir()).and_then(|_| std::fs::write(m.data_dir().join(SERVERS), pref));
+    let mut s = state();
+    let was = shown_app(&s);
+    s.servers = on && saved.is_ok();
+    s.clear = s.clear || shown_app(&s) != was;
+    drop(s);
+    if let Some(t) = WORKER.lock().unwrap().as_ref() {
+        t.thread().unpark()
+    }
+    if saved.is_err() {
+        return Err("Servers' own Discord status off for now. Couldn't save.".into());
+    }
+    Ok(if on { "Servers may show their own Discord status." } else { "Servers' own Discord status off." }.into())
 }
 /// Discord's pipe, whose reads and writes return at once.
 struct Pipe(std::fs::File);
@@ -252,7 +281,7 @@ struct Pace {
     retry: u64,
 }
 fn session(p: &mut (impl Read + Write), state: &Mutex<State>, pace: &mut Pace) -> Option<()> {
-    let app = state.lock().ok()?.app;
+    let app = shown_app(&*state.lock().ok()?);
     let id = if app == 0 { APP.to_owned() } else { app.to_string() };
     send(p, 0, json!({"v":1,"client_id":id}).to_string().as_bytes())?;
     let mut ready = false;
@@ -264,7 +293,7 @@ fn session(p: &mut (impl Read + Write), state: &Mutex<State>, pace: &mut Pace) -
     loop {
         let (exit, custom) = {
             let s = state.lock().ok()?;
-            (s.stop || !s.on || s.clear || s.app != app, s.custom.clone())
+            (s.stop || !s.on || s.clear || shown_app(&s) != app, s.custom.clone().filter(|_| app != 0))
         };
         if exit {
             if !last.is_null() {
@@ -525,7 +554,23 @@ mod tests {
         assert!(s.lock().unwrap().clear, "a new app starts a new session");
         // As `run` does before it opens one.
         s.lock().unwrap().clear = false;
-        s.lock().unwrap().custom = Some(shown);
+        s.lock().unwrap().custom = Some(shown.clone());
+        // Not allowed by the player (the default): ours, and our words.
+        let mut p = Fake {
+            switch: Some(&s),
+            ..Default::default()
+        };
+        send(p.input.get_mut(), 1, READY).unwrap();
+        session(&mut p, &s, &mut Pace::default()).unwrap();
+        let sent = frames(&p.out);
+        assert_eq!(sent[0].1["client_id"], APP);
+        assert_ne!(sent[1].1["args"]["activity"]["details"], "SixBR");
+        assert!(sent[1].1["args"]["activity"]["state"].is_null());
+        {
+            let mut s = s.lock().unwrap();
+            s.on = true;
+            s.servers = true;
+        }
         let mut p = Fake {
             switch: Some(&s),
             ..Default::default()

@@ -172,8 +172,10 @@ never your server. With your own Discord application, your client scripts can
 show your server's name and their own words on the profiles of players here
 ([`discord.presence`](../modding/reference.md#client)). Make the application in
 Discord's developer portal; its name is what profiles show, and its Rich
-Presence art assets are the images scripts can name. Players who turned
-Discord off in their settings show nothing, as before. Older games ignore it.
+Presence art assets are the images scripts can name. Only players who turned
+on **Let servers show their own status on Discord** (off by default) show it;
+the others show SixM's words, or nothing if they turned Discord off. Older
+games ignore it.
 
 | Key | Type | Default | Allowed values and effect | Example value |
 | --- | --- | --- | --- | --- |

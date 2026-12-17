@@ -113,10 +113,13 @@ spawn completed. See [log locations and safe reporting](troubleshooting.md#repor
 ## Discord
 
 If Discord's desktop app is open, your profile shows that you play SixM: “In the menus”, “Story mode” or
-“Playing online”, and for how long. Never who is there or any address, and never which server, unless
-that server has its own Discord application (`[discord]` in its settings): while you play there, your
-profile shows that server's name and the words its scripts choose (what you are doing there, say),
-and goes back to SixM's when you leave.
+“Playing online”, and for how long. Never which server, who is there or any address.
 
 It's on unless you turn it off: **Settings > General > Show FasterMP on Discord**, or `mod sixm discord off`.
 Your profile clears right away and it stays off.
+
+A server can have its own Discord application (`[discord]` in its settings). It is shown only if you turn
+on **Settings > General > Let servers show their own status on Discord**, or `mod sixm discord servers on`;
+it's off unless you do. Then, while you play on such a server, your profile shows that server's name and
+whatever text and images its scripts choose, which can be anything, names included. It goes back to
+SixM's when you leave, and `mod sixm discord servers off` stops it. Servers are never told which you chose.

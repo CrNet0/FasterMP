@@ -825,7 +825,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "save" => free_save::command(m, w.next()),
         "discord" if discord::available() => match (w.next(), w.next()) {
             (Some(arg @ ("on" | "off")), None) => discord::save(m, arg == "on"),
-            _ => Err("discord on|off".into()),
+            (Some("servers"), Some(arg @ ("on" | "off"))) => discord::save_servers(m, arg == "on"),
+            _ => Err("discord on|off, or discord servers on|off".into()),
         },
         "bind" => keys::command(m, w.next(), w.next()),
         "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("SixM settings opened.".into())},
