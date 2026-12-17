@@ -53,7 +53,13 @@ pub const GESTURES: u32 = 1 << 22;
 pub const GESTURE_READY: u32 = 1 << 23;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
-pub const VOICE_EFFECTS: u32 = 1 << 24;
+pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// Bits that work not yet on main has taken, so no feature here takes one too: two builds
+/// that read one bit two ways agree to a feature only one of them has. A pull request that
+/// takes a bit adds it here; the one that lands it on main moves it to its feature.
+/// `1 << 20` stream models (branch feat/stream-models), `1 << 24` grapple renewal (#634)
+/// and wanted levels (#504), `1 << 30` law tags (#505).
+const CLAIMED: u32 = 1 << 20 | 1 << 24 | 1 << 30;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -142,6 +148,7 @@ const _: () = {
         i += 1;
     }
     assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
+    assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
@@ -250,6 +257,31 @@ mod tests {
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
         assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY | VOICE_EFFECTS));
+    }
+    /// Builds with and without voice effects, and builds that read a claimed bit as their own
+    /// feature, keep every other voice bit and never agree to voice effects: the server then
+    /// sends tag 5 frames, which every game plays.
+    #[test]
+    fn voice_effects_need_both_sides_and_ride_on_no_claimed_bit() {
+        let voice = COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE;
+        let without = ENABLED & !VOICE_EFFECTS;
+        for (server, client) in [(ENABLED, without), (without, ENABLED)] {
+            let bits = negotiate(server, Some(client)).unwrap();
+            assert_eq!(bits & VOICE_EFFECTS, 0);
+            assert_eq!(bits & voice, voice, "radio and plain voice stay");
+        }
+        assert_eq!(offer_without(VOICE_EFFECTS), negotiate(without, Some(ENABLED)));
+        let mut claimed = CLAIMED;
+        while claimed != 0 {
+            let bit = claimed & claimed.wrapping_neg();
+            claimed &= !bit;
+            assert_eq!(accepted(Some(bit)), None, "{bit:#x} is no feature here");
+            let other = without | bit;
+            let bits = accepted(Some(other)).unwrap();
+            assert_eq!(bits & (VOICE_EFFECTS | bit), 0, "a build that reads {bit:#x} as its own");
+            assert_eq!(bits & voice, voice);
+            assert_eq!(negotiate(other, offer()).unwrap() & (VOICE_EFFECTS | bit), 0);
+        }
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
