@@ -247,6 +247,7 @@ fn threads_wait_and_handlers_have_a_source() {
     let quiet = vm.fire_net("hello", Some(3), &[json!({"x": 1, "y": 2, "z": 4}), json!([null, null, "x", 1])]);
     assert!(quiet.is_empty(), "{quiet:?}");
     vm.command("w", 3, &["one".into()], "w one").unwrap().unwrap();
+    // A departure with a reason still reaches playerDropped as the fixed "left".
     vm.fire("player_left", &[json!({"id": 3}), json!("timeout")]);
     let errors = run_for(&vm, 60);
     assert!(errors.len() == 1 && errors[0].contains("broken"), "{errors:?}");
@@ -255,7 +256,7 @@ fn threads_wait_and_handlers_have_a_source() {
     let find = |n: &str| said.iter().find(|(x, _)| x == n).map(|(_, a)| Json::from(a.clone())).unwrap_or_default();
     assert_eq!(find("net 3 back"), json!([4, "vector3", 1, true]));
     assert_eq!(find("net 3 cmd"), json!(["p", "one", {"x": 1, "y": 2, "z": 3}]));
-    assert_eq!(find("others gone"), json!([3, "timeout"]));
+    assert_eq!(find("others gone"), json!([3, "left"]));
 }
 
 #[test]
