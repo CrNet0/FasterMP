@@ -1,4 +1,4 @@
-# Contributing to SixM
+# Contributing to FasterMP
 
 Thanks for helping. Please read this first: whatever is merged into `main` goes out in the next release,
 and the public servers and every player's mod update themselves from releases. So nothing goes straight to
@@ -32,9 +32,28 @@ tested in CI: say in your pull request what you checked in the game and what you
 4. Run the tests above and `cargo fmt`. A pull request must pass the test workflow.
 5. Open the pull request and fill in the template. A maintainer merges, and it goes out in the next release.
 
+### Size of a pull request
+
+Big changes are welcome: they just land as a few smaller pull requests rather than one.
+
+- **One feature or fix per pull request.** A refactor goes in its own pull request, apart from the feature that needs it.
+- **Aim for under about 1,500 changed lines.** A new self-contained module (its own file or folder) can be larger.
+- **Core network code goes first and small.** Changes to `crates/larp-net` (server, protocol, client),
+  combat, puppets and object sync land in their own pull request before the feature built on them.
+- **Big work lands as a stack.** Open the first piece against `main`; open the next ones once it is merged,
+  or say clearly that they depend on it. Don't point a pull request at another pull request's branch: it
+  never reaches `main`.
+- **Rebased on current `main`** and green in CI before review.
+- **Say how you tested it in the game.** For anything that changes what other players see (sync, combat,
+  vehicles, traffic), tell us how many players, for how long, on which runner, and post any crash logs
+  (remove your Windows user name, folder paths, IP addresses and keys from them first).
+  For large sync changes the maintainers will also run a crowd test and can set up a test slot with players.
+
+If you aren't sure how to split something, open an issue or ask in the Fluxer first: we're happy to help.
+
 ## Rules of the project
 
-- **No Rockstar or Xbox Live connections and no ROS bypass.** SixM's multiplayer is its own.
+- **No Rockstar or Xbox Live connections and no ROS bypass.** FasterMP's multiplayer is its own.
 - No game files, assets, keys or dumps in the repository. `*.key`, `*.pem`, `*.cert` and `.env*` are ignored
   on purpose: keep them out of commits.
 - Natives and findings go in `crates/larp-mod-api/natives/ours.json` with `tested` set only once you have
@@ -45,7 +64,7 @@ tested in CI: say in your pull request what you checked in the game and what you
 
 ## Credits
 
-SixM builds on other people's work, and that credit must stay.
+FasterMP builds on other people's work, and that credit must stay.
 
 - **Keep every licence notice and credit line.** Don't remove or shorten the licence beside the natives
   list (`crates/larp-mod-api/natives`, MIT), the jQuery notice in `crates/sixm-nui-host`, the `LICENSE`
@@ -55,7 +74,7 @@ SixM builds on other people's work, and that credit must stay.
   Only bring in code whose licence is compatible with GPL-3.0-or-later. If you are not sure, ask first.
 - **Your own work is credited to you** in the git history, so commit under the name you want shown. A
   `Co-Authored-By:` line is welcome when someone else helped.
-- **Forks and mods built on SixM** must keep the same: the `LICENSE`, the credits above, and a note that
+- **Forks and mods built on FasterMP** must keep the same: the `LICENSE`, the credits above, and a note that
   they are modified.
 
 ## Reporting a bug

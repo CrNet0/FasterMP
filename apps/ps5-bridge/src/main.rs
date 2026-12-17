@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! sixm-ps5-bridge: joins a SixM server for a PS5 player, using SixM's own
+//! sixm-ps5-bridge: joins a FasterMP server for a PS5 player, using FasterMP's own
 //! `larp-net` client unchanged, and relays player states to and from the PS5
 //! over the LAN (protocol SXB1, see PROTOCOL.md).
 //!
@@ -37,9 +37,9 @@ macro_rules! log { ($($a:tt)*) => { println!("{} {}", crate::stamp(), format!($(
 
 mod companion;
 mod host;
-#[cfg(feature = "voice")]
+#[cfg(any(feature = "voice", feature = "voice-link"))]
 mod voice;
-#[cfg(not(feature = "voice"))]
+#[cfg(not(any(feature = "voice", feature = "voice-link")))]
 #[path = "voice_off.rs"]
 mod voice;
 #[cfg(feature = "ps5")]
@@ -118,10 +118,10 @@ fn put_name(b: &mut Vec<u8>, name: &str, max: usize) {
     b.extend_from_slice(n);
 }
 
-struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
+struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
+    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, ps5_voice: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
         companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into() };
     let mut it = arg_list().into_iter();
     while let Some(x) = it.next() {
@@ -138,6 +138,9 @@ fn args() -> Result<Args, String> {
             "--no-feed" => a.feed = false,
             "--feed" => a.feed = true,
             "--open-mic" => a.open_mic = true,
+            // voice through the PS5's own mic and TV: off unless asked for, until the game side stops its mic by
+            // itself when the bridge goes quiet (PROTOCOL.md, SPEAK)
+            "--ps5-voice" => a.ps5_voice = true,
             "--list" => a.list = val()?,
             "--cache" => a.cache = val()?.into(),
             "--loader" => a.loader = Some(val()?),
@@ -321,6 +324,7 @@ fn main() {
     let mut panels: [Option<host::Panel>; 2] = [None, None];
     let mut notices: std::collections::VecDeque<String> = Default::default();
     let mut pad_held = 0u32;      // buttons held, newest PAD
+    let mut pad_seen = Instant::now() - Duration::from_secs(60); // when the newest PAD came
     let mut pad_edges = 0u32;     // pressed since the last script tick
     let mut last_host_tick = Instant::now();
     let mut capture_sent = (false, false);
@@ -330,7 +334,7 @@ fn main() {
     // the server browser
     let mut servers: Vec<larp_net::list::Listed> = Vec::new();
     let mut servers_note = String::from("not fetched yet");
-    // M15c: the server browser on the TV (SixM's menu action, R1 + Up)
+    // M15c: the server browser on the TV (FasterMP's menu action, R1 + Up)
     let mut browser = Browser::default();
     let mut feed_last: Option<host::Panel> = None;
     let mut hot_mic = false;
@@ -343,9 +347,14 @@ fn main() {
     // voice: push-to-talk is the PS5 touchpad held (see PROTOCOL.md), or the companion page button
     let mut voice = voice::Voice::new();
     let mut page_talk = companion::TalkLease::default();
+    #[cfg(feature = "voice-link")]
+    let mut speak_flag = (false, Instant::now());
+    #[cfg(feature = "voice-link")]
+    let mut mic_frames = 0u64;
 
     let mut ps5: Option<SocketAddr> = None;
     let mut ps5_seen = Instant::now() - Duration::from_secs(60);
+    let mut ps5_was_live = false;
     let mut sent_to_ps5: HashMap<u32, u32> = HashMap::new(); // id -> last seq relayed
     let mut known: HashSet<u32> = HashSet::new();
     let mut from_ps5 = 0u64;
@@ -413,12 +422,30 @@ fn main() {
             // until it has been silent for 5 s (a restarted PS5 payload gets a new port).
             if a.ps5.is_some_and(|p| p.ip() != from.ip()) { dropped += 1; continue; }
             if ps5.is_some_and(|p| p != from) && ps5_seen.elapsed() < Duration::from_secs(5) { dropped += 1; continue; }
+            #[cfg(feature = "voice-link")]
+            if b[4] == wire::T_MIC && n == 8 + 640 && ps5 == Some(from) {
+                if !a.ps5_voice { dropped += 1; continue; }
+                if mic_frames == 0 { log!("voice: first mic frame from the PS5"); }
+                mic_frames += 1;
+                voice::from_ps5(&b[8..]);
+                continue;
+            }
             if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT) {
                 if unknown_logged.insert(b[4]) { log!("PS5 sent unknown type {} (logged once)", b[4]); }
                 dropped += 1;
                 continue;
             }
-            if ps5 != Some(from) { log!("PS5 at {from}"); }
+            if ps5 != Some(from) {
+                log!("PS5 at {from}");
+                // a new session of the game side: nothing held or switched on carries over to it
+                #[cfg(feature = "voice-link")]
+                if let Some(old) = ps5 { let _ = sock.send_to(&voice::release_ps5(), old); }
+                if hot_mic { log!("hot mic off (a new PS5 session)"); }
+                hot_mic = false;
+                pad_held = 0;
+                #[cfg(feature = "voice-link")]
+                { speak_flag = (false, Instant::now() - Duration::from_secs(1)); }
+            }
             ps5 = Some(from);
             ps5_seen = Instant::now();
             match b[4] {
@@ -447,6 +474,7 @@ fn main() {
                     if let Some(p) = wire::get_pad(&b[5..]) {
                         pad_edges |= p & !pad_held;
                         pad_held = p;
+                        pad_seen = Instant::now();
                     }
                 }
                 wire::T_TEXT => {
@@ -543,6 +571,7 @@ fn main() {
             host.stop_all();
             client = join(&a, &server, server_fp.as_deref());
             page_talk.clear();
+            hot_mic = false;
         }
 
         stage(5);
@@ -552,6 +581,21 @@ fn main() {
             for id in view.players.keys() { client.ping(*id); }
         }
         let ps5_live = ps5.is_some() && ps5_seen.elapsed() < Duration::from_secs(5);
+        if let (false, true, Some(_to)) = (ps5_live, ps5_was_live, ps5) {
+            log!("PS5 silent for 5 s: mic released, hot mic off");
+            hot_mic = false;
+            #[cfg(feature = "voice-link")]
+            {
+                let _ = sock.send_to(&voice::release_ps5(), _to);
+                speak_flag = (false, Instant::now());
+            }
+        }
+        ps5_was_live = ps5_live;
+        // hot mic belongs to one session on one server: not joined (a drop, a rejoin, another server) ends it, and
+        // only a new press turns it on again
+        if hot_mic && !client.joined() { log!("hot mic off (not joined)"); hot_mic = false; }
+        // PAD comes on every change and about 5 times a second: a held button with no PAD for 1 s is not held any more
+        if pad_seen.elapsed() > Duration::from_secs(1) { pad_held = 0; }
         stage(6);
         if let (true, Some(to)) = (ps5_live, ps5) {
             // remote players' newest states
@@ -601,7 +645,7 @@ fn main() {
             let was_open = browser.open;
             if let Some(i) = browser.pad(edges, pad_held, host.texting(), &servers, &server) { inbox.push(i); }
             if browser.open || was_open { edges = 0; }
-            // hot mic (SixM's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
+            // hot mic (FasterMP's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
             if host::pad_action(edges, pad_held, 0, host::action("hotmic").map_or(0, |a| a.1)) && !host.texting() {
                 hot_mic = !hot_mic;
                 log!("hot mic {}", if hot_mic { "on" } else { "off" });
@@ -639,6 +683,7 @@ fn main() {
                                 sent_to_ps5.clear();
                                 std::mem::replace(&mut client, c).close();
                                 page_talk.clear();
+                                hot_mic = false;
                                 server = addr;
                                 server_fp = fp;
                                 rejoin_at = None;
@@ -665,6 +710,11 @@ fn main() {
             // push-to-talk: the companion page's button, or the PS5's touchpad held
             let talk = page_talk.held(Instant::now()) || a.open_mic || hot_mic || (ps5_live && pad_held & host::pad::TOUCHPAD != 0 && !host.capturing());
             voice.tick(&client, host.running().iter().any(|r| r == "voice"), talk);
+            #[cfg(feature = "voice-link")]
+            if let (true, Some(to)) = (ps5_live, ps5) {
+                let on = a.ps5_voice && client.joined() && host.running().iter().any(|r| r == "voice") && !voice.failed;
+                for d in voice::to_ps5(on, talk, &mut speak_flag) { let _ = sock.send_to(&d, to); }
+            }
             let out = host.tick(&client, &client.view(), &a.name, edges, pad_held);
             for o in &out {
                 match o {
@@ -778,7 +828,7 @@ pub unsafe extern "C" fn getentropy(buf: *mut libc::c_void, len: usize) -> libc:
     if unsafe { getrandom(buf, len, 0) } == len as isize { 0 } else { -1 }
 }
 
-/// M15c: the server browser on the TV, SixM's way (its menu action, R1 + Up): the public list as a
+/// M15c: the server browser on the TV, FasterMP's way (its menu action, R1 + Up): the public list as a
 /// panel on the left box, picked with the controller. Up/Down choose, L1/R1 page, Cross joins,
 /// Square fetches the list again, Circle or R1 + Up closes.
 #[derive(Default)]

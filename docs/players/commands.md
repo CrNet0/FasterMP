@@ -1,9 +1,9 @@
-# SixM commands
+# FasterMP commands
 
-Press **T** and start with a slash for chat. In **F9** type SixM's own commands
+Press **T** and start with a slash for chat. In **F9** type FasterMP's own commands
 without a slash or prefix. For example, `/players` asks the server; `players`
 shows your client's view. While you're on a server, F9 takes its commands too:
-with a slash as in the chat (`/players`), or without one when SixM has no command of that
+with a slash as in the chat (`/players`), or without one when FasterMP has no command of that
 name. The answer comes where the server sends it, usually the chat. Off a
 server a slash changes nothing. `tp` follows the server's rule for the console's movement tools, typed either way,
 unless a resource has a `/tp` of its own. In a runner console that routes mod commands,
@@ -19,7 +19,7 @@ values means.
 
 Anyone can use these with the corresponding [stock resources](../../apps/sixm-server/resources)
 running, except the **admin** rows. A server can add, remove or replace
-resources. SixM handles settings, rebinds and teleport before asking
+resources. FasterMP handles settings, rebinds and teleport before asking
 scripts; running client scripts get the next chance, then the server.
 
 | Chat command | Arguments | Effect |
@@ -36,6 +36,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/say` | `text` | **Admin:** broadcast as the server. |
 | `/time` | `21:30`, `freeze`, `run`, or nothing | **Admin:** set, stop or restart the clock for everyone, or show it. |
 | `/weather` | a name and optionally `now`, `cycle`, `none`, or nothing | **Admin:** change the weather for everyone, or show it. `cycle` lets it change by itself. |
+| `/trafficclean` | `on`, `off`, `set <name> <number>`, `reset`, or nothing | **Admin:** keep busy streets moving: clear stuck traffic and abandoned cars where no player is, and thin traffic when the server is busy. Off until turned on. See [busy streets](../hosting/admin.md#busy-streets). |
 | `/tag` | optional `#id` first, then `on`, `off`, `text word`, `colour name` or `#rrggbb`, `bold on`/`off`, `reset`, `brackets on`/`off`/`default`, or nothing | **Admin:** your own tag before your name in chat and on your nameplate, as `[Admin] Ann`: show or hide it, change its word, colour or bold, or go back to the server's tag (`[admin_tag]` in server.toml). With `#id` first, another admin's (`/tag #5 colour green`); they are told. `brackets` is for every admin's tag at once; `default` goes back to server.toml's. Kept for next time. |
 | `/ban` | `#id [reason]` | **Admin:** remove a non-admin and refuse their current key, and their Fluxer account where the server requires Fluxer. |
 | `/whitelist` | `[on/off/add/remove/refused/after number]` | **Admin:** manage invitations privately. |
@@ -56,6 +57,8 @@ scripts; running client scripts get the next chance, then the server.
 | `/tpwp` | none | Older games: travel to your marker. New games: use `/tp`. |
 | `/meet` | `[#id, go or off]` | Invite everyone in free roam, or one player, to your marker; accept or decline. |
 | `/blips` | `[on/off/status]` | Toggle, set or check local player radar markers. |
+| `/radio` | `[on/off]` | With the `radio` resource, on a server with its own radio station: tunes the car you drive to it, or off it (alone it switches). Also in F3 under Radio while you sit in a car. Everyone in the car and around it hears it, fading out over about 25 m; picking a station on the game's radio wheel tunes it away. `serverradio off` keeps it silent for you. |
+| `/station` | none | **Admin:** how the server's radio station is doing: playing, idle (nobody listening), waiting (and why), and how many hear it. |
 | `/race` | `[join, leave, list or status]`; admins also `new, edit, cp, undo, car, time, weather, save, delete, start, end` | Join a car race, or define one. See [races](#races). |
 | `/weapon` | `[kind or name]` | List kinds, list a kind (`/weapon tools`) or choose by name or unique fragment (`/weapon fishing-rod`). All of them are in F3 under Weapons. Admins by default. Alive, on foot, in free roam. Wait three seconds between requests. |
 | `/car` | `[model]` | Request a shared car. Default `tulip` or use a nonzero hex model hash (up to 16 digits). One per player; wait three seconds between requests (admins don't wait). |
@@ -71,23 +74,22 @@ scripts; running client scripts get the next chance, then the server.
 | `/flip` | none | Turn your overturned car upright. Same rule as `/fix`; nobody may stand right beside it. |
 | `/dv` | none | Remove your `/car` vehicle. |
 | `/ped` | `[reset]` | Open or close the F3 main menu: Vehicles, Characters, pages of other resources, players nearby, settings and controls. Every row is a button. **Find by name** in Vehicles and Characters narrows the list letter by letter; pick a name to use it or pin it for this session (up to eight cars and eight characters). Browser menus also offer larger text. Ping is yours, not each player’s. A request is not a confirmed spawn; `reset` restores your character model. |
-| `/settings` | none | Open SixM settings. |
+| `/settings` | none | Open FasterMP settings. |
 | `/rebinds` | none | Open the controls page. |
 | `/voice` | none | Open voice settings. |
 | `/voicerange` | `whisper`, `normal` or `shout` | Change speaking range. |
 | `/voicemap` | `[on/off/status]` | Show or hide the voice range map: who is around you, inside your range, and talking. Also F11. Needs the browser UI. |
-| `/voicelist` | `[on/off/status]` | Turn the talking list off or on for this session (on by default): who you hear talking, top right, newest on top, up to six with the rest waiting their turn. Needs the browser UI. |
 | `/bug` | `description` | Save a report on the server (first 300 bytes, one per 20 seconds; admins don't wait); see [privacy](privacy.md). |
 | `/bugs` | none | **Admin:** print up to ten latest reports in the server console, not in chat. |
 
 ## F9: everyday use
 
-The [SixM console](../../mods/sixm/src/lib.rs) is local. None of its
+The [FasterMP console](../../mods/sixm/src/lib.rs) is local. None of its
 built-ins needs a server admin role, unless the server keeps a family of its
 tools for its admins or turns it off (`[console]` in
 [server.toml](../hosting/server-toml.md#the-consoles-tools)): cars (`car`,
 `share`, `directcars`, `drop`), people (`spawn`, `clone`, `walker`, `find`,
-`walk`, `stop`, `obey`, `health`, `del`), moves (SixM's own `tp`,
+`walk`, `stop`, `obey`, `health`, `del`), moves (FasterMP's own `tp`,
 `spawnpoint`), code (`eval`, `execute`, `nui press`) and tests (`loopback`,
 `fakelook`, `marker`, `notice`). The console then says so in one line.
 Commands that use a session, resource,
@@ -97,7 +99,7 @@ apply, including permissions on commands sent through `execute`.
 | Console command | Arguments | Effect |
 |---|---|---|
 | `help` | none | Short built-in list, not this full reference. |
-| `rules` | none | Show SixM's basic rules. |
+| `rules` | none | Show FasterMP's basic rules. |
 | `name` | `[new name]` | Show or save the name for next connection. `name unnamed` reopens setup; close F9. |
 | `menu` | `[open/close/classic/enter/switch]` | Toggle browser, open or close it, open classic view, choose the highlighted entry or confirm its mode switch. |
 | `site` | `[url]` | Show or set the server list source. Use a trusted HTTPS list. |
@@ -106,11 +108,11 @@ apply, including permissions on commands sent through `execute`.
 | `join` | `number` or `host:port fingerprint` | Join by list number or with a trusted 64-hex-digit server fingerprint. |
 | `connect` | `invite` or `host[:port]` | Connect directly. |
 | `autojoin` | `[on/off]` | Show or change whether to rejoin at startup. |
-| `discord` | `on` or `off` | Shows SixM on your Discord profile, or stops. On unless you turn it off. |
+| `discord` | `on` or `off` | Shows FasterMP on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
 | `quit` | none | Close the game, as the cross of its window does. The server is told you left. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
-| `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save SixM brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save SixM brings. |
+| `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save FasterMP brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save FasterMP brings. |
 | `players` | none | Show your session and visible players, including round trips when measured. |
 | `peoplestate` | none | Show the game's counts of people and of requests that wait, for a report about invisible players. |
 | `pause` | `[status/trace]` | Show whether the world keeps running behind the pause menu, the game's pause tokens and clock, or the last calls for a pause token (`trace`), for reports about pausing. |
@@ -123,8 +125,9 @@ apply, including permissions on commands sent through `execute`.
 | `rebinds` | none | Open bindings. |
 | `bind` | `[action key]` | List bindings or save a keyboard change. See [action IDs](playing.md). |
 | `ui` | `size [percent]` | Check or change the egui scale (50–250%). |
-| `nameplates` | `[perf]` | Say whether other players' names are shown and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
+| `nameplates` | `[perf]` | Say whether other players' names are shown (or hidden by the server) and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
 | `voice` | `[status/on/off/diag]`, `hotmic [on/off]`, or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. `hotmic` lets you talk without holding a key (without `on` or `off` it switches over): off by default and saved. Nearby players hear you when you speak, also while a menu is open; it pauses while the game isn't in front. The HOT MIC mark on screen changes to SENDING while your voice goes out. |
+| `serverradio` | `[on/off/status]` | Whether servers' own radio stations play for you (on by default). `off` is kept (as `server-radio-off.txt` in the mod's data folder) and stops the sound at once; your game then doesn't ask servers for it from the next join, and `/radio` can't tune. `SIXM_SERVER_RADIO=0` in the environment keeps it off too. |
 | `console` | `[open/close]` | Show status and recent lines, open or close F9. |
 | `execute` | `command arguments…` | Run a slash command, e.g. `execute players`. |
 | `update` | `[check/now]` | Show build and status, check for updates or explicitly request installation. |
@@ -143,7 +146,7 @@ commands you don't understand.
 | `objects` | none | Inspect shared objects and their IDs. |
 | `slowtime` | none | Show whether the game's menus, scripts, the focus ability and the camera (as when you die) are kept from slowing time (on a server only) and how often they have been, for reports about slow motion. |
 | `crashcam` | none | Show whether a car crash's crash camera is kept off (on a server only) and for how many frames it has been, for reports about the camera. |
-| `fxtrace` | `start` or `stop` | For developers: records which of the game's functions are called, and with what, until `stop` (or for 3 minutes), to a file in sixm's folder. The game may run slower meanwhile. |
+| `fxtrace` | `start` or `stop` | For developers: records which of the game's functions are called, and with what, until `stop` (or for 3 minutes), to a file in FasterMP's folder. The game may run slower meanwhile. |
 | `share` | `[model [metres]]` | Request a shared vehicle, normally 6 m ahead. |
 | `drop` | `object-id` | Ask to remove a shared object; only its owner may. |
 | `vehicles` | none | Inspect parked vehicle handling. |
@@ -157,6 +160,7 @@ commands you don't understand.
 | `boats` | none | Show boat diagnostics. |
 | `fight` | `falls on`, `falls off`, `react on`, `react off`, `pair on` or `pair off` | `falls`: whether a blow from another player can knock you over (on at first). The others are for tests: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
+| `costs` | none | How fast FasterMP's own work runs, joined or not: ticks a second over the last 5 s, how long each tick of ours took and its biggest parts, and how many repeat ticks in one game frame were skipped. Use it when the frame rate drops on a server. A runner that ticks more than once a frame is run once a frame; the environment variable `SIXM_EVERY_TICK=1` turns that off. |
 | `pvplog` | `[on/off]` | For developers: a log of how other players' movement, shots and blows arrive and are shown on your screen, next to your own, for work on how fights look. `on` starts it and keeps it on over restarts; `off` stops it; without a word it says whether it is on. It writes `sixm-pvp-<time>.txt` in `%LOCALAPPDATA%\larp\logs` on your computer and sends nothing: positions, weapons and health of you and of the players your game is sent, by player number: no names and no chat. `python tools/pvplog.py <file>` sums one up. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
@@ -178,11 +182,13 @@ commands you don't understand.
 | `held` | none, `on`, `off`, `inspect`, or `try <model> [bone]` | Test of items in the hand that other players see. Off at first; switch it while disconnected, and the server needs `--held` too. `inspect` describes what you hold, `try` puts an object in your own hand for 20 seconds. |
 | `clips` | `[on/off]` | Report or switch animation clip handling. |
 | `anim` | `play <dict> <clip> [flags] [ms <duration>] [move]`, `stop [blend]`, `clear`, `state` or `keys` | Test clips on your own character: `play` starts a clip by its names (flags in hex, default `4000`; `ms` ends it after that time, `move` lets walking end it), `stop` ends it, `clear` ends every task of your character, `state` reports what plays and `keys` lists the clip keys your character plays now. |
-| `gamephone` | `status`, `log on/off`, `events`, `grid`, `home`, `hide <app>`, `show <app>`, `take <app>`, `give <app>`, `capture <app>`, `release <app>`, `asked on/off/list`, and more for research | The game's own phone: `status` tells whether sixm can change it, `log on` writes its events (tiles, rows, choices) to the log, `grid` lists the home screen's tiles with their ids, `asked` collects the picture keys a screen shows. The rest is for finding a screen's labels and data; some write the game's memory. See [Apps in the game's phone](../modding/game-phone.md). |
+| `gamephone` | `status`, `held [log on/off]`, `held <#id> put/task/create <state>` and `held <#id> destroy` (a spawned ped's phone), `log on/off`, `events`, `grid`, `home`, `hide <app>`, `show <app>`, `take <app>`, `give <app>`, `capture <app>`, `release <app>`, `asked on/off/list`, and more for research | The game's own phone: `status` tells whether FasterMP can change it, `log on` writes its events (tiles, rows, choices) to the log, `grid` lists the home screen's tiles with their ids, `asked` collects the picture keys a screen shows. The rest is for finding a screen's labels and data; some write the game's memory. See [Apps in the game's phone](../modding/game-phone.md). |
 | `gametext` | `status`, `get <label>`, `set <label> <words>`, `clear <label>`, `asked on/off/list` | The game's texts: `get` shows a label's words, `set` and `clear` change them in this game only, `asked` collects the labels the game looks up while it is on (open a screen, then `asked list`). |
 | `poses` | `[on/off]` | Report or switch pose handling. |
 | `npctasks` | `[on/off]` | Switch NPC copy walking tasks; no argument enables. |
 | `npcbare` | `[on/off]` | Switch NPC creation-only mode; no argument enables. |
+| `maps` | none | The objects of the servers' map files: entries, how many are in the game, how many the game has no model for, by resource. |
+| `parts` | `[radius]` / `hide <key> [radius]` / `show` | The game's own parts within `radius` m of you (default 5, at most 50): model key, kind, how many, the nearest one's place, and a ready `hide` entry for the nearest map part. `parts hide` takes one model out near you to see which part it is; `parts show` brings it back. |
 | `clearing` | `[on/off]` | Switch clearing of local people and cars; no argument enables. |
 | `directcars` | `[on/off/test]` | Inspect or switch queued vehicle creation; test requests a car. |
 | `loopback` | `off` or `on [rtt-ms [offset-m [auto]]]` | Simulate a local copy as player 99. Bare command enables (300 ms, 25 m). |
@@ -201,6 +207,7 @@ for the current character model. A queued request doesn't guarantee a spawn.
 | Console command | Arguments | Effect |
 |---|---|---|
 | `model` | none | Show your character model hash or fallback. |
+| `models` | `[status/on/off/server on-off/find <model>/watch <1..300>]` | Own models: `watch` lists the stock blocks the game loads, `on`/`off` uses your own `.s6mo` files, `server off` stops using the server's model files. |
 | `spawn` | `[model [metres]]` | Queue a pedestrian (default your model, 3 m ahead). |
 | `clone` | none | Request a copy of your character. |
 | `walker` | `[metres]` | Queue a pedestrian ahead (default 3 m) to walk 15 m farther. |

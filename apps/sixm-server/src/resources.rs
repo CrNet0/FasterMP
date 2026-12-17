@@ -43,6 +43,8 @@
 //!   there, as a race's track wants;
 //! - `world.get()`, `world.set_time("21:30")`, `world.set_minute_ms(ms)`,
 //!   `world.set_weather(name, instant)`: the time and weather, for everyone;
+//! - `station.set(name, url, volume)`, `station.clear()`, `station.get()`:
+//!   the server's own radio station (`crate::station`);
 //! - `commands()`: every resource's commands (`{name, help, restricted,
 //!   resource, usage, details}`), for suggestions and `/help <command>`;
 //! - `execute(line)`: runs a command as the console;
@@ -76,6 +78,8 @@ use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
 mod fivem;
+mod maps;
+mod models;
 
 mod registry;
 mod places;
@@ -102,6 +106,10 @@ struct Manifest {
     client_scripts: Vec<String>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    maps: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
     #[serde(default)]
     ui_page: Option<String>,
     #[serde(default = "yes")]
@@ -409,7 +417,7 @@ impl Resources {
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
-        admin_tag: crate::config::AdminTag,
+        (admin_tag, convars): (crate::config::AdminTag, crate::config::Convars),
         online: bool,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
@@ -422,7 +430,18 @@ impl Resources {
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, online, Box::new(log)).run(rx, warnings))
+            .spawn(move || {
+                Host::new(
+                    db,
+                    handle,
+                    dir,
+                    admins,
+                    (admin_tag, convars),
+                    online,
+                    Box::new(log),
+                )
+                .run(rx, warnings)
+            })
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -484,6 +503,9 @@ struct Host {
     admins: Admins,
     /// `[admin_tag]`, for the chat resource (`chat.admin_tag()`).
     admin_tag: crate::config::AdminTag,
+    /// `[convars]` and `[convars_players]`, for `GetConvar`: both to the
+    /// server's scripts, only `[convars_players]` in each client's copy.
+    convars: crate::config::Convars,
     log: Arc<dyn Fn(String) + Send>,
     world: registry::World,
     projection: projection::Projection,
@@ -521,16 +543,20 @@ fn read(resource: &Path, path: &str) -> Result<String, String> {
 /// Loads one declared UI asset. No symlink/junction may turn the resource into
 /// a mount of a different directory, and an oversized file is not read in full.
 fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     if !sixm_script::nui::valid_path(path) {
         return Err(format!("unsupported UI asset: {path}"));
     }
+    bounded_file(resource, path, remaining, "NUI resource exceeds bundle limit")
+}
+
+fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let root = resource.canonicalize().map_err(|e| e.to_string())?;
     let real = inside(resource, path)?
         .canonicalize()
         .map_err(|e| format!("{path}: {e}"))?;
     if !real.starts_with(root) || !real.is_file() {
-        return Err("UI asset outside resource or not a file".into());
+        return Err("asset outside resource or not a file".into());
     }
     let f = std::fs::File::open(real).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -538,14 +564,21 @@ fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, St
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > remaining {
-        return Err("NUI resource exceeds bundle limit".into());
+        return Err(limit.into());
     }
     Ok(bytes)
 }
 
-fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem::Fx>) -> Result<Bundle, String> {
+fn client_bundle(
+    name: &str,
+    dir: &Path,
+    manifest: &Manifest,
+    fx: Option<&fivem::Fx>,
+    convars: &BTreeMap<String, String>,
+) -> Result<Bundle, String> {
     use sixm_script::nui;
-    let mut files = BTreeMap::new();
+    let mut files = maps::load(dir, manifest)?;
+    files.extend(models::load(dir, manifest)?);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -554,7 +587,14 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
         .files
         .iter()
         .chain(&manifest.client_scripts)
-        .any(|s| s.eq_ignore_ascii_case(nui::INDEX) || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX))
+        .chain(&manifest.maps)
+        .chain(&manifest.models)
+        .chain(&manifest.ui_page)
+        .any(|s| {
+            s.eq_ignore_ascii_case(nui::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+        })
     {
         return Err("reserved NUI metadata filename".into());
     }
@@ -584,8 +624,15 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
         for p in &fx.texts {
             files.insert(p.clone(), read(dir, p)?);
         }
-        let info = serde_json::to_string(&fx.said.info("client")).map_err(|e| e.to_string())?;
+        let mut info = fx.said.info("client");
+        info.convars = convars.clone();
+        let info = serde_json::to_string(&info).map_err(|e| e.to_string())?;
         files.insert(sixm_script::fivem::INDEX.into(), info);
+    }
+    // The only files a player's game reads as maps or models: those the manifest declares.
+    let content = sixm_script::content::Declared { maps: manifest.maps.clone(), models: manifest.models.clone() };
+    if let Some(index) = content.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
     }
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
     if bundle.size() > larp_net::proto::MAX_BUNDLE {
@@ -678,7 +725,7 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
         // without installing resources or running their scripts. Don't
         // allocate for files already known oversized or outside the root.
         if out.len() == declared
-            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref())
+            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref(), &BTreeMap::new())
         {
             out.push(format!("{name}: {e}"));
         }
@@ -768,7 +815,7 @@ impl Host {
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
-        admin_tag: crate::config::AdminTag,
+        (admin_tag, convars): (crate::config::AdminTag, crate::config::Convars),
         online: bool,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
@@ -781,6 +828,7 @@ impl Host {
             dir,
             admins,
             admin_tag,
+            convars,
             log: Arc::from(log),
             world: registry::World::default(),
             projection: Default::default(),
@@ -1207,13 +1255,14 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref())?;
+            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone(), owner)?;
+            maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -1228,7 +1277,9 @@ impl Host {
                 })?;
                 fivem::files_api(&vm, &dir)?;
                 vm.fivem_kvp(dir.join("kvp.json"))?;
-                vm.enable_fivem(&fx.said.info("server"))?;
+                let mut info = fx.said.info("server");
+                info.convars = self.convars.all();
+                vm.enable_fivem(&info)?;
                 vm.load("mysql", include_str!("mysql.luau"))?;
                 let mut sources = Vec::new();
                 for path in &manifest.server_scripts {
@@ -1248,7 +1299,8 @@ impl Host {
                     vm.load(path, &read(&dir, path)?).map_err(|e| format!("{path}: {e}"))?;
                 }
             }
-            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty();
+            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty()
+                || !manifest.maps.is_empty() || !manifest.models.is_empty();
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
@@ -1399,6 +1451,7 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_ping(&mut j, h.ping(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -1435,6 +1488,7 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_ping(&mut j, h.ping(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -1451,6 +1505,29 @@ impl Host {
         let fleet = instance.clone();
         // The same token holds the start zone this resource chose, if it did.
         let holder = instance.clone();
+        // And the server's radio station it put on the air: it goes off when
+        // this resource stops.
+        {
+            let (sh, station_holder) = (self.handle.clone(), instance.clone());
+            vm.function("station", "set", move |_, (name, url, volume): (String, String, Option<f64>)| {
+                Ok(match crate::station::Config::new(&name, &url, volume) {
+                    Ok(config) => {
+                        crate::station::set(&sh, &station_holder, config);
+                        (true, None)
+                    }
+                    Err(why) => (false, Some(why)),
+                })
+            })?;
+            let (sh, station_holder) = (self.handle.clone(), instance.clone());
+            vm.function("station", "clear", move |_, ()| Ok(crate::station::clear(&sh, &station_holder)))?;
+            vm.function("station", "get", move |lua, ()| match crate::station::get() {
+                Some((c, status)) => sixm_script::to_lua(lua, &serde_json::json!({
+                    "name": c.name, "url": c.url, "volume": c.volume,
+                    "state": status.state, "error": status.error, "listeners": status.listeners,
+                })),
+                None => Ok(Value::Nil),
+            })?;
+        }
         // And any god mode anticheat exemptions held by this resource.
         let anticheat_holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
@@ -1504,6 +1581,11 @@ impl Host {
         let h = self.handle.clone();
         vm.function("", "car_model", move |_, object: u32| Ok(h.car_model(object).map(|m| format!("{m:016x}"))))?;
         let h = self.handle.clone();
+        vm.function("", "objects", move |lua, ()| {
+            let list: Vec<Json> = h.objects().iter().map(object_json).collect();
+            sixm_script::to_lua(lua, &Json::Array(list))
+        })?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
         vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
@@ -1542,6 +1624,7 @@ impl Host {
                 "weather": weather, "cycle": crate::weather::cycling(),
                 "traffic": w.traffic.map_or(1.0, |v| v.value()),
                 "people": w.people.map_or(1.0, |v| v.value()),
+                "nameplates": w.nameplates != Some(false),
             }))
         })?;
         // The setters answer true, or false and why.
@@ -1549,6 +1632,12 @@ impl Host {
         vm.function("world", "set_traffic", move |_, value: f64| Ok(set_density(&h, value, |w, v| w.traffic = Some(v))))?;
         let h = self.handle.clone();
         vm.function("world", "set_people", move |_, value: f64| Ok(set_density(&h, value, |w, v| w.people = Some(v))))?;
+        // Nothing is sent when it is already so, so a script may call it every tick.
+        let h = self.handle.clone();
+        vm.function("world", "set_nameplates", move |_, on: bool| {
+            h.set_world(|w| w.nameplates = Some(on));
+            Ok(true)
+        })?;
         let h = self.handle.clone();
         vm.function("world", "set_time", move |_, time: String| {
             // Tried on a copy first: a refused time is not sent to everyone.
@@ -1734,6 +1823,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// A shared object for `objects()`. The model is text: a Lua number can't
+/// hold 64 bits.
+fn object_json(o: &larp_net::server::ObjectView) -> Json {
+    let [x, y, z] = o.pos;
+    let mut j = serde_json::json!({
+        "id": o.id, "owner": o.owner, "zone": o.zone,
+        "kind": if o.kind == larp_net::ObjectKind::Ped { "ped" } else { "vehicle" },
+        "model": format!("{:016x}", o.model),
+        "pos": {"x": x, "y": y, "z": z},
+        "ambient": o.ambient, "parked": o.parked, "driving": o.driving, "riders": o.riders,
+    });
+    if let Some(quiet) = o.quiet {
+        j["quiet"] = serde_json::json!(quiet);
+    }
+    j
+}
+
 /// A player as scripts see them. `car`, when known: the shared car they are
 /// in and whether they drive it, or false for none.
 fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer: Option<larp_net::fluxer::Account>, car: Option<Option<(u32, bool)>>) -> Json {
@@ -1751,6 +1857,14 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
         None => {}
     }
     j
+}
+
+/// `ping`: the round trip to the player in whole milliseconds, as their
+/// connection last measured it. Only `player` and `players` carry it.
+fn with_ping(player: &mut Json, ping: Option<u32>) {
+    if let Some(p) = ping {
+        player["ping"] = Json::from(p);
+    }
 }
 
 /// `weapon`: the hash of what the player's last state said they hold, as hex

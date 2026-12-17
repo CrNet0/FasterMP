@@ -21,7 +21,7 @@ use larp_net::fluxer::{self as fx, Grant, Pass, PassData};
 const FILE: &str = "fluxer.json";
 /// How long the browser has to come back.
 const WAIT: Duration = Duration::from_secs(5 * 60);
-/// SixM's community on Fluxer: the egui server browser's "Join Us on Fluxer".
+/// FasterMP's community on Fluxer: the egui server browser's "Join Us on Fluxer".
 pub(crate) const COMMUNITY: &str = "https://fluxer.gg/vqpUIvta";
 
 #[derive(Default)]
@@ -242,6 +242,52 @@ pub fn take_join() -> Option<(String, String)> {
     })
 }
 
+/// The signed-in account's profile picture, for the F8 page: keyed by its
+/// account ID and avatar hash.
+static PICTURE: Mutex<Option<((String, String), Picture)>> = Mutex::new(None);
+
+enum Picture {
+    Loading,
+    Shown(String),
+    /// The download failed then: tried again after [`PICTURE_AGAIN`].
+    Failed(std::time::Instant),
+}
+
+/// A picture that could not be downloaded is tried again after this long.
+const PICTURE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The profile picture of the account signed in, as a `data:` URL the page
+/// can show (its rules allow no other images). The first call for an account
+/// starts one download in the background; None until it is done, and for an
+/// account with no picture.
+pub fn picture() -> Option<String> {
+    let key = with(|s| s.pass.as_ref().and_then(|(_, d)| Some((d.account.id.clone(), d.account.avatar.clone()?))))?;
+    let mut p = PICTURE.lock().unwrap_or_else(|e| e.into_inner());
+    match p.as_ref() {
+        Some((k, Picture::Shown(shown))) if *k == key => return Some(shown.clone()),
+        Some((k, Picture::Loading)) if *k == key => return None,
+        Some((k, Picture::Failed(at))) if *k == key && at.elapsed() < PICTURE_AGAIN => return None,
+        _ => {}
+    }
+    *p = Some((key.clone(), Picture::Loading));
+    drop(p);
+    std::thread::spawn(move || {
+        let got = match fx::fetch_avatar(&key.0, &key.1) {
+            Ok(png) => {
+                use base64::Engine;
+                Picture::Shown(format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+            }
+            Err(_) => Picture::Failed(std::time::Instant::now()),
+        };
+        let mut p = PICTURE.lock().unwrap_or_else(|e| e.into_inner());
+        // Only if the account is still the one it was fetched for.
+        if p.as_ref().is_some_and(|(k, _)| *k == key) {
+            *p = Some((key, got));
+        }
+    });
+    None
+}
+
 /// What the menu shows.
 pub struct View {
     /// The account signed in, by the name it shows.
@@ -359,9 +405,9 @@ fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String, String>> 
         ),
     };
     let page = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>SixM: {title}</title></head>\
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FasterMP: {title}</title></head>\
 <body style=\"font-family:sans-serif;background:#16161c;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\">\
-<div><h1 style=\"color:#ff5fa2\">SixM: {title}</h1><p>{body}</p></div></body></html>"
+<div><h1 style=\"color:#ff5fa2\">FasterMP: {title}</h1><p>{body}</p></div></body></html>"
     );
     let _ = write!(
         stream,
