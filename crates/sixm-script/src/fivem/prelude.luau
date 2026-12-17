@@ -713,7 +713,7 @@ if SIDE_SERVER then
     end
 
     sixm_on("player_joined", function(p) run("playerJoining", p.id, tostring(p.id)) end)
-    sixm_on("player_left", function(p) run("playerDropped", p.id, "left") end)
+    sixm_on("player_left", function(p, reason) run("playerDropped", p.id, reason or "left") end)
 end
 
 sixm_on("resource_started", function(name)
