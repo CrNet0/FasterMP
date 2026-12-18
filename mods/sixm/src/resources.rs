@@ -4697,7 +4697,35 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         let k = key("map.loaded", part)?;
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
+    let mm = m.clone();
+    vm.function("map", "waypoint", move |_, (x, y, z): (Option<f32>, Option<f32>, Option<f32>)| {
+        Ok(match waypoint_place(x, y, z).map_err(mlua::Error::runtime)? {
+            Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
+            None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+        })
+    })?;
     Ok(())
+}
+
+/// `map.waypoint(x, y, z)` sets the player's waypoint, as a click on the
+/// pause map does, so the game draws its GPS route there; `map.waypoint()`
+/// takes it away. Some or all of the three, nothing else.
+fn waypoint_place(x: Option<f32>, y: Option<f32>, z: Option<f32>) -> Result<Option<(f32, f32, f32)>, &'static str> {
+    match (x, y, z) {
+        (None, None, None) => Ok(None),
+        (Some(x), Some(y), Some(z)) if [x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) => Ok(Some((x, y, z))),
+        _ => Err("map.waypoint: x, y and z, or nothing"),
+    }
+}
+
+#[test]
+fn a_waypoint_is_a_place_or_nothing() {
+    assert_eq!(waypoint_place(None, None, None), Ok(None));
+    assert_eq!(waypoint_place(Some(-1731.), Some(-3975.8), Some(0.38)), Ok(Some((-1731., -3975.8, 0.38))));
+    for (x, y, z) in [(Some(1.), Some(2.), None), (None, Some(2.), Some(3.)), (Some(f32::NAN), Some(2.), Some(3.)),
+        (Some(1.), Some(f32::INFINITY), Some(3.)), (Some(1.), Some(2.), Some(100_000.))] {
+        assert!(waypoint_place(x, y, z).is_err(), "{x:?} {y:?} {z:?}");
+    }
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
