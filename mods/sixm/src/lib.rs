@@ -149,6 +149,7 @@ mod voice {
 }
 mod stats;
 mod low_fps;
+mod tailor;
 mod takeoff;
 mod things;
 mod held;
@@ -171,6 +172,7 @@ mod god;
 mod heat;
 mod ped_flags;
 mod ped_hide;
+mod hide_nudity;
 mod ragdoll;
 mod script_map;
 mod tp;
@@ -388,6 +390,7 @@ fn main(m: Mod, provider: *const ()) {
     free_save::start(&m);
     m.on_unload(free_save::stop);
     nameplates::load(&m);
+    hide_nudity::load(&m);
     chat_ids::load(&m);
     chat_filter::load(&m);
     gesture_asks::load(&m);
@@ -461,6 +464,7 @@ fn main(m: Mod, provider: *const ()) {
         killer_cam::tick(&ticker);
         script_cam::tick(&ticker);
         ped_hide::tick(&ticker);
+        hide_nudity::tick(&ticker);
         fx_trace::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
@@ -884,6 +888,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             let ahead = num(w.next(), "ahead").unwrap_or(6.0);
             net::with_client(|c| objects::spawn_car(m, c, model, ahead)).unwrap_or_else(|| Err("not connected".into()))
         }
+        "nudity" => Ok(hide_nudity::report()),
         "outfit" => Ok(outfit::report(m, w.next().map(|s| s.parse().map_err(|_| "outfit [player id]".to_owned())).transpose()?)),
         "story" => story::command(m, w.next()),
         "save" => free_save::command(m, w.next()),
