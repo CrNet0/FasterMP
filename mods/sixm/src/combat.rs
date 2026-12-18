@@ -1113,6 +1113,18 @@ fn back_health(
     max.filter(|h| *h > 0 && revived != Some(death) && set_allowed(*h, false, free_roam, racing))
 }
 
+/// Whether we are down again after a script's revive took the tracked
+/// death back, before the tick saw us alive. Then that death is over: it is
+/// cleared, so the tick counts a new death and the revive's marker cannot
+/// cover it.
+fn down_after_revive(dead: &mut Option<Instant>, revived: Option<u32>, deaths: u32, dead_now: bool) -> bool {
+    let again = dead_now && dead.is_some() && revived == Some(deaths);
+    if again {
+        *dead = None;
+    }
+    again
+}
+
 /// The log line for the health set after the game's own respawn: what the
 /// setter did and what reads back.
 fn back_line(max: i32, set: Option<()>, got: Option<i32>) -> String {
@@ -1547,6 +1559,26 @@ fn a_revive_marker_from_an_earlier_death_does_not_skip_the_heal() {
 }
 
 #[test]
+fn down_again_after_a_scripts_revive_is_a_new_death() {
+    let now = Some(Instant::now());
+    let mut dead = now;
+    assert!(down_after_revive(&mut dead, Some(1), 1, true), "revived from death 1, down again");
+    assert_eq!(dead, None, "the tick counts death 2");
+    assert_eq!(
+        back_health(Some(1), 2, true, false, Some(170)),
+        Some(170),
+        "the revive's marker does not cover death 2"
+    );
+    let mut dead = now;
+    assert!(!down_after_revive(&mut dead, Some(1), 1, false), "alive: the revive's back");
+    assert!(!down_after_revive(&mut dead, None, 1, true), "no revive: still death 1");
+    assert!(!down_after_revive(&mut dead, Some(0), 1, true), "a stale marker");
+    assert_eq!(dead, now);
+    let mut dead = None;
+    assert!(!down_after_revive(&mut dead, Some(1), 1, true), "no tracked death");
+}
+
+#[test]
 fn the_respawn_heal_logs_what_reads_back() {
     assert_eq!(
         back_line(200, Some(()), Some(200)),
@@ -1621,6 +1653,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     let was_dead = c.dead.is_some();
     let respawn = c.dead.is_some_and(|since| respawn_due(since.elapsed(), c.holds.any()));
     let dead_now = life.unwrap_or(was_dead);
+    let (revived, deaths) = (c.revived, c.deaths);
+    if down_after_revive(&mut c.dead, revived, deaths, dead_now) {
+        // The revive's back, then the new death below.
+        client.respawned();
+        m.log("combat: back (a script's revive), down again");
+    }
     let mut notify = false;
     // Back by the game's own respawn; whether a script's revive did it.
     let mut game_back = None;
