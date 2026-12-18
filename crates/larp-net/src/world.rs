@@ -60,8 +60,8 @@ pub const VOICE_EFFECTS: u32 = 1 << 25;
 /// that read one bit two ways agree to a feature only one of them has. A pull request that
 /// takes a bit adds it here; the one that lands it on main moves it to its feature.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 24` wanted levels (#504),
-/// `1 << 26` grapple renewal (#634), `1 << 30` law tags (#505).
-const CLAIMED: u32 = 1 << 20 | 1 << 24 | 1 << 26 | 1 << 30;
+/// `1 << 30` law tags (#505). (`1 << 26` is GRAPPLE_RENEW, merged in #634.)
+const CLAIMED: u32 = 1 << 20 | 1 << 24 | 1 << 30;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
