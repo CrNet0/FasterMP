@@ -809,7 +809,22 @@ impl Client {
     /// A game from before [`crate::world::VOICE_EFFECTS`]: it gets every voice frame plain.
     #[cfg(test)]
     pub(crate) fn connect_without_voice_effects(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::VOICE_EFFECTS), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::VOICE_EFFECTS),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
