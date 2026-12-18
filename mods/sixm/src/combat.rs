@@ -161,7 +161,7 @@ struct Combat {
     revived: Option<u32>,
 }
 
-static COMBAT: Mutex<Combat> = Mutex::new(Combat {
+const NEW: Combat = Combat {
     last_hit: None,
     dead: None,
     died_at: None,
@@ -192,7 +192,9 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
     revived: None,
-});
+};
+
+static COMBAT: Mutex<Combat> = Mutex::new(NEW);
 
 impl Combat {
     /// Transitions wanted state when `target_max == 0` (policy, zone, race, or
@@ -1113,18 +1115,6 @@ fn back_health(
     max.filter(|h| *h > 0 && revived != Some(death) && set_allowed(*h, false, free_roam, racing))
 }
 
-/// Whether we are down again after a script's revive took the tracked
-/// death back, before the tick saw us alive. Then that death is over: it is
-/// cleared, so the tick counts a new death and the revive's marker cannot
-/// cover it.
-fn down_after_revive(dead: &mut Option<Instant>, revived: Option<u32>, deaths: u32, dead_now: bool) -> bool {
-    let again = dead_now && dead.is_some() && revived == Some(deaths);
-    if again {
-        *dead = None;
-    }
-    again
-}
-
 /// The log line for the health set after the game's own respawn: what the
 /// setter did and what reads back.
 fn back_line(max: i32, set: Option<()>, got: Option<i32>) -> String {
@@ -1558,24 +1548,72 @@ fn a_revive_marker_from_an_earlier_death_does_not_skip_the_heal() {
     );
 }
 
+/// The game and the server for [`life_step`]: where we lie, and what the
+/// server was told, in order.
+#[cfg(test)]
+#[derive(Default)]
+struct FakeLife {
+    at: Option<(Vector3, f32)>,
+    sent: Vec<&'static str>,
+}
+
+#[cfg(test)]
+impl LifeIo for FakeLife {
+    fn location(&mut self) -> Option<(Vector3, f32)> {
+        self.at
+    }
+    fn died(&mut self, _: Option<u32>, _: u64) {
+        self.sent.push("died");
+    }
+    fn respawned(&mut self) {
+        self.sent.push("respawned");
+    }
+    fn log(&mut self, _: &str) {}
+}
+
+/// Death 1 at `t`, then a script's revive that took (`revive` sets the marker).
+#[cfg(test)]
+fn revived_from_death_one(t: Instant) -> Combat {
+    let mut c = NEW;
+    let mut io = FakeLife::default();
+    life_step(&mut c, Some(true), false, t, &mut io);
+    assert_eq!((c.deaths, io.sent), (1, vec!["died"]));
+    c.revived = Some(c.deaths);
+    c
+}
+
 #[test]
-fn down_again_after_a_scripts_revive_is_a_new_death() {
-    let now = Some(Instant::now());
-    let mut dead = now;
-    assert!(down_after_revive(&mut dead, Some(1), 1, true), "revived from death 1, down again");
-    assert_eq!(dead, None, "the tick counts death 2");
-    assert_eq!(
-        back_health(Some(1), 2, true, false, Some(170)),
-        Some(170),
-        "the revive's marker does not cover death 2"
-    );
-    let mut dead = now;
-    assert!(!down_after_revive(&mut dead, Some(1), 1, false), "alive: the revive's back");
-    assert!(!down_after_revive(&mut dead, None, 1, true), "no revive: still death 1");
-    assert!(!down_after_revive(&mut dead, Some(0), 1, true), "a stale marker");
-    assert_eq!(dead, now);
-    let mut dead = None;
-    assert!(!down_after_revive(&mut dead, Some(1), 1, true), "no tracked death");
+fn an_unread_sample_after_a_revive_changes_nothing() {
+    let t = Instant::now();
+    let mut c = revived_from_death_one(t);
+    let mut io = FakeLife::default();
+    let step = life_step(&mut c, None, false, t + Duration::from_millis(16), &mut io);
+    assert!(io.sent.is_empty(), "no respawn, no death: {:?}", io.sent);
+    assert!(step.killed.is_none());
+    assert_eq!((c.deaths, c.revived), (1, Some(1)), "the marker stays");
+    // The next good sample sees the revive's back, once, without the heal.
+    let step = life_step(&mut c, Some(false), false, t + Duration::from_millis(32), &mut io);
+    assert_eq!(io.sent, ["respawned"]);
+    assert!(step.was_dead && c.dead.is_none(), "not stuck dead");
+    assert_eq!(step.game_back, Some((Some(1), 1)));
+}
+
+#[test]
+fn down_again_after_a_revive_is_a_full_new_death() {
+    let t = Instant::now();
+    let mut c = revived_from_death_one(t);
+    let here = (Vector3::new(10.0, 20.0, 30.0), 90.0);
+    let mut io = FakeLife { at: Some(here), ..FakeLife::default() };
+    let t2 = t + Duration::from_secs(1);
+    let step = life_step(&mut c, Some(true), false, t2, &mut io);
+    assert_eq!(io.sent, ["respawned", "died"], "the revive's back, then the death");
+    assert!(!step.was_dead, "an alive-to-dead edge, as any death");
+    assert_eq!(step.killed, Some(None));
+    assert_eq!((c.deaths, c.revived, c.dead, c.died_at), (2, None, Some(t2), Some(here)));
+    assert_eq!(back_health(c.revived, c.deaths, true, false, Some(170)), Some(170), "no marker on death 2");
+    // Our own respawn brings us back where we died this time, not at the origin.
+    let step = life_step(&mut c, Some(true), false, t2 + RESPAWN_AFTER, &mut io);
+    assert_eq!(step.resurrect, Some(here));
 }
 
 #[test]
@@ -1607,6 +1645,91 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
     assert_eq!(capped_health(50, None), None);
     assert_eq!(capped_health(50, Some(0)), None);
     assert_eq!(capped_health(0, None), None);
+}
+
+/// The game and the server, as the tick's life step uses them.
+trait LifeIo {
+    /// Where we lie and which way we face.
+    fn location(&mut self) -> Option<(Vector3, f32)>;
+    fn died(&mut self, killer: Option<u32>, weapon: u64);
+    fn respawned(&mut self);
+    fn log(&mut self, line: &str);
+}
+
+struct TickLife<'a> {
+    m: &'a Mod,
+    player: Guid,
+    client: &'a Client,
+}
+
+impl LifeIo for TickLife<'_> {
+    fn location(&mut self) -> Option<(Vector3, f32)> {
+        let (m, player) = (self.m, self.player);
+        game::coords(m, player).map(|at| (at, world::heading(m, player).unwrap_or(0.0)))
+    }
+    fn died(&mut self, killer: Option<u32>, weapon: u64) {
+        self.client.died(killer, weapon);
+    }
+    fn respawned(&mut self) {
+        self.client.respawned();
+    }
+    fn log(&mut self, line: &str) {
+        self.m.log(line);
+    }
+}
+
+/// The edges the tick's life step found, for the rest of the tick.
+struct LifeStep {
+    /// Whether we were dead going in.
+    was_dead: bool,
+    /// We died just now, killed by this player or by nobody.
+    killed: Option<Option<u32>>,
+    /// Back by the game's own respawn; whether a script's revive did it.
+    game_back: Option<(Option<u32>, u32)>,
+    /// Our own respawn is due: resurrect here.
+    resurrect: Option<(Vector3, f32)>,
+}
+
+/// The tick's deaths and respawns from this frame's `life` sample (None
+/// when it could not be read: then nothing changes).
+fn life_step(c: &mut Combat, life: Option<bool>, story: bool, now: Instant, io: &mut impl LifeIo) -> LifeStep {
+    // A script's revive took this death back, and a fresh sample finds us
+    // down before one saw us alive: that death is over, this is a new one.
+    if life == Some(true) && c.dead.is_some() && c.revived == Some(c.deaths) {
+        c.dead = None;
+        io.respawned();
+        io.log("combat: back (a script's revive), down again");
+    }
+    let was_dead = c.dead.is_some();
+    let respawn = c.dead.is_some_and(|since| respawn_due(now.saturating_duration_since(since), c.holds.any()));
+    let dead_now = life.unwrap_or(was_dead);
+    let mut step = LifeStep { was_dead, killed: None, game_back: None, resurrect: None };
+    match (c.dead, dead_now) {
+        (None, true) => {
+            let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
+            step.killed = Some(killer.map(|(k, _)| k));
+            io.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
+            c.dead = Some(now);
+            c.revived = None;
+            c.deaths += 1;
+            c.died_at = io.location();
+            c.last_hit = None;
+            io.log(&format!("combat: we died (killer {:?})", killer.map(|(k, _)| k)));
+        }
+        (Some(_), false) => {
+            // The game brought us back itself (or a script's revive did).
+            c.dead = None;
+            step.game_back = Some((c.revived.take(), c.deaths));
+            io.respawned();
+            io.log("combat: back (the game's own respawn)");
+        }
+        // In story mode the game handles our death.
+        (Some(_), true) if life == Some(true) && respawn && !story => {
+            step.resurrect = Some(c.spawn_point.or(c.died_at).unwrap_or((Vector3::new(0.0, 0.0, 0.0), 0.0)));
+        }
+        _ => {}
+    }
+    step
 }
 
 /// Every tick while connected: deaths, respawns, the world.
@@ -1642,68 +1765,31 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     }
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
-    let death_location = (life == Some(true) && !dead()).then(|| {
-        game::coords(m, player).map(|at| (at, world::heading(m, player).unwrap_or(0.0)))
-    }).flatten();
     let story = life == Some(true) && crate::story::active(m);
     let mut c = combat();
     c.holds.keep_only(player);
     let impacts = c.hits_taken;
     let health_loss = c.health_trace.sample(Instant::now(), player, hp, impacts);
-    let was_dead = c.dead.is_some();
-    let respawn = c.dead.is_some_and(|since| respawn_due(since.elapsed(), c.holds.any()));
-    let dead_now = life.unwrap_or(was_dead);
-    let (revived, deaths) = (c.revived, c.deaths);
-    if down_after_revive(&mut c.dead, revived, deaths, dead_now) {
-        // The revive's back, then the new death below.
-        client.respawned();
-        m.log("combat: back (a script's revive), down again");
-    }
+    let LifeStep { was_dead, killed, game_back, resurrect } =
+        life_step(&mut c, life, story, Instant::now(), &mut TickLife { m, player, client });
     let mut notify = false;
-    // Back by the game's own respawn; whether a script's revive did it.
-    let mut game_back = None;
-    // We died just now, killed by this player or by nobody.
-    let mut killed = None;
-    match (c.dead, dead_now) {
-        (None, true) => {
-            let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
-            killed = Some(killer.map(|(k, _)| k));
-            client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
-            c.dead = Some(Instant::now());
-            c.revived = None;
-            c.deaths += 1;
-            c.died_at = death_location;
-            c.last_hit = None;
-            m.log(&format!("combat: we died (killer {:?})", killer.map(|(k, _)| k)));
+    if let Some((at, heading)) = resurrect {
+        drop(c);
+        let ok = world::resurrect(m, at, heading);
+        if let Some(max) = world::max_health(m, player).filter(|h| *h > 0) {
+            world::set_health(m, player, max);
         }
-        (Some(_), false) => {
-            // The game brought us back itself (or a script's revive did).
+        let back = life_sample(m, player, game::health(m, player)) == Some(false);
+        m.log(&format!("combat: resurrect at {at}: called {ok}, alive {back}"));
+        c = combat();
+        if back {
             c.dead = None;
-            game_back = Some((c.revived.take(), c.deaths));
             client.respawned();
-            m.log("combat: back (the game's own respawn)");
+            notify = true;
+        } else {
+            // Try again in a while.
+            c.dead = Some(Instant::now());
         }
-        // In story mode the game handles our death.
-        (Some(_), true) if life == Some(true) && respawn && !story => {
-            let (at, heading) = c.spawn_point.or(c.died_at).unwrap_or((Vector3::new(0.0, 0.0, 0.0), 0.0));
-            drop(c);
-            let ok = world::resurrect(m, at, heading);
-            if let Some(max) = world::max_health(m, player).filter(|h| *h > 0) {
-                world::set_health(m, player, max);
-            }
-            let back = life_sample(m, player, game::health(m, player)) == Some(false);
-            m.log(&format!("combat: resurrect at {at}: called {ok}, alive {back}"));
-            c = combat();
-            if back {
-                c.dead = None;
-                client.respawned();
-                notify = true;
-            } else {
-                // Try again in a while.
-                c.dead = Some(Instant::now());
-            }
-        }
-        _ => {}
     }
     let changed = was_dead != c.dead.is_some();
     if changed { c.swing_edge = SwingEdge::default(); }
