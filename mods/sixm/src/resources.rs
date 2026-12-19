@@ -2297,6 +2297,25 @@ fn kept_file(data: &std::path::Path, server: Option<&str>, name: &str) -> Result
     Ok(data.join("resources").join("kept").join(server.to_ascii_lowercase()).join(format!("{}.json", name.to_ascii_lowercase())))
 }
 
+/// What a resource may keep with `store` in the game: as its FiveM KVP.
+const STORE_MOST: usize = 1024 * 1024;
+
+/// Where a resource keeps its `store` in the game: beside its FiveM KVP's
+/// file, so also apart for each server. Its folder is made here: the writing
+/// thread makes none (a server resource's folder is always there).
+fn store_file(
+    data: &std::path::Path,
+    server: Option<&str>,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let file = kept_file(data, server, name)?.with_extension("store.json");
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("its folder can't be made: {e}"))?;
+    }
+    Ok(file)
+}
+
 /// About how much of a player's disk the servers' files are kept on.
 const CACHE_MOST: u64 = 512 << 20;
 
@@ -3672,6 +3691,15 @@ impl Runtime {
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
         register_stamina(vm)?;
+        // Without a file it still starts: `store` is then missing, as on
+        // older games.
+        // Nor with one it can't read (a hand edit, a cut write): that file
+        // is not written over.
+        if let Err(e) = store_file(&m.data_dir(), self.server.as_deref(), &b.name)
+            .and_then(|file| vm.store(file, STORE_MOST))
+        {
+            m.log(&format!("resources: [{}] no store: {e}", b.name));
+        }
         if b.name == "sixm-ipl" {
             let shared = self.shared.clone();
             let connection = shared.clone();
@@ -5696,6 +5724,8 @@ mod door_tests;
 mod tune_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 mod input_tests {

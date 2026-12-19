@@ -565,6 +565,11 @@ fn main(m: Mod, provider: *const ()) {
         protection::drain(&unloader);
         skin::stop(&unloader);
         resources::unload(&unloader);
+        // After the resources: what they keep is written, and its thread,
+        // in sixm code, ends before the DLL goes.
+        if !sixm_script::store::end(std::time::Duration::from_secs(2)) {
+            unloader.log("what resources keep could not all be written");
+        }
         // After the resources: noclip they leave puts the body back now.
         noclip::stop(&unloader);
         // After the resources: a clip they leave is stopped now, with no tick to come.

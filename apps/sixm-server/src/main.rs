@@ -70,7 +70,6 @@ mod reach;
 mod resources;
 mod scaffold;
 mod restart;
-mod store;
 mod station;
 mod database;
 mod weather;
@@ -78,6 +77,7 @@ mod weather;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use larp_net::server::{BuildPolicy, ServerOptions, HostRules, start_with_rules};
 use larp_net::{Client, Event, Identity, Impact, ImpactKind, ObjectKind, PlayerState, World, flags};
+use sixm_script::store;
 
 #[derive(Parser)]
 #[command(about = "sixm's server")]
