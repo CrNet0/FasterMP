@@ -270,7 +270,7 @@ export const server = [
         n: "random.token",
         a: "bytes?",
         r: "string",
-        d: "Lower-case hex of bytes random bytes (1 to 64, default 16, so 32 characters) from the system's secure random source. For one-time codes, link and invite codes, and OAuth state. Any other bytes, or a system that can't give random numbers, raises an error that starts with random.token:.",
+        d: "Lower-case hex of that many random bytes (bytes: 1 to 64, default 16, so 32 characters) from the system's secure random source. For one-time codes, link and invite codes, and OAuth state. Any other bytes, or a system that can't give random numbers, raises an error that starts with random.token:. Absent on older servers: check if random then.",
         e: `local code = random.token(4)`,
       },
     ],
