@@ -919,3 +919,115 @@ fn a_function_ignores_arguments_it_does_not_know() {
         .unwrap();
     assert_eq!(*seen.borrow(), vec![(1.0, Some(true)), (2.0, None)]);
 }
+
+/// `store` as a player's game has it (1 MiB, beside the FiveM KVP): the
+/// server's, any JSON value, in the resource's own file from one run to the
+/// next, written on the writing thread ([`store`]).
+#[test]
+fn a_games_store_keeps_values_between_runs() {
+    let dir = std::env::temp_dir().join(format!("sixm-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("hud.store.json");
+    let run = |name: &str, file: &std::path::Path| {
+        let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+        vm.store(file.to_owned(), 1 << 20).unwrap();
+        vm.fivem_kvp(file.with_file_name(format!("{name}.json")))
+            .unwrap();
+        vm
+    };
+    let on_disk = || {
+        assert!(store::flush(Duration::from_secs(10)));
+        serde_json::from_slice::<Json>(&std::fs::read(&file).unwrap()).unwrap()
+    };
+    let vm = run("hud", &file);
+    assert_eq!(
+        vm.eval("return store.get('pos')").unwrap(),
+        json!(null),
+        "nothing kept yet"
+    );
+    vm.load(
+        "t",
+        "store.set('pos', {x = 0.5, y = 0.25}) store.set('on', false) store.set('n', 3)
+        store.set('list', {'a', 'b'}) store.set('gone', 1) store.set('gone', nil)
+        store.set('also', 1) store.set('also') __fivem.kvp_set('pos', 'kvp')",
+    )
+    .unwrap();
+    let pos = json!({"x": 0.5, "y": 0.25});
+    let all = "return {store.get('pos'), store.get('on'), store.get('n'), store.get('list'),
+        store.get('gone') == nil, store.get('also') == nil, __fivem.kvp_get('pos')}";
+    let kept = json!([pos, false, 3, ["a", "b"], true, true, "kvp"]);
+    assert_eq!(vm.eval(all).unwrap(), kept);
+    // Past the most: refused, and the store is as it was.
+    let full = vm
+        .load("t", "store.set('big', string.rep('x', 2000000))")
+        .unwrap_err();
+    assert!(full.contains("the store is full"), "{full}");
+    let n = vm
+        .load("t", "store.set('n', string.rep('x', 2000000))")
+        .unwrap_err();
+    assert!(n.contains("the store is full"), "{n}");
+    let after = "return {store.get('big') == nil, store.get('n')}";
+    assert_eq!(vm.eval(after).unwrap(), json!([true, 3]));
+    // Not JSON: refused.
+    for bad in [
+        "store.set('f', print)",
+        "local t = {} t.t = t store.set('t', t)",
+    ] {
+        assert!(vm.load("t", bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        on_disk(),
+        json!({"pos": pos, "on": false, "n": 3, "list": ["a", "b"]})
+    );
+    drop(vm);
+
+    // The next run reads both files again, each apart.
+    let again = run("hud", &file);
+    assert_eq!(again.eval(all).unwrap(), kept, "kept for the next run");
+    let other = run("radar", &dir.join("radar.store.json"));
+    let theirs = other.eval("return store.get('pos')").unwrap();
+    assert_eq!(theirs, json!(null), "another resource's file is its own");
+
+    // A file that can't be read: no store, and the file is not written over.
+    std::fs::write(&file, "{no").unwrap();
+    let broken = Vm::new("hud", Limits::CLIENT, |_| {}).unwrap();
+    assert!(
+        broken
+            .store(file.clone(), 1 << 20)
+            .unwrap_err()
+            .starts_with("store.json: ")
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{no");
+
+    // A write that fails is told on a later set. The values stay, and are
+    // written once it can be.
+    // The writer makes no folders: until this one is made, no write.
+    let missing = dir.join("not-yet");
+    let late = missing.join("hud.store.json");
+    let vm = run("hud", &late);
+    let until = Instant::now() + Duration::from_secs(10);
+    let told = loop {
+        match vm.load("t", "n = (n or 0) + 1 store.set('pos', n)") {
+            Err(e) => break e,
+            Ok(()) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Ok(()) => panic!("a failed write was never told"),
+        }
+    };
+    assert!(told.contains("store.json: "), "{told}");
+    let n = vm.eval("return n").unwrap();
+    assert_eq!(
+        vm.eval("return store.get('pos')").unwrap(),
+        n,
+        "kept all the same"
+    );
+    std::fs::create_dir(&missing).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&late).is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(store::flush(Duration::from_secs(10)));
+    let written = serde_json::from_slice::<Json>(&std::fs::read(&late).unwrap()).unwrap();
+    assert_eq!(written, json!({"pos": n}));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -68,7 +68,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Camera | | `camera.set` (a still camera), `camera.clear` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |
-| Saved data | `store.get`, `store.set` | |
+| Saved data | `store.get`, `store.set` | `store.get`, `store.set`: kept on the player's PC |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
 Not there yet: setting health, changing clothes, markers on

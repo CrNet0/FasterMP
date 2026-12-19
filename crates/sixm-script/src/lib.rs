@@ -38,8 +38,10 @@ pub mod content;
 pub mod fivem;
 pub mod model_picture;
 pub mod nui;
+pub mod store;
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1131,6 +1133,58 @@ pub fn to_json(lua: &Lua, args: Variadic<Value>) -> mlua::Result<Vec<Json>> {
             lua.from_value(v)
         })
         .collect()
+}
+
+fn store_bytes(all: &serde_json::Map<String, Json>, most: usize) -> mlua::Result<Vec<u8>> {
+    let text = serde_json::to_vec(all).map_err(|e| mlua::Error::runtime(e.to_string()))?;
+    if text.len() > most {
+        return Err(mlua::Error::runtime("the store is full"));
+    }
+    Ok(text)
+}
+
+impl Vm {
+    /// What a resource keeps between runs: `store.get(key)` and
+    /// `store.set(key, value)` (nil removes), in `file`, up to `most` bytes
+    /// of JSON. The server's, in its folder (4 MiB), and the game's, beside
+    /// its FiveM KVP (1 MiB); written on a thread of their own ([`store`]).
+    pub fn store(&self, file: PathBuf, most: usize) -> Result<(), String> {
+        let all: serde_json::Map<String, Json> = match store::read(&file) {
+            // A file that can't be read is not written over.
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("store.json: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(format!("store.json: {e}")),
+        };
+        let all = Rc::new(RefCell::new(all));
+        let read = all.clone();
+        self.function("store", "get", move |lua, key: String| match read.borrow().get(&key) {
+            Some(v) => to_lua(lua, v),
+            None => Ok(Value::Nil),
+        })?;
+        let set = move |lua: &Lua, (key, value): (String, Variadic<Value>)| {
+            let value = to_json(lua, value)?
+                .into_iter()
+                .next()
+                .unwrap_or(Json::Null);
+            let mut all = all.borrow_mut();
+            let before = if value.is_null() {
+                all.remove(&key)
+            } else {
+                all.insert(key.clone(), value)
+            };
+            // A rejected edit must not appear in reads or in the next save.
+            let text = store_bytes(&all, most).inspect_err(|_| {
+                if let Some(old) = before {
+                    all.insert(key, old);
+                } else {
+                    all.remove(&key);
+                }
+            })?;
+            // An error here is from an earlier write. This one is already queued.
+            store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
+        };
+        self.function("store", "set", set)
+    }
 }
 
 #[cfg(test)]

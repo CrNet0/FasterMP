@@ -18,12 +18,12 @@ No software is free of mistakes: if you find a way around it, please report it a
 | | A server's scripts and pages |
 |---|---|
 | Programs, DLLs | No. FasterMP gives scripts and pages nothing that starts or loads one |
-| Your files | No. They read only the files that came with them, and FiveM resources their own small notes, kept apart for each server |
+| Your files | No. They read only the files that came with them, and each resource its own small notes (`store`, and FiveM resources' KVP), kept apart for each server |
 | The internet | Scripts talk only to that server. For pages, the built-in browser is set to block network requests; their own files and scripts are answered inside FasterMP |
 | Camera, microphone, clipboard, location | No for pages. Voice chat is FasterMP's own and has its own switch |
 | FasterMP's updates | No. Those come only from us, signed |
 | The F9 console | No. A script can use slash commands, as you can in chat, and open FasterMP's settings |
-| Your disk space | FasterMP keeps about 512 MB of servers' files and then removes the oldest. A FiveM resource's notes can take 1 MB more for each resource name |
+| Your disk space | FasterMP keeps about 512 MB of servers' files and then removes the oldest. A resource's notes can take 1 MB more (`store`), and a FiveM resource's 1 MB more again (KVP), for each resource name on each server. Nothing caps them all together yet |
 | Your game | Yes: what the server shows, where you are, what you drive, while you are on it |
 
 A server sees your IP address, as with any online game. **Files you download yourself are something else**:
