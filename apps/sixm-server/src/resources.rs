@@ -2565,7 +2565,7 @@ fn random_api(vm: &Vm) -> Result<(), String> {
                 .ok_or_else(|| mlua::Error::runtime("random.token: give a whole number of bytes from 1 to 64"))?,
         } as usize;
         let mut buf = [0u8; 64];
-        getrandom::fill(&mut buf[..n]).map_err(|_| mlua::Error::runtime("random.token: no random numbers"))?;
+        getrandom::fill(&mut buf[..n]).map_err(|e| mlua::Error::runtime(format!("random.token: no random numbers ({e})")))?;
         Ok(buf[..n].iter().map(|b| format!("{b:02x}")).collect::<String>())
     })
 }

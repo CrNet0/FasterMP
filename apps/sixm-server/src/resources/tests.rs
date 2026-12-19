@@ -4379,8 +4379,14 @@ fn a_server_resource_makes_a_random_token() {
     let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = lines.clone();
     let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    r.console("code");
-    r.console("fxcode");
+    // Loaded first, so a busy machine can't make a command miss its 2 s answer.
+    let till = Instant::now() + Duration::from_secs(30);
+    while r.console("resources") == "(no answer)" {
+        assert!(Instant::now() < till, "the resources never answered");
+    }
+    for command in ["code", "fxcode"] {
+        assert_ne!(r.console(command), "(no answer)", "{command}");
+    }
     let said = lines.lock().unwrap().join("\n");
     for name in ["codes", "fxcodes"] {
         let code = said.split(&format!("[{name}] {name} ")).nth(1).map(|s| &s[..s.find('\n').unwrap_or(s.len())]);
