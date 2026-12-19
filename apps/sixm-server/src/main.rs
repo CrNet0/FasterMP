@@ -139,6 +139,9 @@ struct Args {
     /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
     #[arg(skip = larp_net::proto::EmptyParts::ALL)]
     empty_world_parts: larp_net::proto::EmptyParts,
+    /// Hide the game's own cash and bank (BuckMe) on the HUD and the map, empty world or not.
+    #[arg(long)]
+    hide_cash: bool,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -164,6 +167,13 @@ struct Args {
         value_parser = clap::value_parser!(u8).range(0..=6),
     )]
     max_wanted: u8,
+    /// How many of the 500 map marks (`map.marks`) one resource may have, from 1 to 500.
+    #[arg(
+        long,
+        default_value_t = larp_net::proto::MAP_MARKS_EACH,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(larp_net::proto::MAP_MARKS_TOTAL)),
+    )]
+    map_marks_per_resource: u16,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -616,6 +626,10 @@ fn main() {
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 cops: args.no_cops.then_some(false),
+                // The default sends nothing: games take 100 without being told.
+                map_marks_each: (args.map_marks_per_resource != larp_net::proto::MAP_MARKS_EACH)
+                    .then_some(args.map_marks_per_resource),
+                hide_cash: args.hide_cash.then_some(true),
                 ..World::default()
             };
             if let Err(e) = set_time(&mut world, &args.time) {
@@ -852,7 +866,8 @@ fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
         (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
         (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
         (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
-        (P::UNLOCK_DOORS, "unlock_doors"),
+        (P::UNLOCK_DOORS, "unlock_doors"), (P::BLOCK_ATMS, "block_atms"),
+        (P::BLOCK_RENTALS, "block_rentals"), (P::BLOCK_CAR_STORAGE, "block_car_storage"),
     ];
     let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
     format!("off: {}", off.join(", "))
@@ -874,7 +889,7 @@ fn show(w: &World) -> String {
         "wanted off".to_owned()
     };
     format!(
-        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}",
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}{}",
         w.hour,
         w.minute,
         if w.ambient { "on" } else { "off" },
@@ -882,6 +897,7 @@ fn show(w: &World) -> String {
         w.people.map_or(1.0, |v| v.value()),
         if w.nameplates == Some(false) { "off" } else { "on" },
         if w.cops == Some(false) { "off" } else { "on" },
+        if w.hide_cash == Some(true) { ", game cash hidden" } else { "" },
     )
 }
 

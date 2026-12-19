@@ -248,7 +248,23 @@ pub struct World {
     /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cops: Option<bool>,
+    /// `map_marks_per_resource` in server.toml: how many of the
+    /// [`MAP_MARKS_TOTAL`] marks on the map (`map.marks`) one resource may
+    /// have. `None` (and every older server): [`MAP_MARKS_EACH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_marks_each: Option<u16>,
+    /// The game's cash and bank (BuckMe) on the HUD and the map: `Some(true)`
+    /// hides them on any server, empty world or not (older games still show them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_cash: Option<bool>,
 }
+
+/// The most script marks (`map.marks`) a game puts on its map, all resources
+/// together.
+pub const MAP_MARKS_TOTAL: u16 = 500;
+/// The most of them one resource may have unless the server says otherwise
+/// ([`World::map_marks_each`]).
+pub const MAP_MARKS_EACH: u16 = 100;
 
 fn is_false(value: &bool) -> bool { !value }
 
@@ -278,7 +294,13 @@ impl EmptyParts {
     pub const UNLOCK_DOORS: u32 = 256;
     /// Focus (the player's special ability) off, and its HUD bar hidden.
     pub const DISABLE_FOCUS: u32 = 512;
-    pub const ALL: EmptyParts = EmptyParts(1023);
+    /// The game's own ATMs (its world system "ATMs" switched off).
+    pub const BLOCK_ATMS: u32 = 1024;
+    /// The game's scooter rentals (its world system "Rentals" switched off).
+    pub const BLOCK_RENTALS: u32 = 2048;
+    /// The stock items in car trunks (each car's loot table emptied).
+    pub const BLOCK_CAR_STORAGE: u32 = 4096;
+    pub const ALL: EmptyParts = EmptyParts(8191);
 
     pub fn has(self, part: u32) -> bool { self.0 & part != 0 }
 }
@@ -308,6 +330,8 @@ impl Default for World {
             wanted: None,
             max_wanted: None,
             cops: None,
+            map_marks_each: None,
+            hide_cash: None,
         }
     }
 }
@@ -3434,6 +3458,12 @@ mod weather_compat {
         struct Legacy { hour: u8, ambient: bool }
         let l: Legacy = serde_json::from_value(v).unwrap();
         assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.hide_cash, None);
+        w.hide_cash = Some(true);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["hide_cash"], true);
+        assert_eq!(serde_json::from_value::<World>(v).unwrap(), w);
     }
 }
 
@@ -3641,5 +3671,22 @@ mod wanted_compat {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod map_marks_compat {
+    use super::*;
+
+    /// A server that keeps the default sends nothing new; one that raises it
+    /// says so, and a game from before reads the world as ever.
+    #[test]
+    fn map_marks_each_is_sent_only_when_set() {
+        let plain = serde_json::to_string(&World::default()).unwrap();
+        assert!(!plain.contains("map_marks_each"));
+        assert_eq!(serde_json::from_str::<World>(&plain).unwrap().map_marks_each, None);
+        let raised = World { map_marks_each: Some(250), ..World::default() };
+        let wire = serde_json::to_string(&raised).unwrap();
+        assert_eq!(serde_json::from_str::<World>(&wire).unwrap(), raised);
     }
 }

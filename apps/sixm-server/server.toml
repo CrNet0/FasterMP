@@ -54,6 +54,7 @@ cops = true        # free roam: the game's police cars and officers on the stree
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
 people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
+map_marks_per_resource = 100 # map.marks: how many of the 500 marks on the map one resource may have (1 to 500)
 
 # Upload saving. A player standing still is sent 4-5 times a second instead of
 # 20; anything that changes goes at once. Standing about or sitting in a car:
@@ -75,6 +76,10 @@ key = "sixm-server.key"
 # Admins (who may run restricted commands, such as /say) are in admins.txt:
 # type `admin add <player>` into the server while they are in.
 
+# Hide the game's own cash and bank on the HUD and map on any server, for an
+# economy of your own (empty worlds have the hide_cash part below).
+# hide_cash = true
+
 # With empty_world: each part is on unless set to false here.
 # [empty_world_parts]
 # hide_cash = true          # the game's cash, bank and BuckMe on the HUD and map
@@ -87,6 +92,9 @@ key = "sixm-server.key"
 # unlimited_stamina = true  # resources can still set a stamina drain
 # disable_focus = true      # the player's focus ability
 # unlock_doors = true       # doors default to unlocked
+# block_atms = true         # the game's own ATMs
+# block_rentals = true      # the game's scooter rentals (they spend the game's cash)
+# block_car_storage = true  # the stock items in car trunks (the lid still opens)
 
 [fluxer]
 # Fluxer sign-in (HOSTING.md, "Fluxer sign-in"). Players sign in from the game; the
