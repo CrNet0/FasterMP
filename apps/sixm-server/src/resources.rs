@@ -1897,6 +1897,7 @@ impl Host {
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
+            random_api(&vm)?;
             if name == "weapons" {
                 vm.set("weapon_list", read(&dir, "weapons.txt")?)?;
             }
@@ -2550,6 +2551,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
         crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
     })?;
     Ok(())
+}
+
+/// `random.token(bytes?)`: that many bytes (1 to 64, 16 by default) from the
+/// system's secure random source, as lower-case hex. `math.random` can be
+/// guessed; this is for codes nobody should guess.
+fn random_api(vm: &Vm) -> Result<(), String> {
+    vm.function("random", "token", |_, bytes: Value| {
+        let n = match bytes {
+            Value::Nil => 16,
+            v => whole(&v)
+                .filter(|n| (1..=64).contains(n))
+                .ok_or_else(|| mlua::Error::runtime("random.token: give a whole number of bytes from 1 to 64"))?,
+        } as usize;
+        let mut buf = [0u8; 64];
+        getrandom::fill(&mut buf[..n]).map_err(|_| mlua::Error::runtime("random.token: no random numbers"))?;
+        Ok(buf[..n].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    })
 }
 
 /// A shared object for `objects()`. The model is text: a Lua number can't
