@@ -4341,7 +4341,7 @@ fn resources_decide_who_comes_in() {
 /// `random.token`: lower-case hex of the bytes asked for, new every call, and
 /// an error for a count it can't give.
 #[test]
-fn random_tokens_are_hex_of_the_size_asked_and_never_repeat() {
+fn random_tokens_are_hex_of_the_size_asked_and_differ() {
     let vm = Vm::new("tokens", Limits::SERVER, |_| {}).unwrap();
     random_api(&vm).unwrap();
     let token = |call: &str| vm.eval(&format!("return {call}")).unwrap().as_str().unwrap().to_owned();
@@ -4358,14 +4358,21 @@ fn random_tokens_are_hex_of_the_size_asked_and_never_repeat() {
     }
 }
 
-/// A server resource has `random.token` from the start.
+/// A server resource has `random.token` from the start, a FiveM one too.
 #[test]
 fn a_server_resource_makes_a_random_token() {
     let root = std::env::temp_dir().join(format!("sixm-token-{}", std::process::id()));
-    let dir = root.join("codes");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
-    std::fs::write(dir.join("server.luau"), "register_command(\"code\", function() print(\"code \" .. random.token(4)) end)\n").unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, manifest, script, text) in [
+        ("codes", "resource.toml", "server.luau", "server_scripts = [\"server.luau\"]\n"),
+        ("fxcodes", "fxmanifest.lua", "server.lua", "fx_version 'cerulean'\ngame 'gta5'\nserver_scripts { 'server.lua' }\n"),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(manifest), text).unwrap();
+        let command = if name == "codes" { "register_command(\"code\", function()" } else { "RegisterCommand(\"fxcode\", function()" };
+        std::fs::write(dir.join(script), format!("{command} print(\"{name} \" .. random.token(4)) end)\n")).unwrap();
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
@@ -4373,9 +4380,12 @@ fn a_server_resource_makes_a_random_token() {
     let l = lines.clone();
     let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
     r.console("code");
+    r.console("fxcode");
     let said = lines.lock().unwrap().join("\n");
-    let code = said.split("[codes] code ").nth(1).map(|s| &s[..s.find('\n').unwrap_or(s.len())]);
-    assert!(code.is_some_and(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())), "{said}");
+    for name in ["codes", "fxcodes"] {
+        let code = said.split(&format!("[{name}] {name} ")).nth(1).map(|s| &s[..s.find('\n').unwrap_or(s.len())]);
+        assert!(code.is_some_and(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())), "{name}: {said}");
+    }
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
